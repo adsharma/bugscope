@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest'
-import { bboxCovers, positionsBBox, toForceGraphInput, writePositions, type MutablePosition } from './forceSeam.ts'
+import {
+  bboxCovers,
+  positionsBBox,
+  toBandForceInput,
+  toForceGraphInput,
+  writePositions,
+  type MutablePosition,
+} from './forceSeam.ts'
 import { BarnesHutKernel } from './sage/force/backends/ts/barnesHut.ts'
 import { buildIndex, buildCSR } from './sage/force/core/graph.ts'
 import type { ForceParams } from './sage/force/core/types.ts'
@@ -89,6 +96,38 @@ describe('toForceGraphInput', () => {
     const before = Array.from(kernel.positions())
     kernel.step(1)
     expect(Array.from(kernel.positions())).not.toEqual(before)
+  })
+})
+
+describe('toBandForceInput', () => {
+  // A band graph in miniature: two coarse discs, three fine nodes, one expander, with the
+  // aggregate coarse edges alongside the fine ones.
+  const band = graph(
+    ['C0', 'C1', 'a', 'b', 'c', '__x'],
+    [['C0', 'C1'], ['a', 'b'], ['b', 'c'], ['a', '__x']],
+  )
+  const isCoarse = (id: string) => id.startsWith('C')
+
+  it('drops the coarse nodes and every link that touches one (their aggregates)', () => {
+    const input = toBandForceInput(band, isCoarse)
+
+    expect(input.nodes).toEqual([{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: '__x' }])
+    expect(input.edges.every(edge => !isCoarse(edge.source) && !isCoarse(edge.target))).toBe(true)
+  })
+
+  it('keeps fine-fine links and expander links intact', () => {
+    const input = toBandForceInput(band, isCoarse)
+
+    expect(input.edges).toEqual([
+      { source: 'a', target: 'b' },
+      { source: 'b', target: 'c' },
+      { source: 'a', target: '__x' },
+    ])
+  })
+
+  it('is a plain passthrough when the predicate never fires', () => {
+    const data = graph(['a', 'b'], [['a', 'b']])
+    expect(toBandForceInput(data, () => false)).toEqual(toForceGraphInput(data))
   })
 })
 

@@ -13,12 +13,14 @@ import { useViewSettings } from './hooks/useViewSettings.ts'
 import { useZoomGranularity } from './hooks/useZoomGranularity.ts'
 import type { GraphNode } from './types/graph.ts'
 import {
+  buildClusterBandGraph,
   buildClusterDrillGraph,
   buildClusterLevelGraph,
   getClusterLevel,
   isClusterNode,
   isExpanderNode,
 } from './graph/clusters.ts'
+import { zoomViewRungKey } from './lib/zoomLadder.ts'
 import { getNodeDisplayName } from './graph/display.ts'
 import { buildGenealogy } from './graph/genealogy.ts'
 import { expandSchemaSelfLinks, normalizeGraphData } from './graph/normalize.ts'
@@ -130,28 +132,54 @@ function App() {
   const visibleClusterPathKey = useMemo(() => (
     visibleClusterPath.map(item => `${item.level}:${item.clusterId}`).join('/')
   ), [visibleClusterPath])
-  // Zoom-as-granularity: the camera picks which level of the hierarchy is on screen. Only at the
-  // ROOT — inside a drill the path already names the level, and the two would fight over it.
-  const { zoomLevel, onCameraRatio, onViewSettled } = useZoomGranularity({
+  // Zoom-as-granularity: the camera picks which view of the hierarchy is on screen — a whole
+  // level at rest, or a BAND where two adjacent levels crossfade. Only at the ROOT — inside a
+  // drill the path already names the level, and the two would fight over it.
+  const { zoomView, onCameraRatio } = useZoomGranularity({
     clusterLevels,
     enabled: graphViewMode === 'data' && clusterViewEnabled && visibleClusterPath.length === 0,
   })
   const visibleGraphData = useMemo(() => {
     if (!clusterViewEnabled || clusterLevels.length === 0) return normalizedGraphData
-    // A ladder rung shows one WHOLE level (every cluster at it, cross-parent edges included),
-    // which is what makes zooming out of a drill impossible to confuse with zooming a level.
-    if (zoomLevel !== null && visibleClusterPath.length === 0) {
-      return buildClusterLevelGraph(normalizedGraphData, clusterLevels, zoomLevel)
+    if (visibleClusterPath.length === 0) {
+      // A band shows TWO whole adjacent levels in one union graph; the renderer's presence
+      // channel is what fades one into the other as the camera scrubs the band.
+      if (zoomView.kind === 'band') {
+        return buildClusterBandGraph(normalizedGraphData, clusterLevels, zoomView.from, zoomView.to)
+      }
+      // A plateau shows one WHOLE level (every cluster at it, cross-parent edges included),
+      // which is what makes zooming out of a drill impossible to confuse with zooming a level.
+      if (zoomView.level !== null) {
+        return buildClusterLevelGraph(normalizedGraphData, clusterLevels, zoomView.level)
+      }
     }
     return buildClusterDrillGraph(normalizedGraphData, clusterLevels, visibleClusterPath)
-  }, [clusterViewEnabled, clusterLevels, normalizedGraphData, visibleClusterPath, zoomLevel])
-  // What is ACTUALLY on screen, which the ladder can move without touching the drill path. Null at
-  // the leaf rung (no level at all), which every consumer already treats as "not a cluster view".
-  const displayedClusterLevel = useMemo(() => (
-    zoomLevel !== null && visibleClusterPath.length === 0
-      ? getClusterLevel(clusterLevels, zoomLevel)
-      : currentClusterLevel
-  ), [clusterLevels, currentClusterLevel, visibleClusterPath.length, zoomLevel])
+  }, [clusterViewEnabled, clusterLevels, normalizedGraphData, visibleClusterPath, zoomView])
+  // The band the renderer should be crossfading, or null on every plateau. Gated on exactly the
+  // ladder's own suspension rules (data mode + cluster view + empty drill path) plus both levels
+  // actually existing, so a stale band view — one commit of a drill click or a hierarchy swap —
+  // can never ask the renderer to crossfade a graph that is not a band union.
+  const bandSpec = useMemo(() => (
+    graphViewMode === 'data'
+    && clusterViewEnabled
+    && visibleClusterPath.length === 0
+    && zoomView.kind === 'band'
+    && getClusterLevel(clusterLevels, zoomView.from) !== null
+    && (zoomView.to < 0 || getClusterLevel(clusterLevels, zoomView.to) !== null)
+      ? zoomView
+      : null
+  ), [graphViewMode, clusterViewEnabled, visibleClusterPath.length, zoomView, clusterLevels])
+  // What is ACTUALLY on screen, which the ladder can move without touching the drill path. During
+  // a band it is the COARSER side (the level whose discs are dissolving — the one consumers like
+  // the header and the cluster namer should keep treating as current). Null at the leaf rung (no
+  // level at all), which every consumer already treats as "not a cluster view".
+  const displayedClusterLevel = useMemo(() => {
+    if (visibleClusterPath.length === 0) {
+      if (zoomView.kind === 'band') return getClusterLevel(clusterLevels, zoomView.from)
+      if (zoomView.level !== null) return getClusterLevel(clusterLevels, zoomView.level)
+    }
+    return currentClusterLevel
+  }, [clusterLevels, currentClusterLevel, visibleClusterPath.length, zoomView])
   const visibleSchemaGraphData = useMemo(() => (
     expandSchemaSelfLinks(normalizedSchemaGraphData)
   ), [normalizedSchemaGraphData])
@@ -166,8 +194,8 @@ function App() {
     world: worldId,
     expansion: expansionId,
     path: visibleClusterPathKey,
-    rung: zoomLevel,
-  }), [worldId, expansionId, visibleClusterPathKey, zoomLevel])
+    rung: zoomViewRungKey(zoomView),
+  }), [worldId, expansionId, visibleClusterPathKey, zoomView])
   // Who came from whom, for the transition (graph/genealogy.ts). Built from the SOURCE graph, so it
   // answers for every rung, drill and expansion of it without being rebuilt per picture. The schema
   // view shares the prop and gets empty chains for its own ids, which is the right answer: a schema
@@ -212,7 +240,20 @@ function App() {
     return degrees
   }, [displayedGraphData])
 
-  const maxDegree = useMemo(() => Math.max(1, ...Object.values(nodeDegree)), [nodeDegree])
+  // The size normalizer for real nodes. Cluster nodes are excluded from the scan: their aggregate
+  // degrees are a different animal (every member edge collapses onto them), and inside a band
+  // union they would inflate the max and make every fine node's size pop when the band unmounts.
+  // No cluster node ever CONSUMES maxDegree (their size comes from hiddenCount), so excluding
+  // them changes nothing on any plateau.
+  const maxDegree = useMemo(() => {
+    let max = 1
+    displayedGraphData.nodes.forEach(node => {
+      if (isClusterNode(node)) return
+      const degree = nodeDegree[node.id] || 0
+      if (degree > max) max = degree
+    })
+    return max
+  }, [displayedGraphData, nodeDegree])
 
   // How many labels a view may show at once. SigmaGraphView spends this budget on a per-frame
   // screen-space competition.
@@ -340,8 +381,8 @@ function App() {
               pictureKey={pictureKey}
               genealogy={genealogy}
               birthAnchor={graphViewMode === 'schema' ? null : expansionAnchor}
+              bandSpec={bandSpec}
               onCameraRatio={onCameraRatio}
-              onViewSettled={onViewSettled}
               getNodeDisplayName={getDisplayName}
               getNodeColor={getNodeColor}
               getNodeSize={getNodeSize}

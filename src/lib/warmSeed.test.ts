@@ -73,13 +73,57 @@ describe('buildWarmSeed', () => {
 
   it('gives each parent its OWN ring, counted from 0', () => {
     const seed = buildWarmSeed({
-      ids: ['a0', 'b0'],
+      ids: ['a0', 'a1', 'b0', 'b1'],
       drawnById: drawn([['pa', -50, 0], ['pb', 50, 0]]),
-      parentById: new Map([['a0', 'pa'], ['b0', 'pb']]),
+      parentById: new Map([['a0', 'pa'], ['a1', 'pa'], ['b0', 'pb'], ['b1', 'pb']]),
       ring: 6,
     })
+    // First-ranked child of each family sits at ring angle 0 of ITS parent.
     expect(seed.get('a0')!.x).toBeCloseTo(-50 + 6, 10)
     expect(seed.get('b0')!.x).toBeCloseTo(50 + 6, 10)
+    expect(seed.get('a1')!.x).toBeCloseTo(-50 + 6 * Math.cos(GOLDEN_ANGLE), 10)
+    expect(seed.get('b1')!.y).toBeCloseTo(6 * Math.sin(GOLDEN_ANGLE), 10)
+  })
+
+  it('places an ONLY child of a non-kernel parent exactly on it (the singleton refinement)', () => {
+    // The parent is drawn but NOT entering the kernel (a dying disc, a coarse band node), so the
+    // coincidence trap cannot bind — there is only one kernel body on the point — and the exact
+    // position is where both the eye and the band's marriage lerp expect the child to start.
+    const seed = buildWarmSeed({
+      ids: ['only'],
+      drawnById: drawn([['p', 7, -3]]),
+      parentById: new Map([['only', 'p']]),
+      ring: 6,
+    })
+    expect(seed.get('only')).toEqual({ x: 7, y: -3 })
+  })
+
+  it('still rings a singleton whose parent SURVIVES into the kernel (two bodies would coincide)', () => {
+    // An expander-anchored birth: the expander is drawn AND entering, so child-on-parent would be
+    // two coincident kernel bodies — the permanent fixed point the ring exists to prevent.
+    const seed = buildWarmSeed({
+      ids: ['p', 'only'],
+      drawnById: drawn([['p', 7, -3]]),
+      parentById: new Map([['only', 'p']]),
+      ring: 6,
+    })
+    expect(seed.get('p')).toEqual({ x: 7, y: -3 })
+    expect(seed.get('only')).toEqual({ x: 7 + 6, y: -3 })
+    expect(Math.hypot(seed.get('only')!.x - 7, seed.get('only')!.y + 3)).toBeCloseTo(6, 10)
+  })
+
+  it('resolves the singleton the same way whatever order the caller iterated', () => {
+    const input = {
+      drawnById: drawn([['p', 1, 2], ['q', -8, 4]]),
+      parentById: new Map([['solo', 'p'], ['x0', 'q'], ['x1', 'q']]),
+      ring: 6,
+    }
+    const forwards = buildWarmSeed({ ...input, ids: ['solo', 'x0', 'x1'] })
+    const backwards = buildWarmSeed({ ...input, ids: ['x1', 'x0', 'solo'] })
+    expect(forwards.get('solo')).toEqual({ x: 1, y: 2 })
+    expect(backwards.get('solo')).toEqual(forwards.get('solo'))
+    expect(backwards.get('x0')).toEqual(forwards.get('x0'))
+    expect(backwards.get('x1')).toEqual(forwards.get('x1'))
   })
 
   it('omits a newborn whose parent is not on screen, and anything it was not asked about', () => {

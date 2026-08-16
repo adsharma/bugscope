@@ -37,6 +37,26 @@ export function toForceGraphInput(data: NormalizedGraphData): GraphInput {
   }
 }
 
+// The kernel's view of a zoom BAND: the fine stratum only. A band graph holds two whole levels,
+// but simulating both would have the coarse discs repel the very children they are dissolving
+// into — the coarse half is never simulated, it is DRAWN at the mean of its members' kernel
+// positions (lib/bandFrame.ts). So the kernel gets the fine nodes and the links wholly inside the
+// fine stratum; a link with a coarse endpoint belongs to the coarse picture and is dropped with
+// it. Same no-filtering philosophy as above for everything else — degenerate edges still go to
+// the kernel, which absorbs them.
+export function toBandForceInput(data: NormalizedGraphData, isCoarse: (id: string) => boolean): GraphInput {
+  const nodes: Array<{ id: string }> = []
+  for (const node of data.nodes) {
+    if (!isCoarse(node.id)) nodes.push({ id: node.id })
+  }
+  const edges: Array<{ source: string; target: string }> = []
+  for (const link of data.links) {
+    if (isCoarse(link.source) || isCoarse(link.target)) continue
+    edges.push({ source: link.source, target: link.target })
+  }
+  return { nodes, edges }
+}
+
 // Kernel -> sigma. `positions` is interleaved [x0,y0,x1,y1,...] in DENSE order, so it is read
 // alongside `ids` and written through the map by id. Mutating the attribute objects in place is
 // what makes motion visible without setNodeAttribute (which replaces the object, breaking the

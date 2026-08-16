@@ -10,7 +10,13 @@ import type {
   NormalizedGraphData,
 } from '../types/graph.ts'
 import { buildLlmClusterConfig, invokeCommand } from '../services/ipc.ts'
-import { isClusterNode, isExpanderNode, nodeMatchesClusterPath } from '../graph/clusters.ts'
+import {
+  getClusterLevel,
+  isClusterNode,
+  isExpanderNode,
+  nodeMatchesClusterPath,
+  parseClusterNodeId,
+} from '../graph/clusters.ts'
 import { getNodeClusterLabel, sampleLabels } from '../graph/display.ts'
 
 /**
@@ -96,23 +102,29 @@ export function useVisibleClusterNaming({
     const llmConfig = currentLlmClusterConfig()
     if (!llmConfig || !clusterViewEnabled || !currentClusterLevel) return
 
-    const visibleClusterIds = visibleGraphData.nodes
+    // Each visible cluster node names ITS OWN level in its id. On a plateau every parse agrees
+    // with currentClusterLevel, so nothing changes there — but inside a zoom band the picture
+    // holds TWO levels at once, and keying (or sampling members for) a level-0 cluster against
+    // the coarser level would name it from the wrong membership under the wrong key.
+    const visibleClusters = visibleGraphData.nodes
       .filter(isClusterNode)
-      .map(node => node.community)
-      .filter((clusterId): clusterId is number => clusterId !== undefined)
-    if (visibleClusterIds.length === 0) return
+      .map(node => parseClusterNodeId(node.id))
+      .filter((parsed): parsed is { level: number; clusterId: number } => parsed !== null)
+    if (visibleClusters.length === 0) return
 
     const requests: LlmClusterNameRequest[] = []
     const currentPathKey = visibleClusterPath.map(item => `${item.level}:${item.clusterId}`).join('/')
 
-    visibleClusterIds.forEach(clusterId => {
-      const key = `${currentClusterLevel.level}:${clusterId}:${currentPathKey}`
+    visibleClusters.forEach(({ level, clusterId }) => {
+      const key = `${level}:${clusterId}:${currentPathKey}`
       if (requestedClusterNameKeysRef.current.has(key)) return
+      const membership = getClusterLevel(clusterLevels, level)?.membership
+      if (!membership) return
 
       const labels = normalizedGraphData.nodes
         .filter((node, index) => (
           !isExpanderNode(node)
-          && currentClusterLevel.membership[index] === clusterId
+          && membership[index] === clusterId
           && nodeMatchesClusterPath(clusterLevels, index, visibleClusterPath)
         ))
         .map(node => getNodeClusterLabel(node, displayColumnsByLabel))
@@ -157,20 +169,21 @@ export function useVisibleClusterNaming({
         })
         if (namesByKey.size === 0) return
 
+        // Results are keyed per LEVEL, so the write-back matches each level's own clusters
+        // against its own keys — which is what lets a band's request batch (two levels at once)
+        // land on both. A level with no matching name comes back by reference, untouched.
         setGraphData(current => ({
           ...current,
-          clusterLevels: current.clusterLevels?.map(level => (
-            level.level !== currentClusterLevel.level
-              ? level
-              : {
-                  ...level,
-                  clusters: level.clusters.map(cluster => {
-                    const key = `${level.level}:${cluster.clusterId}:${currentPathKey}`
-                    const name = namesByKey.get(key)
-                    return name ? { ...cluster, label: name } : cluster
-                  }),
-                }
-          )),
+          clusterLevels: current.clusterLevels?.map(level => {
+            let changed = false
+            const clusters = level.clusters.map(cluster => {
+              const name = namesByKey.get(`${level.level}:${cluster.clusterId}:${currentPathKey}`)
+              if (!name || name === cluster.label) return cluster
+              changed = true
+              return { ...cluster, label: name }
+            })
+            return changed ? { ...level, clusters } : level
+          }),
         }))
       })
       .catch(err => {

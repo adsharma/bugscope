@@ -59,6 +59,7 @@ export interface WarmSeedInput {
 export function buildWarmSeed({ ids, drawnById, parentById, ring }: WarmSeedInput): Map<string, MutablePosition> {
   const seed = new Map<string, MutablePosition>()
   const childrenByParent = new Map<string, string[]>()
+  const idSet = new Set(ids)
 
   for (const id of ids) {
     const drawn = drawnById.get(id)
@@ -73,6 +74,17 @@ export function buildWarmSeed({ ids, drawnById, parentById, ring }: WarmSeedInpu
   for (const [parentId, siblings] of childrenByParent) {
     const parent = drawnById.get(parentId)
     if (!parent) continue
+    // THE SINGLETON REFINEMENT: an only child of a parent that is NOT itself entering the kernel
+    // (a dying cluster disc, a coarse band node) is placed exactly on it. The coincidence trap the
+    // ring exists to defeat needs TWO kernel bodies on one point; the parent is not one here, so
+    // the exact position is safe — and it is better than the ring, because the child then starts
+    // precisely where the eye left the parent (and where the band's marriage lerp puts it at
+    // p = 0). A surviving parent (e.g. an expander whose birth anchors at it) IS a kernel body, so
+    // the singleton keeps its ring slot there.
+    if (siblings.length === 1 && !idSet.has(parentId)) {
+      seed.set(siblings[0], { x: parent.x, y: parent.y })
+      continue
+    }
     // Sorted by id, so the ring assignment depends on nothing but the two node sets — not on the
     // order the caller happened to iterate them in.
     siblings.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))

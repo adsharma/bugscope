@@ -2,18 +2,30 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef } from 
 import { IcebugSigmaGraph, Sigma } from '../vendor/sigma-runtime.js'
 import type { CameraState, Extent } from '../vendor/sigma-runtime.js'
 import type { GraphNode, NormalizedGraphData, NormalizedGraphLink } from '../types/graph.ts'
-import { isExpanderNode } from '../graph/clusters.ts'
+import { isExpanderNode, parseClusterNodeId } from '../graph/clusters.ts'
 import { graphCsrArrays } from '../graph/csr.ts'
 import { drawSigmaEdgeLabel, drawSigmaLabel, drawSigmaNode } from '../graph/draw.ts'
 import { resolveBirths, resolveDeaths } from '../graph/genealogy.ts'
 import type { BirthAnchor, Genealogy } from '../graph/genealogy.ts'
 import { useForceLayout } from '../hooks/useForceLayout.ts'
 import type { SeedPlan } from '../hooks/useForceLayout.ts'
+import {
+  applyBandEdgeFrame,
+  applyBandFrame,
+  bandClickTarget,
+  bandEdgeSides,
+  bandWeightOf,
+  buildBandPlan,
+  fillBandCoarseTargets,
+} from '../lib/bandFrame.ts'
+import type { BandChannels, BandEdgeSide, BandGeometry, BandPlan } from '../lib/bandFrame.ts'
 import type { BBox, MutablePosition } from '../lib/forceSeam.ts'
-import { bboxCovers, positionsBBox, toForceGraphInput, writePositions } from '../lib/forceSeam.ts'
+import { bboxCovers, positionsBBox, toBandForceInput, toForceGraphInput, writePositions } from '../lib/forceSeam.ts'
 import { classifySwap, swapPolicy } from '../lib/swapClass.ts'
 import type { PictureKey } from '../lib/swapClass.ts'
 import { BIRTH_RING_FRACTION, buildWarmSeed } from '../lib/warmSeed.ts'
+import { altitudeFromCameraRatio, bandProgress } from '../lib/zoomLadder.ts'
+import { buildIndex } from '../lib/sage/force/core/graph.ts'
 import { beginBboxEase, bboxesEqual, stepBboxEase } from '../lib/bboxEase.ts'
 import type { BBoxEase } from '../lib/bboxEase.ts'
 import { createDragMapping, sameCameraState } from '../lib/dragMapping.ts'
@@ -117,10 +129,15 @@ interface SigmaGraphViewProps {
   genealogy: Genealogy
   /** The clicked expander and the nodes it revealed — a birth link the hierarchy cannot express. */
   birthAnchor?: BirthAnchor | null
+  /**
+   * The band `graphData` is a two-level union of, or null on every plateau. Non-null means the
+   * camera altitude is between two ladder levels: the kernel simulates only the FINE stratum, and
+   * a per-frame presence value p (a pure function of the camera ratio over this geometry) drives
+   * every visual channel of the crossfade.
+   */
+  bandSpec?: BandGeometry | null
   /** Every camera move, with whether it is mid-animation (a settling zoom, our own fit). */
   onCameraRatio?: (ratio: number, animating: boolean) => void
-  /** The picture landed: kernel settled, no transition, no bbox ease. */
-  onViewSettled?: () => void
   getNodeDisplayName: (node: GraphNode) => string
   getNodeColor: (node: GraphNode) => string
   getNodeSize: (node: GraphNode) => number
@@ -324,6 +341,39 @@ interface ActiveTransition {
   finalAttrsById: Map<string, SigmaNodeAttributes>
 }
 
+// A band in flight: the camera altitude is between two ladder levels and every channel of the
+// picture is a function of the presence value p. Unlike ActiveTransition there is NO CLOCK in
+// here — `targetP` is written by the camera handler (a pure function of the ratio over
+// `geometry`), the frame loop applies it, and the same p always paints the same picture, which is
+// what makes the crossfade scrubbable and a mid-band stop a genuine hold. All the writable
+// surfaces (attribute objects, edge attributes, channel maps, the flex basisMul) belong to the
+// INCOMING picture's own bundle, so when a transition happens to be staging ghosts on top the two
+// layers touch disjoint state and the final setGraph lands on a band-consistent graph.
+interface ActiveBand {
+  geometry: BandGeometry
+  plan: BandPlan
+  channels: BandChannels
+  /** The band graph's live attribute objects — applyBandFrame writes positions through these. */
+  attrsById: Map<string, SigmaNodeAttributes>
+  /** Band id -> index into the flex surface (and `basisMul`). Band nodes occupy the surface's
+   *  leading indices in both the plain and the union case, so one map serves both. */
+  surfaceIndexOf: (id: string) => number
+  /** Per-surface-index label-candidacy weights, refilled by every band frame. Sized for the flex
+   *  surface, so a transition's ghost tail keeps its zero-initialized slots (no candidacy). */
+  basisMul: Float32Array
+  /** Interleaved displayed positions of the band graph, for the grow-only bbox pin. */
+  scratch: Float32Array
+  /** The band graph's own edge attribute objects plus everything a frame writes them from. */
+  edgeAttrs: SigmaEdgeAttributes[]
+  edgeSides: BandEdgeSide[]
+  edgeBaseColors: string[]
+  edgeBaseLabels: string[]
+  /** The presence last APPLIED (-1 until the first frame) and the one the camera asked for. */
+  p: number
+  targetP: number
+  lastColorQ: number
+}
+
 // What the flex competition runs over: the CURRENTLY DISPLAYED node set in dense index order.
 interface FlexSurface {
   ids: string[]
@@ -335,7 +385,7 @@ interface FlexSurface {
   basisMul: Float32Array | undefined
 }
 
-export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, pictureKey, genealogy, birthAnchor, onCameraRatio, onViewSettled, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: SigmaGraphViewProps) {
+export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, pictureKey, genealogy, birthAnchor, bandSpec, onCameraRatio, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: SigmaGraphViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const rendererRef = useRef<Sigma<SigmaNodeAttributes, SigmaEdgeAttributes> | null>(null)
   const hoveredEdgeRef = useRef<string | null>(null)
@@ -377,6 +427,10 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   const loopRunningRef = useRef(false)
 
   const transitionRef = useRef<ActiveTransition | null>(null)
+  // The band in flight (see ActiveBand). Rebuilt by the swap effect for every picture that has a
+  // bandSpec, nulled for every picture that does not; the camera handler and the frame loop are
+  // its only other writers (targetP / the applied channels).
+  const bandRef = useRef<ActiveBand | null>(null)
   const prevBundleRef = useRef<RenderedBundle | null>(null)
   const flexSurfaceRef = useRef<FlexSurface | null>(null)
   const labelIdsRef = useRef<Set<string>>(new Set())
@@ -406,8 +460,15 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   }, [])
 
   // The kernel's view of the graph. Same memo key as the sigma graph below, so the kernel and
-  // the attribute objects are always rebuilt on the same commit.
-  const layoutGraphInput = useMemo(() => toForceGraphInput(graphData), [graphData])
+  // the attribute objects are always rebuilt on the same commit. During a band the kernel gets
+  // the FINE stratum only (lib/forceSeam.ts toBandForceInput): the coarse discs are never
+  // simulated — they are drawn at their members' mean — so simulating them would only have each
+  // disc repel its own children. `bandSpec` and `graphData` move in lockstep from App.
+  const layoutGraphInput = useMemo(() => (
+    bandSpec
+      ? toBandForceInput(graphData, id => parseClusterNodeId(id)?.level === bandSpec.from)
+      : toForceGraphInput(graphData)
+  ), [graphData, bandSpec])
   const layout = useForceLayout({ graphInput: layoutGraphInput, params: layoutParams, seed: FORCE_SEED, seedPlanRef })
 
   // Only structural inputs rebuild the graph. `getEdgeColor` is listed because edge
@@ -415,7 +476,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   // dependencies, so it never actually triggers a rebuild. Edges keep baked attributes
   // on purpose: an edgeReducer would visit edges in CSR order (grouped by source node),
   // which would change the order the edge palette hands out colors in.
-  const { graph, nodesById, attrsById } = useMemo(
+  const { graph, nodesById, attrsById, edgeAttrs } = useMemo(
     () => buildSigmaGraphBundle(graphData, getEdgeColor),
     [graphData, getEdgeColor],
   )
@@ -438,7 +499,6 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     getNodeSize,
     onNodeClick,
     onCameraRatio,
-    onViewSettled,
   })
 
   useEffect(() => {
@@ -457,9 +517,8 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       getNodeSize,
       onNodeClick,
       onCameraRatio,
-      onViewSettled,
     }
-  }, [graph, nodesById, attrsById, layout, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, getNodeDisplayName, getNodeColor, getNodeSize, onNodeClick, onCameraRatio, onViewSettled])
+  }, [graph, nodesById, attrsById, layout, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, getNodeDisplayName, getNodeColor, getNodeSize, onNodeClick, onCameraRatio])
 
   // Pin (or re-pin) the normalization frame. Before the renderer exists this only records the
   // box; the construction effect applies whatever is recorded.
@@ -519,9 +578,39 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     raf.remove(rafKey)
   }, [rafKey])
 
+  // Apply the band's target presence RIGHT NOW: positions (coarse centroids + fine marriage),
+  // both size/colour/weight channels, and the edge frame, all as pure functions of targetP. The
+  // frame loop's per-frame call, the seed effect's pre-paint call and the swap effect's
+  // settle-the-outgoing-band call are all this one function, which is what keeps them exactly
+  // consistent.
+  const applyBandNow = useCallback((band: ActiveBand, positions: Float32Array) => {
+    band.p = band.targetP
+    band.lastColorQ = applyBandFrame({
+      plan: band.plan,
+      positions,
+      p: band.p,
+      attrsById: band.attrsById,
+      channels: band.channels,
+      basisMul: band.basisMul,
+      surfaceIndexOf: band.surfaceIndexOf,
+      lastColorQ: band.lastColorQ,
+    })
+    applyBandEdgeFrame(
+      band.edgeAttrs,
+      band.edgeSides,
+      band.edgeBaseColors,
+      band.edgeBaseLabels,
+      stageColor(latestPropsRef.current.darkMode),
+      band.p,
+    )
+  }, [])
+
   // The bbox of what is actually ON SCREEN. Outside a transition that is the kernel's own
   // interleaved buffer; during one it is the union's displayed positions, ghosts included — a
   // ghost travelling out still has to stay inside the pinned frame or it is drawn off-stage.
+  // During a band the honest read is likewise the DRAWN positions, not the kernel's: at low p the
+  // children sit on the marriage lerp near their centroids, and framing the kernel's relaxed
+  // extent would frame a picture that is not on screen.
   const displayedBBox = useCallback((positions: Float32Array | null, padding: number): BBox | null => {
     const transition = transitionRef.current
     if (transition) {
@@ -529,6 +618,18 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       let i = 0
       // Map iteration is insertion order, which is the union node order `scratch` was sized for.
       for (const attrs of transition.attrsById.values()) {
+        if (i + 1 >= scratch.length) break
+        scratch[i] = attrs.x
+        scratch[i + 1] = attrs.y
+        i += 2
+      }
+      return positionsBBox(i === scratch.length ? scratch : scratch.subarray(0, i), padding)
+    }
+    const band = bandRef.current
+    if (band) {
+      const scratch = band.scratch
+      let i = 0
+      for (const attrs of band.attrsById.values()) {
         if (i + 1 >= scratch.length) break
         scratch[i] = attrs.x
         scratch[i + 1] = attrs.y
@@ -618,7 +719,10 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     if (!transition) return
     transitionRef.current = null
     getTweenLayer().clear()
-    setFlexSurface(transition.finalIds, transition.finalAttrsById, undefined)
+    // A live band keeps owning label candidacy: the final surface's leading indices are exactly
+    // the band nodes (incoming order), so the band's basisMul re-arms as-is — a longer array than
+    // the surface is fine for flex, which reads the first n entries.
+    setFlexSurface(transition.finalIds, transition.finalAttrsById, bandRef.current?.basisMul)
     const renderer = rendererRef.current
     if (renderer && renderer.getGraph() !== transition.finalGraph) renderer.setGraph(transition.finalGraph)
   }, [getTweenLayer, setFlexSurface])
@@ -633,9 +737,24 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // snapshot taken at the start of the drill would aim the ghosts at coordinates their successors
     // have already left. The RECONCILE KNOBS are the opposite — frozen at transition start (see
     // ActiveTransition.opts).
-    transition.targets.length = fillTweenTargets(
-      transition.targets, latest.layout.ids, positions, latest.nodesById, latest.getNodeSize,
+    //
+    // When the incoming picture is a BAND (a band -> band jump staged ghosts on top of it), two
+    // things change about the targets. Sizes come from the band's live channel, not getNodeSize:
+    // the tween must chase the p-scaled sizes — base·p / base·(1−p) — or every band node would
+    // ease toward its full plateau radius for the length of the transition. And the target list
+    // must ALSO name the coarse discs: the kernel's ids cover only the fine stratum during a
+    // band, and a live node the targets fail to name would read as exiting and be shrunk away.
+    const band = bandRef.current
+    const sizeOf = band
+      ? (graphNode: GraphNode) => band.channels.sizeById.get(graphNode.id) ?? latest.getNodeSize(graphNode)
+      : latest.getNodeSize
+    let targetCount = fillTweenTargets(
+      transition.targets, latest.layout.ids, positions, latest.nodesById, sizeOf,
     )
+    if (band) {
+      targetCount = fillBandCoarseTargets(transition.targets, targetCount, band.plan, band.channels)
+    }
+    transition.targets.length = targetCount
     const result = applyTweenFrame(
       getTweenLayer(),
       transition.targets,
@@ -696,9 +815,22 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // opinion about: the GHOSTS (nodes in neither the graph nor the kernel, travelling into their
     // successor) and the scalar channels (size, colour). Both write on top of this, never instead
     // of it.
+    //
+    // During a BAND the band frame replaces the plain position write outright: it derives every
+    // drawn position from the same kernel buffer (fine nodes on the marriage lerp, coarse discs at
+    // their members' mean) and publishes the p-scaled channels alongside. Skipped when nothing
+    // moved — neither the kernel nor targetP — so a parked mid-band hold costs the same nothing a
+    // parked plateau does.
+    const band = bandRef.current
     let transitionActive = false
     if (positions) {
-      writePositions(positions, latest.layout.ids, latest.attrsById)
+      if (band) {
+        if (band.targetP !== band.p || advanced || !latest.layout.isSettled()) {
+          applyBandNow(band, positions)
+        }
+      } else {
+        writePositions(positions, latest.layout.ids, latest.attrsById)
+      }
       if (transitionRef.current) transitionActive = stepTransition(positions)
     }
 
@@ -743,26 +875,27 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       fitViewToGraph()
     }
 
-    // A live transition — or an unfinished bbox ease — holds the loop open even once the kernel has
-    // cooled: pixels are still moving, and parking here would freeze them mid-flight.
-    const parking = atRest && !bboxEaseRef.current
+    // A live transition — or an unfinished bbox ease, or a band presence the loop has not applied
+    // yet — holds the loop open even once the kernel has cooled: pixels are still moving (or about
+    // to), and parking here would freeze them mid-flight. `bandClean` is normally guaranteed by
+    // the apply above; it exists for the sliver where a camera event wrote targetP after this
+    // frame's position pass.
+    const bandClean = !band || band.targetP === band.p
+    const parking = atRest && !bboxEaseRef.current && bandClean
 
     repaint()
     const labelsChanged = runLabelPass()
     if (parking) {
       // Parked: alpha is below alphaMin and the frame has landed, so nothing will move again until
-      // a reheat. Drop the rAF registration (zero work while idle). The label pass above is the
-      // first one this graph has run against its final frame, so it is also the one whose result
-      // has to be painted rather than left for a next frame that will never come.
+      // a reheat — or, mid-band, until the camera writes a new targetP and wakes the loop. Drop
+      // the rAF registration (zero work while idle; a HELD half-expanded band is exactly as idle
+      // as a plateau). The label pass above is the first one this graph has run against its final
+      // frame, so it is also the one whose result has to be painted rather than left for a next
+      // frame that will never come.
       parkLoop()
       if (labelsChanged) repaint()
-      // THE PICTURE LANDED. Parking is exactly that — the kernel is cool, no transition owns a
-      // position, and the frame has stopped easing — which makes it the one moment where a camera
-      // ratio means what the ladder needs it to mean. Deliberately not emitted from the park layout
-      // effect or the unmount teardown: those park the loop without the picture having landed.
-      latestPropsRef.current.onViewSettled?.()
     }
-  }, [repaint, parkLoop, applyBBox, aimBBox, displayedBBox, runLabelPass, stepTransition, fitViewToGraph])
+  }, [repaint, parkLoop, applyBBox, aimBBox, applyBandNow, displayedBBox, runLabelPass, stepTransition, fitViewToGraph])
 
   const startLoop = useCallback(() => {
     loopRunningRef.current = true
@@ -808,19 +941,24 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   }, [graph, parkLoop])
 
   // EVERY GRAPH SWAP PASSES THROUGH HERE, and this is where it is decided what the incoming picture
-  // inherits from the outgoing one. Three things happen, in this order:
+  // inherits from the outgoing one. Four things happen, in this order:
   //
-  //   1. CLASSIFY (lib/swapClass.ts). A new world, a drill, a rung morph or an in-place edit —
+  //   1. SETTLE THE OUTGOING BAND, if there is one with an unapplied targetP — so everything below
+  //      harvests the picture at the presence the camera actually asked for (a clean edge unmount
+  //      harvests the vanished stratum at size exactly 0, which is what keeps it ghost-free).
+  //   2. CLASSIFY (lib/swapClass.ts). A new world, a drill, a rung morph or an in-place edit —
   //      four kinds, one policy table, because the right answer for the kernel, the frame and the
   //      camera is different for each and no single "is this new?" boolean can express that.
-  //   2. SEED (lib/warmSeed.ts, via the SeedPlan ref). Written HERE, from a layout effect, and
+  //   3. SEED (lib/warmSeed.ts, via the SeedPlan ref). Written HERE, from a layout effect, and
   //      consumed by useForceLayout's build effect later in the same commit — so the kernel for the
   //      incoming graph is built already holding the picture on screen. Everything downstream is
   //      downstream of that: no teleport, no adoption, no eased survivor positions.
-  //   3. STAGE THE GHOSTS. IcebugSigmaGraph cannot gain or lose nodes, so the swap is staged
-  //      through a UNION graph — incoming nodes plus the ones on their way out — which stays on the
-  //      renderer until the last ghost has shrunk away. The vendored KeyedTweenLayer owns those
-  //      ghosts and the size/colour channels for that long, and nothing else.
+  //   4. REBUILD THE BAND AND STAGE THE GHOSTS. bandRef is replaced for the incoming picture (a
+  //      plan + channels when bandSpec names one, null otherwise). Then, because IcebugSigmaGraph
+  //      cannot gain or lose nodes, any swap that leaves ghosts behind is staged through a UNION
+  //      graph — incoming nodes plus the ones on their way out — which stays on the renderer until
+  //      the last ghost has shrunk away. The vendored KeyedTweenLayer owns those ghosts and their
+  //      size/colour channels for that long; the band owns its own p-driven channels either way.
   //
   // Deliberately separate from the park effect above, and deliberately WITHOUT a cleanup: it has to
   // list every value it reads (all of which move in lockstep with `graph` today), and a re-run that
@@ -840,6 +978,48 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
 
     const layer = getTweenLayer()
     const incomingIds = graphData.nodes.map(node => node.id)
+    // The kernel's own dense order for the incoming picture — the whole graph normally, the fine
+    // stratum during a band. This is the id set the warm seed and the birth-energy fraction are
+    // measured over: only kernel BODIES matter to either.
+    const kernelIds = buildIndex(layoutGraphInput).ids
+
+    // Everything about the incoming picture's band, or null on a plateau. Built here — the same
+    // layout effect that owns the rest of the swap — so the seed effect and the first frame
+    // already see it. `targetP` starts at the live camera's own presence when a renderer exists
+    // (a mount mid-notch starts mid-crossfade, exactly where the animation is); on the mount's
+    // very first picture it starts on whichever side the previous rung named.
+    const buildBand = (surfaceLength: number): ActiveBand | null => {
+      if (!bandSpec) return null
+      const plan = buildBandPlan({
+        union: graphData,
+        coarseLevel: bandSpec.from,
+        fineIds: kernelIds,
+        ancestorsOf: genealogy.ancestorsOf,
+        getNodeSize,
+        colorOf: graphNode => nodeDisplayColor(graphNode, getNodeColor),
+      })
+      const surfaceIndex = new Map(incomingIds.map((id, index) => [id, index] as const))
+      const renderer = rendererRef.current
+      const targetP = renderer
+        ? bandProgress(bandSpec.enter, bandSpec.top, altitudeFromCameraRatio(renderer.getCamera().getState().ratio))
+        : (prevKey?.rung === `L${bandSpec.to}` ? 1 : 0)
+      return {
+        geometry: { from: bandSpec.from, to: bandSpec.to, enter: bandSpec.enter, top: bandSpec.top },
+        plan,
+        channels: { sizeById: new Map(), colorById: new Map(), weightById: new Map() },
+        attrsById,
+        surfaceIndexOf: id => surfaceIndex.get(id) ?? -1,
+        basisMul: new Float32Array(surfaceLength),
+        scratch: new Float32Array(incomingIds.length * 2),
+        edgeAttrs,
+        edgeSides: bandEdgeSides(graphData.links, id => parseClusterNodeId(id)?.level === bandSpec.from),
+        edgeBaseColors: edgeAttrs.map(attr => attr.color),
+        edgeBaseLabels: edgeAttrs.map(attr => attr.label),
+        p: -1,
+        targetP,
+        lastColorQ: -1,
+      }
+    }
 
     // The first picture of this mount: nothing to inherit from, so the kernel keeps its own cold
     // Halton start and the frame is seeded outright.
@@ -847,18 +1027,32 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       preserveFrameRef.current = false
       fitPendingRef.current = true
       layer.clear()
-      setFlexSurface(incomingIds, attrsById, undefined)
+      bandRef.current = buildBand(incomingIds.length)
+      setFlexSurface(incomingIds, attrsById, bandRef.current?.basisMul)
       return
+    }
+
+    // The OUTGOING band, before anything harvests the picture. A pending targetP the frame loop
+    // never got to apply (the camera event that demoted the band wrote it in the same breath) is
+    // settled NOW, against the outgoing kernel — so a clean edge unmount harvests the vanished
+    // stratum at size EXACTLY 0 (skipped below, no ghosts) and the survivors at their true
+    // plateau positions, and a forced mid-band unmount harvests every half-dissolved disc at the
+    // size it is actually drawn.
+    const prevBand = bandRef.current
+    if (prevBand && prevBand.targetP !== prevBand.p) {
+      const outgoingPositions = layout.readPositions()
+      if (outgoingPositions) applyBandNow(prevBand, outgoingPositions)
     }
 
     // The picture on screen RIGHT NOW — the union surface when a drill is already in flight, the
     // previous graph's surface otherwise. That is what makes an interruption safe: the second
     // drill re-seeds from wherever the ghosts and survivors currently are rather than from some
-    // resting layout, so no state accumulates across drills.
+    // resting layout, so no state accumulates across drills. A live band's per-node sizes fill
+    // the same role the transition's do: they ARE the drawn sizes.
     const active = transitionRef.current
     const sourceNodes = active ? active.nodesById : prev.nodesById
     const sourceAttrs = active ? active.attrsById : prev.attrsById
-    const sourceSizes = active ? active.sizeById : null
+    const sourceSizes = active ? active.sizeById : prevBand ? prevBand.channels.sizeById : null
     const outgoing: OutgoingNode[] = []
     const drawnById = new Map<string, MutablePosition>()
     for (const [id, node] of sourceNodes) {
@@ -875,20 +1069,30 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     const entering = incomingIds.filter(id => !drawnById.has(id))
     const outgoingIds = new Set(drawnById.keys())
     const births = resolveBirths(entering, outgoingIds, genealogy, birthAnchor)
-    const policy = swapPolicy(kind, incomingIds.length > 0 ? entering.length / incomingIds.length : 0)
+    // The birth fraction is measured over KERNEL BODIES, not over the incoming node list: a band
+    // mounted from its fine plateau adds coarse discs to the PICTURE but not a single body to the
+    // kernel, and the morph policy must read that as pure-survivor (alpha 0.1) rather than stir a
+    // settled layout the user is merely scrubbing over.
+    let kernelBirths = 0
+    for (const id of kernelIds) {
+      if (!drawnById.has(id)) kernelBirths += 1
+    }
+    const policy = swapPolicy(kind, kernelIds.length > 0 ? kernelBirths / kernelIds.length : 0)
 
     preserveFrameRef.current = policy.preserveFrame
     if (policy.armFit) fitPendingRef.current = true
 
-    // THE WARM START (step 2 above): survivors at the exact coordinates they are being drawn at,
-    // newborns on a small ring around their TRUE parent, and `alpha` as this swap's energy —
-    // enough to relax the seams, not enough to reshuffle the part of the picture the user is
-    // looking at. A `fresh` swap gets an empty plan and keeps the kernel's own cold start.
+    // THE WARM START (step 3 above): survivors at the exact coordinates they are being drawn at,
+    // newborns on a small ring around their TRUE parent (or exactly on it, for an only child of a
+    // non-body — lib/warmSeed.ts), and `alpha` as this swap's energy — enough to relax the seams,
+    // not enough to reshuffle the part of the picture the user is looking at. Seeded over the
+    // KERNEL ids: coarse band nodes are never bodies, so seeding them would be dead weight. A
+    // `fresh` swap gets an empty plan and keeps the kernel's own cold start.
     seedPlanRef.current = {
       input: layoutGraphInput,
       positions: policy.warmSeed
         ? buildWarmSeed({
-          ids: incomingIds,
+          ids: kernelIds,
           drawnById,
           parentById: births,
           ring: BIRTH_RING_FRACTION * (layoutParams?.linkDistance ?? DEFAULT_LINK_DISTANCE),
@@ -900,18 +1104,38 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     const { nodes: unionNodeList, exitingIds } = unionNodes(graphData.nodes, outgoing)
     transitionRef.current = null
 
+    // The incoming picture's band replaces the outgoing one's outright — same lifecycle as the
+    // transition ref. Its basisMul is sized for whichever flex surface the branch below installs
+    // (the plain incoming set on a hard swap, the ghost-carrying union otherwise); band nodes
+    // occupy the leading indices of both, and a ghost tail keeps its zeros (no label candidacy).
+    const hardSwap = kind === 'fresh' || exitingIds.length === 0
+    const nextBand = buildBand(hardSwap ? incomingIds.length : unionNodeList.length)
+    bandRef.current = nextBand
+
     if (import.meta.env.DEV) {
       console.debug('[SigmaGraphView] swap', {
         kind, births: births.size, exits: exitingIds.length, alpha: policy.alpha,
       })
+      if (nextBand) {
+        console.debug('[SigmaGraphView] band', {
+          mounted: true, from: nextBand.geometry.from, to: nextBand.geometry.to, p: nextBand.targetP,
+        })
+      } else if (prevBand) {
+        console.debug('[SigmaGraphView] band', {
+          unmounted: true, from: prevBand.geometry.from, to: prevBand.geometry.to, p: prevBand.p,
+        })
+      }
     }
 
-    // Nothing to animate. Either nothing is leaving (the LLM cluster-naming path rewrites labels on
-    // the same node set), or this is a fresh world — where every ghost would be travelling out of a
-    // picture that has nothing to do with the incoming one. Hard swap.
-    if (kind === 'fresh' || exitingIds.length === 0) {
+    // Nothing to animate. Either nothing is leaving — which is every CLEAN band mount and unmount:
+    // mounting, the whole outgoing plateau is in the union; unmounting at an edge, the vanished
+    // stratum was harvested at size exactly 0 and skipped — or this is a fresh world, where every
+    // ghost would be travelling out of a picture that has nothing to do with the incoming one.
+    // Hard swap; only a FORCED mid-band unmount (a drill click, the cluster-view toggle) falls
+    // through to the ghost machinery below.
+    if (hardSwap) {
       layer.clear()
-      setFlexSurface(incomingIds, attrsById, undefined)
+      setFlexSurface(incomingIds, attrsById, nextBand?.basisMul)
       return
     }
 
@@ -1000,10 +1224,15 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       finalAttrsById: attrsById,
     }
 
-    const basisMul = new Float32Array(unionNodeList.length)
-    for (let i = 0; i < unionNodeList.length; i++) basisMul[i] = attrsById.has(unionNodeList[i].id) ? 1 : 0
+    // Label candidacy over the union surface: a live band's basisMul (weights per frame, ghost
+    // tail zeroed) when one is mounting, else the plain real-1 / ghost-0 mask.
+    let basisMul = nextBand?.basisMul
+    if (!basisMul) {
+      basisMul = new Float32Array(unionNodeList.length)
+      for (let i = 0; i < unionNodeList.length; i++) basisMul[i] = attrsById.has(unionNodeList[i].id) ? 1 : 0
+    }
     setFlexSurface(unionNodeList.map(node => node.id), union.attrsById, basisMul)
-  }, [graph, graphData, nodesById, attrsById, pictureKey, genealogy, birthAnchor, layoutGraphInput, layoutParams, darkMode, getNodeSize, getNodeColor, getEdgeColor, getTweenLayer, setFlexSurface])
+  }, [graph, graphData, nodesById, attrsById, edgeAttrs, pictureKey, genealogy, birthAnchor, bandSpec, layout, layoutGraphInput, layoutParams, darkMode, getNodeSize, getNodeColor, getEdgeColor, getTweenLayer, setFlexSurface, applyBandNow])
 
   // Seed + pin + start, on mount and on every graph change. Declared AFTER useForceLayout, so
   // the kernel for this graph is already built and `layout.ids` already matches it; declared
@@ -1018,7 +1247,13 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // exact coordinates they were being drawn at and newborns on the ring around their parent.
     // There is nothing to hide and nothing to ease: the union's very first paint is already
     // continuous with the last frame of the outgoing picture.
-    writePositions(positions, layout.ids, attrsById)
+    //
+    // A live band applies its whole first frame here instead — positions AND channels — so the
+    // renderer about to receive this graph never paints a coarse disc at the (0, 0) placeholder
+    // or a stratum at full presence it should not have.
+    const band = bandRef.current
+    if (band) applyBandNow(band, positions)
+    else writePositions(positions, layout.ids, attrsById)
     // A FRESH picture gets its frame outright, ease state and all: there is nothing to animate FROM
     // (the previous graph's frame belongs to a different world), and an ease left over from the
     // outgoing graph must not keep running against the incoming one's box.
@@ -1035,7 +1270,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     }
     runLabelPass()
     startLoop()
-  }, [attrsById, layout, seedBBox, startLoop, displayedBBox, runLabelPass])
+  }, [attrsById, layout, seedBBox, startLoop, displayedBBox, runLabelPass, applyBandNow])
 
   // A layoutParams change is folded into the kernel by useForceLayout's own param effect
   // (which runs first) and reheats alpha there. All that is left is to wake the loop so a
@@ -1074,15 +1309,19 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       nodeReducer: (node, data) => {
         const latest = latestPropsRef.current
         const transition = transitionRef.current
+        const band = bandRef.current
         // During a transition the union graph is on the renderer, so the lookup has to be the
         // union's (it is a superset of the incoming graph's).
         const graphNode = transition ? transition.nodesById.get(node) : latest.nodesById.get(node)
         const displayName = graphNode ? latest.getNodeDisplayName(graphNode) : ''
-        // The tween owns SIZE for the length of the transition: that is what makes a departing node
-        // visibly shrink away and an arriving one grow in from nothing instead of popping into
-        // existence at full radius.
+        // SIZE, in ownership order: the tween while a transition runs (departures shrink away,
+        // arrivals grow in), then the band's p-scaled channel (base·p / base·(1−p)), then the
+        // plateau answer. The hidden threshold is what takes a stratum at presence ~0 off the
+        // GPU entirely — sigma would otherwise draw size 0 as a 2px dot.
         const tweenSize = transition ? transition.sizeById.get(node) : undefined
-        const size = tweenSize ?? (graphNode ? latest.getNodeSize(graphNode) : 1)
+        const size = tweenSize
+          ?? band?.channels.sizeById.get(node)
+          ?? (graphNode ? latest.getNodeSize(graphNode) : 1)
         const hidden = size <= TRANSITION_HIDE_BELOW
         const labelled = Boolean(graphNode) && !hidden && (
           (graphNode !== undefined && isExpanderNode(graphNode))
@@ -1095,10 +1334,12 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
           y: data.y,
           nodeType: data.nodeType,
           size,
-          // The tween owns COLOUR too, for the nodes whose colour is in flight: a newborn arrives
-          // in its parent's colour and resolves to its own, a ghost leaves in its successor's. Only
-          // those nodes are in the map; everything else takes the ordinary lookup.
+          // COLOUR takes the same ownership order. Transition: a newborn arrives in its parent's
+          // colour, a ghost leaves in its successor's. Band: each child fades parent -> own as p
+          // rises. Only nodes whose colour is actually in flight are in either map; everything
+          // else takes the ordinary lookup.
           color: transition?.colorById.get(node)
+            ?? band?.channels.colorById.get(node)
             ?? (graphNode ? nodeDisplayColor(graphNode, latest.getNodeColor) : UNKNOWN_NODE_COLOR),
           label: labelled ? displayName : '',
           hoverLabel: displayName,
@@ -1152,7 +1393,12 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     renderer.on('clickNode', ({ node }) => {
       // Swallow the click that trails a drag (see dragRef / lib/dragState.ts).
       if (dragRef.current.moved) return
-      latestPropsRef.current.onNodeClick(node)
+      // Mid-band, the midpoint law decides what a click means (lib/bandFrame.ts bandClickTarget):
+      // a dominant node takes it as itself, a sub-dominant child hands it to its disc, and a
+      // mostly-dissolved disc swallows it outright.
+      const band = bandRef.current
+      const target = band ? bandClickTarget(node, band.plan, band.p) : node
+      if (target) latestPropsRef.current.onNodeClick(target)
     })
     // `schedule: true` — coalesce into sigma's next render frame instead of a synchronous full
     // re-process. Sigma's hover pass ignores preventSigmaDefault entirely (mousemove is emitted at
@@ -1172,13 +1418,25 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // state actually moves — core/camera.ts). A resize changes the viewport the cull and the
     // centre-distance ranking are measured against, so it wants the same pass.
     const camera = renderer.getCamera()
-    // The ladder's input. `isAnimated()` is the honest "this reading is mid-flight" flag: Camera
-    // .animate nulls its nextFrame BEFORE the final setState (core/camera.ts), so the LAST updated
-    // event of any camera animation — including a wheel notch's own 250ms zoom — arrives with
-    // isAnimated() false, and a burst of notches only ever completes its last animation. That is
-    // free wheel-storm coalescing: the owner ignores every animating reading outright.
+    // The ladder's input, and — mid-band — the crossfade's. Every reading drives the band's
+    // targetP (a pure function of the ratio over the band geometry), animating ones included:
+    // that is what makes a wheel notch's own 250ms zoom BE the morph and a reversed wheel reverse
+    // it. `isAnimated()` still rides along for the publisher, whose one remaining use for it is
+    // gating the demotion back to a plateau on a reading taken at rest — Camera.animate nulls its
+    // nextFrame BEFORE the final setState (core/camera.ts), so the LAST updated event of any
+    // animation arrives with isAnimated() false. The targetP write comes FIRST: when that final
+    // resting reading demotes the band, the swap effect it triggers settles the outgoing band to
+    // exactly this target before harvesting it.
     const onCameraUpdated = (state: CameraState) => {
       scheduleLabelPassRef.current()
+      const band = bandRef.current
+      if (band) {
+        const target = bandProgress(band.geometry.enter, band.geometry.top, altitudeFromCameraRatio(state.ratio))
+        if (target !== band.targetP) {
+          band.targetP = target
+          startLoopRef.current()
+        }
+      }
       latestPropsRef.current.onCameraRatio?.(state.ratio, camera.isAnimated())
     }
     camera.on('updated', onCameraUpdated)
@@ -1206,8 +1464,10 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // goes into the kernel as a pin instead of into the graph: `pin` fixes the node's dense
     // slot, so the rest of the layout flows around the dragged node and the per-frame write-back
     // reproduces the pinned coordinates verbatim (integrate() skips fixed nodes). Expander and
-    // cluster nodes are ordinary nodes here. A ghost mid-transition is not in the kernel at all,
-    // so `pin` rejects it and only the camera suppression applies.
+    // cluster nodes are ordinary nodes here ON A PLATEAU; inside a band the coarse discs are not
+    // kernel bodies (they are drawn at their members' mean) and the midpoint gate in moveBody
+    // turns a sub-dominant press into a camera pan. A ghost mid-transition is not in the kernel
+    // at all, so `pin` rejects it and only the camera suppression applies.
     //
     // Three things are NOT stock, each with its own module: the state machine and its button gate
     // (lib/dragState.ts), the frozen pointer -> world map (lib/dragMapping.ts), and the d3 energy
@@ -1298,6 +1558,17 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
         endDrag()
         return
       }
+      // THE BAND'S DRAG MIDPOINT LAW: a sub-dominant node (a child below half presence, a disc
+      // past it) is not draggable — the press ends here WITHOUT preventSigmaDefault, so the
+      // gesture falls through to the captor and becomes an ordinary camera pan. A dominant child
+      // is a kernel body and drags exactly as on a plateau; a dominant disc falls through to the
+      // pin below, which rejects it (discs are never kernel bodies) the same way it rejects a
+      // transition ghost.
+      const band = bandRef.current
+      if (band && bandWeightOf(drag.nodeId, band.plan, band.p) < 0.5) {
+        endDrag()
+        return
+      }
       // Suppress the camera pan (the captor bails out on sigmaDefaultPrevented right after
       // emitting mousemovebody) and the browser's own text selection / native drag — for EVERY
       // live drag, including a ghost whose pin is about to be rejected. Doing this after the pin
@@ -1339,6 +1610,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       window.clearTimeout(clearMovedTimerRef.current)
       raf.remove(labelSlot)
       transitionRef.current = null
+      bandRef.current = null
       tweenLayerRef.current?.clear()
       renderer.kill()
       rendererRef.current = null
@@ -1351,6 +1623,17 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   useEffect(() => {
     const renderer = rendererRef.current
     if (!renderer) return
+
+    // A parked mid-band hold has its edge colours mixed toward the OLD stage colour; the frame
+    // loop is not running to re-read the theme, so a flip re-mixes them here before the repaint.
+    // (While the loop runs this is redundant — the next frame does the same thing.)
+    const band = bandRef.current
+    if (band && band.p >= 0) {
+      applyBandEdgeFrame(
+        band.edgeAttrs, band.edgeSides, band.edgeBaseColors, band.edgeBaseLabels,
+        stageColor(darkMode), band.p,
+      )
+    }
 
     const wanted = transitionRef.current?.graph ?? graph
     if (renderer.getGraph() !== wanted) {

@@ -273,6 +273,42 @@ export function buildClusterLevelGraph(
   return buildClusterViewGraph(graphData, clusterLevels, EMPTY_CLUSTER_PATH, level)
 }
 
+/**
+ * The band view: TWO adjacent whole levels in one graph, for the continuous zoom crossfade.
+ * `fromLevel` is the coarser side, `toLevel` the finer (or < 0 for the leaf), and the union is
+ * exactly the concatenation of the two level views — every cluster of `fromLevel`, then every
+ * node of `toLevel`, links likewise. Nothing here mixes the strata: there are no cross-level
+ * links, and each half is byte-for-byte what buildClusterLevelGraph would return for it (the
+ * renderer's presence channel is what fades one into the other; this builder only supplies both).
+ *
+ * ORDER IS LOAD-BEARING: sigma draws nodes in graph order, so putting the coarse half FIRST is
+ * what paints the fine children on top of their half-dissolved parent discs rather than under
+ * them. Tests pin this.
+ *
+ * If EITHER level is missing from the hierarchy there is no band to show; the input graph comes
+ * back by reference, same as the level builder's own missing-level guard.
+ */
+export function buildClusterBandGraph(
+  graphData: NormalizedGraphData,
+  clusterLevels: GraphClusterLevel[],
+  fromLevel: number,
+  toLevel: number,
+): NormalizedGraphData {
+  const coarse = buildClusterViewGraph(graphData, clusterLevels, EMPTY_CLUSTER_PATH, fromLevel)
+  const fine = buildClusterViewGraph(graphData, clusterLevels, EMPTY_CLUSTER_PATH, toLevel)
+  if (coarse === graphData || fine === graphData) return graphData
+
+  const nodes = [...coarse.nodes, ...fine.nodes]
+  const links = [...coarse.links, ...fine.links]
+  return {
+    nodes,
+    links,
+    csr: buildGraphCsr({ nodes, links }),
+    clusterLevels: graphData.clusterLevels,
+    clusterDebug: graphData.clusterDebug,
+  }
+}
+
 export function realNodeIds(nodes: GraphNode[]): Set<string> {
   return new Set(nodes.filter(node => !isExpanderNode(node) && !isClusterNode(node)).map(node => node.id))
 }

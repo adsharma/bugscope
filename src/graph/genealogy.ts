@@ -25,10 +25,15 @@ import { getClusterNodeId, parseClusterNodeId, parseExpanderNodeId } from './clu
 // R10 — WHY EXPANSION SWAPS ARE SAFE ACROSS A LEIDEN RENUMBER. The real backend re-runs clustering
 // on every expansion, and Leiden is free to renumber every cluster: `__cluster__:0:3` before an
 // expansion and after it are not the same set of nodes, so an ancestor match across an expansion
-// would be a lie. It never happens, because expander nodes only ever appear at the LEAF rung
-// (buildClusterViewGraph keeps them only when currentLevelNumber < 0), so both sides of an
-// expansion swap are real node ids — which the backend does not renumber. Cluster ids are only ever
-// compared across drill/morph swaps, where the hierarchy is the same object on both sides.
+// would be a lie. On every PLATEAU it never happens, because expander nodes only appear where
+// currentLevelNumber < 0 (buildClusterViewGraph), so both sides of an expansion swap are real node
+// ids — which the backend does not renumber. The one residual case is an expansion clicked inside
+// the LEAF BAND, whose fine half carries the expander while cluster discs are still on screen:
+// there a renumbered cluster id can be matched across the swap. That degrades gracefully — a
+// same-id cluster is treated as a survivor and holds its drawn position, and at worst a newborn is
+// warm-seeded at a cluster that shifted meaning for one swap — and the next resting reading
+// rebuilds the band from the new hierarchy. Cluster ids are otherwise only compared across
+// drill/morph swaps, where the hierarchy is the same object on both sides.
 
 export interface Genealogy {
   /** The node's ancestors, most specific first. Empty for an id the source graph does not place. */

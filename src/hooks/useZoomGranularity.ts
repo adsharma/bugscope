@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { GraphClusterLevel } from '../types/graph.ts'
 import {
-  INITIAL_LADDER_STATE,
-  LADDER_PENDING_TIMEOUT_MS,
+  INITIAL_ZOOM_VIEW,
   altitudeFromCameraRatio,
   buildZoomLadder,
-  stepLadder,
+  resolveZoomView,
+  sameZoomView,
+  zoomViewRungKey,
 } from '../lib/zoomLadder.ts'
-import type { LadderState } from '../lib/zoomLadder.ts'
+import type { ZoomView } from '../lib/zoomLadder.ts'
 
 interface ZoomGranularityParams {
   clusterLevels: GraphClusterLevel[]
@@ -16,81 +17,62 @@ interface ZoomGranularityParams {
 }
 
 /**
- * Camera zoom as cluster granularity: which cluster level the view should be showing right now.
+ * Camera zoom as cluster granularity: which view of the hierarchy the camera altitude says should
+ * be on screen — a resting level (plateau), or a band where two adjacent levels crossfade.
  *
- * The machine lives in a REF, not in state. Camera moves arrive at pointer-event rates and only a
- * vanishing fraction of them mean anything — one React state write per RUNG CHANGE, zero per camera
- * event, is the whole point. `zoomLevel` is therefore the only reactive output, and it is `null`
- * on the base rung so App can keep calling the ordinary drill builder there (which produces exactly
- * the same graph as the coarsest ladder rung — see buildClusterLevelGraph) and a dormant ladder
- * changes nothing at all.
+ * The current view lives in a REF, not in state. Camera moves arrive at pointer-event rates and
+ * only a vanishing fraction of them mean anything — one React state write per VIEW CHANGE (a
+ * plateau or band crossing), zero per camera event, is the whole point. The crossfade progress p
+ * inside a band never touches React at all: it is a pure function of the camera ratio, computed
+ * per frame inside SigmaGraphView. `zoomView` is therefore the only reactive output, and its base
+ * plateau carries level `null` so App can keep calling the ordinary drill builder there (which
+ * produces exactly the same graph as the coarsest ladder rung — see buildClusterLevelGraph) and a
+ * dormant ladder changes nothing at all.
+ *
+ * There is no settle handshake any more. The old discrete ladder had to wait for the picture to
+ * land before acting on an altitude (idle/pending phases, a watchdog, an onViewSettled prop chain
+ * from the renderer's park branch) because a rung swap replayed the whole level. A band mounts
+ * BOTH levels, so the only irreversible step left is the demotion back to a plateau — and
+ * resolveZoomView already gates that on a resting reading. Everything else acts immediately.
  */
 export function useZoomGranularity({ clusterLevels, enabled }: ZoomGranularityParams) {
   const ladder = useMemo(() => buildZoomLadder(clusterLevels.map(level => level.level)), [clusterLevels])
   // Fewer than two rungs is nothing to zoom between.
   const active = enabled && ladder.levels.length >= 2
 
-  const [level, setLevel] = useState<number | null>(null)
-  const stateRef = useRef<LadderState>(INITIAL_LADDER_STATE)
-  const pendingTimerRef = useRef(0)
+  const [zoomView, setZoomView] = useState<ZoomView>(INITIAL_ZOOM_VIEW)
+  const viewRef = useRef<ZoomView>(INITIAL_ZOOM_VIEW)
 
-  // A new hierarchy (or switching the ladder off) invalidates the rung outright: the level numbers
-  // it indexes may not even exist any more.
+  // A new hierarchy (or switching the ladder off) invalidates the view outright: the level numbers
+  // and band edges it carries may not even exist any more.
   /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
-    stateRef.current = INITIAL_LADDER_STATE
-    window.clearTimeout(pendingTimerRef.current)
-    pendingTimerRef.current = 0
-    setLevel(null)
+    viewRef.current = INITIAL_ZOOM_VIEW
+    setZoomView(INITIAL_ZOOM_VIEW)
   }, [ladder, active])
   /* eslint-enable react-hooks/set-state-in-effect */
 
-  useEffect(() => () => { window.clearTimeout(pendingTimerRef.current) }, [])
-
-  const publish = useCallback((next: LadderState) => {
-    const prev = stateRef.current
-    stateRef.current = next
-    if (next.index === prev.index) return
-
-    window.clearTimeout(pendingTimerRef.current)
-    pendingTimerRef.current = 0
-    if (next.phase === 'pending') {
-      // The watchdog. 'pending' is released by the view telling us it landed; a kernel that never
-      // cools (or a settle we somehow miss) would otherwise freeze the ladder there forever.
-      pendingTimerRef.current = window.setTimeout(() => {
-        pendingTimerRef.current = 0
-        if (stateRef.current.phase === 'pending') {
-          stateRef.current = { ...stateRef.current, phase: 'idle' }
-        }
-      }, LADDER_PENDING_TIMEOUT_MS)
-    }
-
-    if (import.meta.env.DEV) {
-      console.debug('[useZoomGranularity] rung', {
-        from: prev.index,
-        to: next.index,
-        level: ladder.levels[next.index],
-        x: next.x,
-      })
-    }
-    setLevel(next.index === 0 ? null : ladder.levels[next.index])
-  }, [ladder])
-
   /**
-   * Every camera move. Animating readings are dropped ENTIRELY — not even recorded — which is
-   * load-bearing: `state.x` has to mean "the altitude the camera last came to REST at", and a zoom
-   * animation's intermediate ratios are not that. The fork's camera only reports isAnimated() false
-   * on an animation's final event, so one wheel notch yields exactly one reading.
+   * Every camera move, animating readings included — a wheel notch's own 250ms zoom is exactly
+   * what mounts a band mid-flight (the animation IS the crossfade). What an animating reading may
+   * NOT do is demote a band to a plateau; resolveZoomView holds the band until a reading taken at
+   * rest, which the fork guarantees for the final `updated` event of any camera animation.
    */
   const onCameraRatio = useCallback((ratio: number, animating: boolean) => {
-    if (!active || animating) return
-    publish(stepLadder(ladder, stateRef.current, { type: 'altitude', x: altitudeFromCameraRatio(ratio) }))
-  }, [active, ladder, publish])
-
-  const onViewSettled = useCallback(() => {
     if (!active) return
-    publish(stepLadder(ladder, stateRef.current, { type: 'settled' }))
-  }, [active, ladder, publish])
+    const prev = viewRef.current
+    const next = resolveZoomView(ladder, altitudeFromCameraRatio(ratio), prev, !animating)
+    if (sameZoomView(prev, next)) return
+    viewRef.current = next
+    if (import.meta.env.DEV) {
+      console.debug('[useZoomGranularity] view', {
+        from: zoomViewRungKey(prev),
+        to: zoomViewRungKey(next),
+        x: altitudeFromCameraRatio(ratio),
+      })
+    }
+    setZoomView(next)
+  }, [active, ladder])
 
-  return { zoomLevel: level, onCameraRatio, onViewSettled }
+  return { zoomView, onCameraRatio }
 }

@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest'
 import {
   INCREMENTAL_ALPHA_MAX,
   INCREMENTAL_ALPHA_MIN,
+  MORPH_BIRTH_ALPHA,
+  MORPH_SURVIVOR_ALPHA,
   classifySwap,
   swapPolicy,
 } from './swapClass.ts'
@@ -19,7 +21,7 @@ describe('classifySwap', () => {
   it('is fresh whenever the world changed, whatever else moved with it', () => {
     expect(classifySwap(key(), key({ world: 2 }))).toBe('fresh')
     // A new load resets the path and the rung too; the world still decides.
-    expect(classifySwap(key({ path: '1:0', rung: 1 }), key({ world: 2 }))).toBe('fresh')
+    expect(classifySwap(key({ path: '1:0', rung: 'L1' }), key({ world: 2 }))).toBe('fresh')
   })
 
   it('is incremental for an expansion, even though it rewrites the path', () => {
@@ -32,21 +34,28 @@ describe('classifySwap', () => {
     expect(classifySwap(key({ path: '1:0/0:2' }), key({ path: '1:0' }))).toBe('drill')
   })
 
-  it('is a morph when only the rung moved', () => {
-    expect(classifySwap(key(), key({ rung: 0 }))).toBe('morph')
-    expect(classifySwap(key({ rung: 1 }), key({ rung: null }))).toBe('morph')
+  it('is a morph when only the rung moved, whichever shapes the rung strings take', () => {
+    expect(classifySwap(key(), key({ rung: 'L0' }))).toBe('morph')
+    expect(classifySwap(key({ rung: 'L1' }), key({ rung: null }))).toBe('morph')
+    // Plateau <-> band and band <-> band crossings are rung moves like any other.
+    expect(classifySwap(key({ rung: 'L1' }), key({ rung: 'B1:0' }))).toBe('morph')
+    expect(classifySwap(key({ rung: 'B1:0' }), key({ rung: 'L0' }))).toBe('morph')
+    expect(classifySwap(key({ rung: 'B1:0' }), key({ rung: 'B0:-1' }))).toBe('morph')
+    expect(classifySwap(key({ rung: null }), key({ rung: 'B1:0' }))).toBe('morph')
   })
 
   it('takes the path over the rung when both moved', () => {
     // Entering a drill turns the ladder off, so both change at once — and it is a drill, which is
     // the kind that keeps the camera fit.
-    expect(classifySwap(key({ rung: 1 }), key({ path: '1:0', rung: null }))).toBe('drill')
+    expect(classifySwap(key({ rung: 'L1' }), key({ path: '1:0', rung: null }))).toBe('drill')
+    expect(classifySwap(key({ rung: 'B1:0' }), key({ path: '1:0', rung: null }))).toBe('drill')
   })
 
   it('is incremental for two identical keys (an in-place edit of the same node set)', () => {
     // LLM cluster naming: setGraphData with the same nodes and new labels. Nothing in the picture
-    // identity moves, which is exactly what makes it recognisable.
-    expect(classifySwap(key({ path: '1:0', rung: 2 }), key({ path: '1:0', rung: 2 }))).toBe('incremental')
+    // identity moves, which is exactly what makes it recognisable — a band rung included.
+    expect(classifySwap(key({ path: '1:0', rung: 'L2' }), key({ path: '1:0', rung: 'L2' }))).toBe('incremental')
+    expect(classifySwap(key({ rung: 'B1:0' }), key({ rung: 'B1:0' }))).toBe('incremental')
   })
 })
 
@@ -60,7 +69,15 @@ describe('swapPolicy', () => {
   })
 
   it('warm-starts a morph and DISARMS the fit (the camera is the input to the swap)', () => {
-    expect(swapPolicy('morph', 0)).toEqual({ warmSeed: true, alpha: 0.3, preserveFrame: true, armFit: false })
+    expect(swapPolicy('morph', 0.25)).toEqual({ warmSeed: true, alpha: 0.3, preserveFrame: true, armFit: false })
+  })
+
+  it('gives a morph birth energy only when the kernel actually has births', () => {
+    // Mounting a band from its coarse plateau births every child; from its fine plateau the
+    // kernel bodies are the picture already on screen, and 0.3 would visibly stir a held state.
+    expect(swapPolicy('morph', 1).alpha).toBe(MORPH_BIRTH_ALPHA)
+    expect(swapPolicy('morph', 0.01).alpha).toBe(MORPH_BIRTH_ALPHA)
+    expect(swapPolicy('morph', 0).alpha).toBe(MORPH_SURVIVOR_ALPHA)
   })
 
   it('preserves the frame on every non-fresh kind', () => {

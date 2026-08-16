@@ -10,9 +10,13 @@
 //                — cold Halton start, full energy, hard re-pin of the frame, camera re-fit.
 //   drill        The same world seen down a different PATH: a cluster opened, a breadcrumb clicked.
 //                The user asked to be taken somewhere, so the camera follows (fit armed).
-//   morph        The same world at a different RUNG: the zoom ladder swapped cluster levels. The
-//                camera is the INPUT to this swap, so re-fitting it would move the rung, which
-//                would swap again — the fit must stay disarmed or the ladder never terminates.
+//   morph        The same world at a different RUNG of the zoom ladder — a plateau showing a
+//                different level, a band (two levels crossfading) mounting or unmounting, or one
+//                band chaining into the next. The camera is the INPUT to this swap, so re-fitting
+//                it would move the rung, which would swap again — the fit must stay disarmed or
+//                the ladder never terminates. (Inside a band the presence value is ALSO a pure
+//                function of the camera ratio, which is the same rule one level down: nothing a
+//                morph does may write the camera.)
 //   incremental  The same picture, edited: an expansion revealing nodes, or an in-place data edit
 //                such as the LLM writing cluster names back onto the same node set. Most of the
 //                picture is literally unchanged and must not move at all.
@@ -37,7 +41,11 @@ export interface PictureKey {
   world: number
   expansion: number
   path: string
-  rung: number | null
+  /** The zoom ladder's view identity (lib/zoomLadder.ts zoomViewRungKey): null for the base
+   *  plateau, `L{n}` for a plateau, `B{from}:{to}` for a band. Plateau <-> band and band <-> band
+   *  crossings are rung changes like any other — the classification does not care which shape the
+   *  rung string takes, only whether it moved. */
+  rung: string | null
 }
 
 export interface SwapPolicy {
@@ -72,14 +80,23 @@ export function classifySwap(prev: PictureKey | null, next: PictureKey): SwapCla
 export const INCREMENTAL_ALPHA_MIN = 0.1
 export const INCREMENTAL_ALPHA_MAX = 0.4
 
+/** Morph energy when the swap introduces kernel births (children fanning out of a parent)… */
+export const MORPH_BIRTH_ALPHA = 0.3
+/** …and when every kernel body is a survivor (e.g. mounting a band from its fine plateau: the
+ *  bodies are the same nodes at the same coordinates, and stirring a settled picture the user is
+ *  merely scrubbing over would make the hold state drift). */
+export const MORPH_SURVIVOR_ALPHA = 0.1
+
 /**
  * What the swap is allowed to do to the kernel, the frame and the camera.
  *
- * `birthFraction` is the share of the incoming picture that is NEWBORN (0..1), and it is read only
- * by the incremental branch: an expansion that adds two nodes to fifty needs barely any energy to
- * absorb them, while one that doubles the graph needs enough to open up real space. The clamp keeps
- * both ends honest — never zero (the seams would never relax) and never so hot that the surviving
- * picture, which the user is looking at, reshuffles underneath them.
+ * `birthFraction` is the share of the incoming KERNEL that is NEWBORN (0..1) — bodies the picture
+ * on screen was not drawing. The incremental branch scales with it: an expansion that adds two
+ * nodes to fifty needs barely any energy to absorb them, while one that doubles the graph needs
+ * enough to open up real space. The clamp keeps both ends honest — never zero (the seams would
+ * never relax) and never so hot that the surviving picture, which the user is looking at,
+ * reshuffles underneath them. The morph branch reads it as a boolean: births need room to fan out
+ * (0.3), a pure-survivor morph must barely stir (0.1).
  */
 export function swapPolicy(kind: SwapClass, birthFraction: number): SwapPolicy {
   switch (kind) {
@@ -88,7 +105,12 @@ export function swapPolicy(kind: SwapClass, birthFraction: number): SwapPolicy {
     case 'drill':
       return { warmSeed: true, alpha: 0.3, preserveFrame: true, armFit: true }
     case 'morph':
-      return { warmSeed: true, alpha: 0.3, preserveFrame: true, armFit: false }
+      return {
+        warmSeed: true,
+        alpha: birthFraction > 0 ? MORPH_BIRTH_ALPHA : MORPH_SURVIVOR_ALPHA,
+        preserveFrame: true,
+        armFit: false,
+      }
     case 'incremental':
       return {
         warmSeed: true,
