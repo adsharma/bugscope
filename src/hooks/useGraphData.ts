@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Dispatch, RefObject, SetStateAction } from 'react'
+import type { Dispatch, SetStateAction } from 'react'
 import type {
   ClusterPathItem,
   Database,
@@ -17,12 +17,6 @@ import {
 } from '../graph/clusters.ts'
 import { normalizeGraphData } from '../graph/normalize.ts'
 
-// The only slice of the force-graph handle the fetch path touches. The ref itself still
-// lives in App with the rest of the force-renderer paraphernalia.
-interface ZoomableGraphHandle {
-  zoomToFit: (durationMs: number) => void
-}
-
 interface UseGraphDataParams {
   databases: Database[]
   selectedId: number
@@ -31,7 +25,6 @@ interface UseGraphDataParams {
   resetClusterNameRequests: () => void
   setError: Dispatch<SetStateAction<string | null>>
   setSearchError: Dispatch<SetStateAction<string | null>>
-  graphRef: RefObject<ZoomableGraphHandle | null>
 }
 
 /**
@@ -51,7 +44,6 @@ export function useGraphData({
   resetClusterNameRequests,
   setError,
   setSearchError,
-  graphRef,
 }: UseGraphDataParams) {
   const [graphData, setGraphData] = useState<GraphData>({ nodes: [], links: [] })
   const [schemaGraphData, setSchemaGraphData] = useState<GraphData>({ nodes: [], links: [] })
@@ -120,11 +112,6 @@ export function useGraphData({
           setClusterPath([])
           setFocusedNodeId(null)
           finishGraphFetch()
-          setTimeout(() => {
-            if (graphRef.current) {
-              graphRef.current.zoomToFit(400)
-            }
-          }, 500)
         })
         .catch(err => {
           console.error('Graph fetch failed', err)
@@ -141,11 +128,6 @@ export function useGraphData({
           setClusterPath([])
           setFocusedNodeId(null)
           finishGraphFetch()
-          setTimeout(() => {
-            if (graphRef.current) {
-              graphRef.current.zoomToFit(400)
-            }
-          }, 500)
         })
         .catch(err => {
           console.error('Graph fetch failed', err)
@@ -153,7 +135,7 @@ export function useGraphData({
           finishGraphFetch()
         })
     }
-  }, [selectedId, databases.length, currentLlmClusterConfig, resetClusterNameRequests, setError, graphRef])
+  }, [selectedId, databases.length, currentLlmClusterConfig, resetClusterNameRequests, setError])
 
   const fetchSchemaGraphData = useCallback((force = false) => {
     if (databases.length === 0) {

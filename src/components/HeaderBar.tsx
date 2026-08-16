@@ -7,7 +7,6 @@ import type {
   NormalizedGraphData,
 } from '../types/graph.ts'
 import type { ClusterBreadcrumb } from '../hooks/useClusterNavigation.ts'
-import type { RendererKind } from '../hooks/useViewSettings.ts'
 
 interface HeaderBarProps {
   displayedLoading: boolean
@@ -24,13 +23,11 @@ interface HeaderBarProps {
   focusedNodeId: string | null
   databases: Database[]
   schemaLoading: boolean
-  renderer: RendererKind
   darkMode: boolean
   onShowClusters: () => void
   onBreadcrumbClick: (index: number) => void
   onToggleClusterView: () => void
   onShowSchema: () => void
-  onSelectRenderer: (renderer: RendererKind) => void
   onToggleTheme: () => void
 }
 
@@ -49,13 +46,11 @@ export function HeaderBar({
   focusedNodeId,
   databases,
   schemaLoading,
-  renderer,
   darkMode,
   onShowClusters,
   onBreadcrumbClick,
   onToggleClusterView,
   onShowSchema,
-  onSelectRenderer,
   onToggleTheme,
 }: HeaderBarProps) {
   return (
@@ -114,20 +109,6 @@ export function HeaderBar({
             </button>
           </div>
         )}
-        <div className="renderer-toggle" aria-label="Renderer">
-          <button
-            className={renderer === 'sigma' ? 'active' : ''}
-            onClick={() => onSelectRenderer('sigma')}
-          >
-            Sigma
-          </button>
-          <button
-            className={renderer === 'force' ? 'active' : ''}
-            onClick={() => onSelectRenderer('force')}
-          >
-            Force
-          </button>
-        </div>
         <button
           className="theme-toggle"
           onClick={onToggleTheme}

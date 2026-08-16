@@ -1,5 +1,3 @@
-import type { GraphNode } from '../types/graph.ts'
-
 export interface SigmaLabelData {
   x: number
   y: number
@@ -21,24 +19,6 @@ export interface SigmaEdgeLabelNodeData {
   x: number
   y: number
   size: number
-}
-
-// Structural stand-ins for the react-force-graph-2d node/link objects, so this module
-// does not depend on that package. They mirror App.tsx's ForceGraph* adapter types.
-type ForceGraphNodeObject = GraphNode & {
-  x?: number
-  y?: number
-}
-
-type ForceGraphPosition = ForceGraphNodeObject & {
-  x: number
-  y: number
-}
-
-type ForceGraphLinkObject = {
-  label: string
-  source?: string | number | ForceGraphNodeObject
-  target?: string | number | ForceGraphNodeObject
 }
 
 export function drawRoundedRect(
@@ -235,48 +215,5 @@ export function drawSigmaEdgeLabelBox(
   context.fill()
   context.fillStyle = textColor
   context.fillText(label, boxX + paddingX, centerY)
-  context.restore()
-}
-
-export function getForceEndpointPosition(endpoint: ForceGraphLinkObject['source']): ForceGraphPosition | null {
-  if (!endpoint || typeof endpoint !== 'object') return null
-  if (typeof endpoint.x !== 'number' || typeof endpoint.y !== 'number') return null
-  return endpoint as ForceGraphPosition
-}
-
-export function drawForceSchemaLinkLabel(
-  link: ForceGraphLinkObject,
-  context: CanvasRenderingContext2D,
-  globalScale: number,
-  textColor: string,
-  backgroundColor: string,
-) {
-  if (!link.label) return
-  const source = getForceEndpointPosition(link.source)
-  const target = getForceEndpointPosition(link.target)
-  if (!source || !target) return
-
-  const midX = (source.x + target.x) / 2
-  const midY = (source.y + target.y) / 2
-  const fontSize = Math.max(2.5, 12 / globalScale)
-  const paddingX = 5 / globalScale
-  const paddingY = 3 / globalScale
-
-  context.save()
-  context.font = `600 ${fontSize}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`
-  context.textAlign = 'center'
-  context.textBaseline = 'middle'
-
-  const textWidth = context.measureText(link.label).width
-  const boxWidth = textWidth + paddingX * 2
-  const boxHeight = fontSize + paddingY * 2
-  const boxX = midX - boxWidth / 2
-  const boxY = midY - boxHeight / 2
-
-  context.fillStyle = backgroundColor
-  drawRoundedRect(context, boxX, boxY, boxWidth, boxHeight, 4 / globalScale)
-  context.fill()
-  context.fillStyle = textColor
-  context.fillText(link.label, midX, midY)
   context.restore()
 }
