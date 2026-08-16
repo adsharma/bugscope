@@ -20,6 +20,7 @@ import {
   isExpanderNode,
 } from './graph/clusters.ts'
 import { getNodeDisplayName } from './graph/display.ts'
+import { buildGenealogy } from './graph/genealogy.ts'
 import { expandSchemaSelfLinks, normalizeGraphData } from './graph/normalize.ts'
 import { createFirstEncounterPalette, EDGE_COLOR_PALETTE, NODE_COLOR_PALETTE } from './graph/palette.ts'
 import './App.css'
@@ -79,6 +80,9 @@ function App() {
     focusedNodeId,
     setFocusedNodeId,
     lastExpandedNodeIds,
+    worldId,
+    expansionId,
+    expansionAnchor,
     customQueryRef,
     fetchGraphData,
     fetchSchemaGraphData,
@@ -151,17 +155,27 @@ function App() {
   const visibleSchemaGraphData = useMemo(() => (
     expandSchemaSelfLinks(normalizedSchemaGraphData)
   ), [normalizedSchemaGraphData])
-  // The identity of the PICTURE, deliberately excluding the zoom rung: a rung swap keeps this
-  // stable, which is how SigmaGraphView knows to morph in place instead of re-fitting the camera
-  // (a re-fit would move the camera, which would move the rung, which would swap again). Everything
-  // else that produces a genuinely different picture IS in here.
-  const frameKey = useMemo(() => [
-    graphViewMode,
-    normalizedGraphData,
-    visibleSchemaGraphData,
-    clusterViewEnabled,
-    visibleClusterPathKey,
-  ] as const, [graphViewMode, normalizedGraphData, visibleSchemaGraphData, clusterViewEnabled, visibleClusterPathKey])
+  // The identity of the PICTURE, split into the four things that can move independently (see
+  // lib/swapClass.ts, which turns a pair of these into a swap kind and the policy for it). The two
+  // counters come from useGraphData because payload identity cannot tell a new graph from an
+  // in-place rewrite of the same one; the path and the rung are the two navigations.
+  //
+  // `graphViewMode` is deliberately absent: the data and schema views are separate MOUNTS of
+  // SigmaGraphView (the `key` below), so a mode switch is never a swap for it to classify.
+  const pictureKey = useMemo(() => ({
+    world: worldId,
+    expansion: expansionId,
+    path: visibleClusterPathKey,
+    rung: zoomLevel,
+  }), [worldId, expansionId, visibleClusterPathKey, zoomLevel])
+  // Who came from whom, for the transition (graph/genealogy.ts). Built from the SOURCE graph, so it
+  // answers for every rung, drill and expansion of it without being rebuilt per picture. The schema
+  // view shares the prop and gets empty chains for its own ids, which is the right answer: a schema
+  // graph has no hierarchy.
+  const genealogy = useMemo(
+    () => buildGenealogy(normalizedGraphData, clusterLevels),
+    [normalizedGraphData, clusterLevels],
+  )
   const displayedGraphData = graphViewMode === 'schema' ? visibleSchemaGraphData : visibleGraphData
   const displayedGraphSourceData = graphViewMode === 'schema' ? schemaGraphData : graphData
   const displayedLoading = graphViewMode === 'schema' ? schemaLoading : loading
@@ -308,7 +322,12 @@ function App() {
         />
 
         <div className="graph-container">
-          {!displayedLoading && !displayedError && displayedGraphSourceData.nodes.length > 0 && (
+          {/* Deliberately NOT gated on `displayedLoading`. Unmounting the view for the length of a
+              fetch killed the renderer, lost the camera, and made every expansion a cold re-layout
+              plus a re-fit — the picture the user clicked in vanished and came back rearranged.
+              The header already says "Loading…", and the stale picture stays interactive; the
+              expansion in-flight guard in useGraphData is what keeps that safe. */}
+          {!displayedError && displayedGraphSourceData.nodes.length > 0 && (
             <SigmaGraphView
               key={`${graphViewMode}-sigma`}
               graphData={displayedGraphData}
@@ -318,7 +337,9 @@ function App() {
               darkMode={darkMode}
               alwaysShowEdgeLabels={graphViewMode === 'schema'}
               layoutParams={layoutParams}
-              frameKey={frameKey}
+              pictureKey={pictureKey}
+              genealogy={genealogy}
+              birthAnchor={graphViewMode === 'schema' ? null : expansionAnchor}
               onCameraRatio={onCameraRatio}
               onViewSettled={onViewSettled}
               getNodeDisplayName={getDisplayName}

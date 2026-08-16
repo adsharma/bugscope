@@ -15,6 +15,7 @@ import {
   parseClusterNodeId,
   realNodeIds,
 } from '../graph/clusters.ts'
+import type { BirthAnchor } from '../graph/genealogy.ts'
 import { normalizeGraphData } from '../graph/normalize.ts'
 
 interface UseGraphDataParams {
@@ -55,12 +56,31 @@ export function useGraphData({
   const [clusterViewEnabled, setClusterViewEnabled] = useState(true)
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null)
   const [lastExpandedNodeIds, setLastExpandedNodeIds] = useState<Set<string>>(() => new Set())
+  // --- picture identity (lib/swapClass.ts) -------------------------------------------------
+  // Two counters, because "is this a different picture?" cannot be answered from the payload: the
+  // LLM naming path replaces graphData with a graph that has the same nodes and different labels,
+  // which is indistinguishable from a fresh load by identity and must not be treated as one.
+  //   worldId     bumped by every load that produces a genuinely NEW graph.
+  //   expansionId bumped by an expansion, which is a superset of the picture it replaces.
+  // Neither is bumped by cluster naming, which is what makes it classify as an in-place edit.
+  const [worldId, setWorldId] = useState(0)
+  const [expansionId, setExpansionId] = useState(0)
+  // The clicked expander and the nodes its expansion revealed. The hierarchy cannot express this
+  // link (at the leaf rung no cluster is on screen to be anyone's parent), and it is the one the
+  // eye expects: the new nodes come out of the "+7" the user just clicked.
+  const [expansionAnchor, setExpansionAnchor] = useState<BirthAnchor | null>(null)
 
   // Written synchronously by the query box's onChange/Reset handlers, because the
   // 3-second debounce timer reads it at fire time — an effect-based mirror would land
   // too late. See useLatest for why that helper must not be retrofitted here.
   const customQueryRef = useRef<string>('')
   const graphRequestInFlightRef = useRef<string | null>(null)
+  // The expansion equivalent, and the reason it exists: the graph view now stays MOUNTED and
+  // interactive while an expansion is in flight (App no longer unmounts it on `loading`), so a
+  // second click on another expander would fire a second expand_node against the same visible node
+  // set and the two responses would race. Mirrors graphRequestInFlightRef; a ref, not state,
+  // because the guard has to hold from the click that starts the request, not from the re-render.
+  const expandInFlightRef = useRef(false)
 
   const fetchGraphData = useCallback(() => {
     if (databases.length === 0) {
@@ -108,6 +128,8 @@ export function useGraphData({
           console.info('Graph cluster debug:', data.clusterDebug)
           resetClusterNameRequests()
           setGraphData(data)
+          setWorldId(id => id + 1)            // a genuinely new picture: nothing on screen survives it
+          setExpansionAnchor(null)
           setLastExpandedNodeIds(new Set())
           setClusterPath([])
           setFocusedNodeId(null)
@@ -124,6 +146,8 @@ export function useGraphData({
           console.info('Graph cluster debug:', data.clusterDebug)
           resetClusterNameRequests()
           setGraphData(data)
+          setWorldId(id => id + 1)            // a genuinely new picture: nothing on screen survives it
+          setExpansionAnchor(null)
           setLastExpandedNodeIds(new Set())
           setClusterPath([])
           setFocusedNodeId(null)
@@ -183,6 +207,8 @@ export function useGraphData({
         const levels = buildCommunityClusterLevels(normalized)
         resetClusterNameRequests()
         setGraphData(data)
+        setWorldId(id => id + 1)              // a neighbourhood is a new world, not an edit of this one
+        setExpansionAnchor(null)
         setClusterViewEnabled(levels.length > 0)
         setClusterPath(getClusterPathForNode(normalized, levels, node.id))
         setFocusedNodeId(node.id)
@@ -198,8 +224,10 @@ export function useGraphData({
   const handleNodeClick = useCallback((nodeId: string) => {
     const node = graphData.nodes.find(item => item.id === nodeId)
     if (!node?.expansionKind || node.expansionKind !== 'node' || !node.expandNodeId) return
+    if (expandInFlightRef.current) return
     const expandedNodeId = node.expandNodeId
 
+    expandInFlightRef.current = true
     setLoading(true)
     setError(null)
     invokeCommand<GraphData>('expand_node', {
@@ -220,14 +248,25 @@ export function useGraphData({
         })
         resetClusterNameRequests()
         setGraphData(data)
+        setExpansionId(id => id + 1)
+        // The nodes this expansion revealed are born out of the expander that was clicked — which
+        // is `nodeId` (the expander's own id), not `expandedNodeId` (the node it hangs off).
+        setExpansionAnchor({ id: nodeId, forIds: highlightedNodeIds })
         setLastExpandedNodeIds(highlightedNodeIds)
-        setClusterPath(getClusterPathForNode(normalized, levels, expandedNodeId))
+        // Only a drill has a path to rewrite. From the root ladder, leaving the path empty is what
+        // makes an expansion a pure SUPERSET swap — the rung stays where it is, nothing dies but
+        // the expander that was clicked, and the picture the user is looking at simply gains nodes.
+        // (Rewriting it there would drill to the expanded node's cluster, killing the whole rest of
+        // the graph as a side effect of clicking "+7".)
+        setClusterPath(path => (path.length === 0 ? path : getClusterPathForNode(normalized, levels, expandedNodeId)))
         setFocusedNodeId(expandedNodeId)
         setLoading(false)
+        expandInFlightRef.current = false
       })
       .catch(err => {
         setError(String(err))
         setLoading(false)
+        expandInFlightRef.current = false
       })
   }, [graphData, selectedId, currentLlmClusterConfig, resetClusterNameRequests, setError])
 
@@ -261,6 +300,9 @@ export function useGraphData({
     focusedNodeId,
     setFocusedNodeId,
     lastExpandedNodeIds,
+    worldId,
+    expansionId,
+    expansionAnchor,
     customQueryRef,
     fetchGraphData,
     fetchSchemaGraphData,

@@ -1,13 +1,19 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react'
 import { IcebugSigmaGraph, Sigma } from '../vendor/sigma-runtime.js'
 import type { CameraState, Extent } from '../vendor/sigma-runtime.js'
-import type { GraphNode, NormalizedGraphData } from '../types/graph.ts'
+import type { GraphNode, NormalizedGraphData, NormalizedGraphLink } from '../types/graph.ts'
 import { isExpanderNode } from '../graph/clusters.ts'
 import { graphCsrArrays } from '../graph/csr.ts'
 import { drawSigmaEdgeLabel, drawSigmaLabel, drawSigmaNode } from '../graph/draw.ts'
+import { resolveBirths, resolveDeaths } from '../graph/genealogy.ts'
+import type { BirthAnchor, Genealogy } from '../graph/genealogy.ts'
 import { useForceLayout } from '../hooks/useForceLayout.ts'
-import type { BBox } from '../lib/forceSeam.ts'
+import type { SeedPlan } from '../hooks/useForceLayout.ts'
+import type { BBox, MutablePosition } from '../lib/forceSeam.ts'
 import { bboxCovers, positionsBBox, toForceGraphInput, writePositions } from '../lib/forceSeam.ts'
+import { classifySwap, swapPolicy } from '../lib/swapClass.ts'
+import type { PictureKey } from '../lib/swapClass.ts'
+import { BIRTH_RING_FRACTION, buildWarmSeed } from '../lib/warmSeed.ts'
 import { beginBboxEase, bboxesEqual, stepBboxEase } from '../lib/bboxEase.ts'
 import type { BBoxEase } from '../lib/bboxEase.ts'
 import { createDragMapping, sameCameraState } from '../lib/dragMapping.ts'
@@ -24,16 +30,21 @@ import {
 } from '../lib/dragState.ts'
 import type { DragState } from '../lib/dragState.ts'
 import {
+  TRANSITION_HIDE_BELOW,
+  applyColorFrame,
+  applyEdgeFrame,
   applyTweenFrame,
   bboxSpan,
+  buildColorFades,
   fillTweenTargets,
   isTransitionDone,
-  reconcileOptsFor,
   seedTargets,
-  transitionEndEpsilon,
+  stepEdgeMix,
+  transitionOpts,
+  unionLinks,
   unionNodes,
 } from '../lib/drillTransition.ts'
-import type { OutgoingNode } from '../lib/drillTransition.ts'
+import type { ColorFade, EdgeLifecycle, EnteringNode, OutgoingNode } from '../lib/drillTransition.ts'
 import type { ReconcileOpts } from '../lib/sage/field/lod/keyedTween.ts'
 import { affineFromProbes, fillFlexPositions, labelFlexParams, sameIdSet } from '../lib/labelFlex.ts'
 import { raf } from '../lib/rafLoop.ts'
@@ -58,6 +69,12 @@ interface SigmaNodeDisplayAttributes extends SigmaNodeAttributes {
   label: string
   hoverLabel: string
   isNewlyExpanded: boolean
+  // A node too small to be worth drawing. NOT the same as size 0: sigma's applyNodeDefaults
+  // rewrites a falsy size to 2 (sigma.ts:75), so "size 0" reaches the GPU as a 2px dot — which is
+  // exactly what every dead ghost used to leave behind for the rest of a transition. The node
+  // program skips a hidden item outright, and the edge program skips any edge with a hidden
+  // endpoint, which is what takes a dead ghost's edges with it.
+  hidden: boolean
   // Sigma runs its OWN label competition on top of ours: process() buckets every node into a
   // labelGrid and renderLabels() draws only what `getLabelsToDisplay(cameraRatio, labelDensity)`
   // returns, plus whatever carries forceLabel (sigma.ts:1013-1014). Leaving that on would mean two
@@ -85,15 +102,21 @@ interface SigmaGraphViewProps {
   alwaysShowEdgeLabels: boolean
   layoutParams?: Partial<ForceParams>
   /**
-   * Identity of the PICTURE the graph belongs to, excluding anything the camera itself decides.
-   *
-   * Two consecutive graphs that share a frameKey are the same picture at a different granularity —
-   * a zoom-driven expand/collapse — and that swap must NOT re-arm the auto-fit or hard-reset the
-   * pinned frame: the camera is the input that caused the swap, so resetting it to the fit would
-   * change the very altitude the ladder is reading and the two would chase each other forever.
-   * A changed frameKey is a genuinely new picture and behaves exactly as it always has.
+   * Identity of the PICTURE this graph is (lib/swapClass.ts). Two consecutive keys are what decide
+   * what KIND of swap the graph change is — a new world, a drill, a rung morph, an in-place edit —
+   * and therefore how much of the picture on screen the incoming one inherits: whether the kernel
+   * is warm-started, how much energy it gets, whether the pinned frame survives, and whether the
+   * camera re-fits. Every one of those answers is wrong for at least one of the four kinds, which
+   * is why the classification exists rather than a single "is this new?" boolean.
    */
-  frameKey?: unknown
+  pictureKey: PictureKey
+  /**
+   * Who came from whom in the SOURCE graph (graph/genealogy.ts): the parent a newborn is seeded at
+   * and the successor a ghost travels into, both by identity rather than by proximity.
+   */
+  genealogy: Genealogy
+  /** The clicked expander and the nodes it revealed — a birth link the hierarchy cannot express. */
+  birthAnchor?: BirthAnchor | null
   /** Every camera move, with whether it is mid-animation (a settling zoom, our own fit). */
   onCameraRatio?: (ratio: number, animating: boolean) => void
   /** The picture landed: kernel settled, no transition, no bbox ease. */
@@ -114,10 +137,25 @@ const SIGMA_EXPANDED_BACKGROUND_COLOR = 'rgba(254, 243, 199, 0.96)'
 const SIGMA_HOVER_TEXT_COLOR = '#111827'
 const SIGMA_HOVER_BACKGROUND_COLOR = 'rgba(255, 255, 255, 0.98)'
 const SIGMA_EDGE_LABEL_TEXT_COLOR = '#111827'
+// Expanders are the one node kind whose colour is not the palette's to decide, and '#999' is what a
+// node the current lookup cannot resolve falls back to.
+const EXPANDER_NODE_COLOR = '#f59e0b'
+const UNKNOWN_NODE_COLOR = '#999'
+
+// The colour a node is drawn in when nothing is fading it. Shared by the reducer and by the
+// transition's colour channel, which needs the same answer for a node in the OUTGOING picture.
+function nodeDisplayColor(node: GraphNode, getNodeColor: (node: GraphNode) => string): string {
+  return isExpanderNode(node) ? EXPANDER_NODE_COLOR : getNodeColor(node)
+}
 
 // Deterministic layout: the same graph always lands in the same arrangement (Halton init +
 // seeded PCG inside the kernel — no Math.random anywhere in the sim).
 const FORCE_SEED = 42
+
+// The kernel's own link rest length (useForceLayout's DEFAULT_PARAMS), for the caller that does not
+// override it. Only the birth-ring radius reads this — it is a fraction of the natural node spacing,
+// so it has to know what that spacing is.
+const DEFAULT_LINK_DISTANCE = 30
 
 // Sigma recomputes its graph -> [0,1]² normalization from the node extent on EVERY full refresh
 // (sigma.ts process():736-747), so an unpinned frame would rescale every single frame and make
@@ -152,6 +190,13 @@ const SETTLED_BBOX_PADDING = 1
 // no-op at home and a real animation for a camera the user (or a drill) moved away from home.
 const FIT_DURATION_MS = 400
 
+// What an edge fades to and from: the canvas behind it (--bg-primary, src/index.css). An edge mixed
+// all the way to this is indistinguishable from the background, which is what "not drawn yet" and
+// "gone" both have to look like.
+function stageColor(darkMode: boolean) {
+  return darkMode ? '#1a1a1a' : '#ffffff'
+}
+
 function sigmaLabelBackgroundColor(darkMode: boolean) {
   return darkMode ? 'rgba(248, 250, 252, 0.94)' : 'rgba(255, 255, 255, 0.9)'
 }
@@ -168,6 +213,10 @@ interface SigmaGraphBundle {
   graph: IcebugSigmaGraph<SigmaNodeAttributes, SigmaEdgeAttributes>
   nodesById: Map<string, GraphNode>
   attrsById: Map<string, SigmaNodeAttributes>
+  /** The edge attribute objects, in LINK order. IcebugSigmaGraph keeps these very objects (it
+   *  indexes them back through the CSR's edgeIds), which is what lets a transition frame fade an
+   *  edge by mutating one. */
+  edgeAttrs: SigmaEdgeAttributes[]
 }
 
 // One IcebugSigmaGraph plus the two lookups the render path needs. Shared by the per-graphData
@@ -225,14 +274,19 @@ function buildSigmaGraphBundle(
     edgeKeys,
   })
 
-  return { graph, nodesById, attrsById }
+  return { graph, nodesById, attrsById, edgeAttrs: edgeAttributes }
 }
 
 // The graph identity the RENDERER is currently showing, plus everything a later swap needs to know
 // about the picture it is replacing. Held in a ref rather than derived, because the transition has
 // to read the outgoing surface DURING the commit that already produced the incoming one.
-interface RenderedBundle extends SigmaGraphBundle {
+interface RenderedBundle {
+  graph: IcebugSigmaGraph<SigmaNodeAttributes, SigmaEdgeAttributes>
+  nodesById: Map<string, GraphNode>
+  attrsById: Map<string, SigmaNodeAttributes>
   getNodeSize: (node: GraphNode) => number
+  /** The links of the picture this bundle is drawing — the outgoing half of the next union. */
+  links: readonly NormalizedGraphLink[]
 }
 
 // A drill in flight. `graph` is on the renderer; `finalGraph` is what replaces it at the end.
@@ -242,20 +296,28 @@ interface ActiveTransition {
   attrsById: Map<string, SigmaNodeAttributes>
   /** Per-node display size for this frame — the reducer prefers it over getNodeSize. */
   sizeById: Map<string, number>
+  /** Per-node display colour for the nodes whose colour is in flight (births and ghosts only). */
+  colorById: Map<string, string>
+  colorFades: ColorFade[]
   /** Union nodes that the incoming graph does NOT contain: the ghosts travelling out. */
   exitingIds: string[]
+  /** The union's own links, so an interrupted transition can carry the ghost edges into the next. */
+  links: NormalizedGraphLink[]
+  /** The union's live edge attribute objects, and the two things a frame needs to write them: which
+   *  picture each edge belongs to, and the colour it had before any fading started. */
+  edgeAttrs: SigmaEdgeAttributes[]
+  edgeKinds: EdgeLifecycle[]
+  edgeBaseColors: string[]
+  /** Shared 0 -> 1 fade progress for BOTH colour channels: every fade in a swap starts on the same
+   *  frame, so one number describes all of them. */
+  mix: number
   /** Reused TweenTarget objects, refilled from the kernel every frame (the layout is settling). */
   targets: TweenTarget[]
   /** Interleaved displayed positions for the union, for the grow-only bbox pin. */
   scratch: Float32Array
-  /** Reconcile knobs, sized from the pinned frame ONCE at transition start. Re-deriving them per
-   *  frame meant a mid-flight bbox change (a grow re-pin, or now the bbox ease running through
-   *  every intermediate value) retuned the adoption radius and the end epsilon UNDER a transition
-   *  that was already half finished — the transition would start against one set of thresholds and
-   *  end against another. */
+  /** Reconcile knobs, built ONCE at transition start — they carry this swap's `successorOf`, which
+   *  is a fact about THESE two node sets and must not be re-derived from a later picture. */
   opts: ReconcileOpts
-  /** Likewise: the "survivors have caught up" threshold, frozen at transition start. */
-  endEpsilon: number
   frames: number
   finalGraph: IcebugSigmaGraph<SigmaNodeAttributes, SigmaEdgeAttributes>
   finalIds: string[]
@@ -273,7 +335,7 @@ interface FlexSurface {
   basisMul: Float32Array | undefined
 }
 
-export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, frameKey, onCameraRatio, onViewSettled, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: SigmaGraphViewProps) {
+export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, pictureKey, genealogy, birthAnchor, onCameraRatio, onViewSettled, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: SigmaGraphViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const rendererRef = useRef<Sigma<SigmaNodeAttributes, SigmaEdgeAttributes> | null>(null)
   const hoveredEdgeRef = useRef<string | null>(null)
@@ -318,15 +380,18 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   const prevBundleRef = useRef<RenderedBundle | null>(null)
   const flexSurfaceRef = useRef<FlexSurface | null>(null)
   const labelIdsRef = useRef<Set<string>>(new Set())
-  // Set on every graph identity change EXCEPT a morph (see frameKey), consumed by that graph's
-  // FIRST settle. A drag or a param reheat re-settles without re-arming it, so the camera is never
-  // yanked out from under the user.
+  // Set by the swap policy (armFit), consumed by that graph's FIRST settle. A drag or a param
+  // reheat re-settles without re-arming it, so the camera is never yanked out from under the user.
   const fitPendingRef = useRef(false)
-  // The frameKey the CURRENT picture was committed with, and the answer the transition effect left
-  // for the seed effect: "this swap is a morph, keep the frame you already have". Refs rather than
-  // derived state because both are written and read inside effects of the same commit.
-  const prevFrameKeyRef = useRef<unknown>(undefined)
+  // The key the CURRENT picture was committed with, and the answer the transition effect left for
+  // the seed effect: "this swap preserves the frame you already have". Refs rather than derived
+  // state because both are written and read inside effects of the same commit.
+  const prevPictureKeyRef = useRef<PictureKey | null>(null)
   const preserveFrameRef = useRef(false)
+  // Where the NEXT kernel starts (hooks/useForceLayout.ts). Written by the transition LAYOUT effect
+  // below and read by useForceLayout's build PASSIVE effect — in that order, in the same commit,
+  // which is the whole reason the seam is a ref and not a prop.
+  const seedPlanRef = useRef<SeedPlan | null>(null)
 
   // Lazily constructed so a render never allocates one it throws away.
   const tweenLayerRef = useRef<KeyedTweenLayer | null>(null)
@@ -343,7 +408,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   // The kernel's view of the graph. Same memo key as the sigma graph below, so the kernel and
   // the attribute objects are always rebuilt on the same commit.
   const layoutGraphInput = useMemo(() => toForceGraphInput(graphData), [graphData])
-  const layout = useForceLayout({ graphInput: layoutGraphInput, params: layoutParams, seed: FORCE_SEED })
+  const layout = useForceLayout({ graphInput: layoutGraphInput, params: layoutParams, seed: FORCE_SEED, seedPlanRef })
 
   // Only structural inputs rebuild the graph. `getEdgeColor` is listed because edge
   // styling is still baked into the graph, but the parent memoizes it with no
@@ -542,9 +607,12 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     void renderer.getCamera().animatedReset({ duration: FIT_DURATION_MS })
   }, [])
 
-  // Hand position ownership back to the plain per-frame write and put the real graph on the
-  // renderer. Nothing jumps: the union shares the incoming graph's attribute objects, so the
-  // coordinates the last transition frame drew are already the incoming graph's coordinates.
+  // Drop the ghosts and put the real graph on the renderer. Nothing jumps, for two reasons: the
+  // union shares the incoming graph's ATTRIBUTE OBJECTS, so the coordinates on screen are already
+  // the incoming graph's coordinates, and the incoming graph's own edge attributes were never the
+  // ones the transition faded (the union built its own throwaway set). What leaves with the union
+  // is exactly what should: the ghosts, and the two scalar channels that were overriding the
+  // reducer's ordinary answers.
   const finishTransition = useCallback(() => {
     const transition = transitionRef.current
     if (!transition) return
@@ -562,9 +630,9 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     if (!transition) return false
     const latest = latestPropsRef.current
     // Targets are re-read from the kernel EVERY frame: the incoming layout is still settling, so a
-    // snapshot taken at the start of the drill would be aiming at coordinates that no longer exist
-    // by the time the sprites arrive. The RECONCILE KNOBS are the opposite — frozen at transition
-    // start (see ActiveTransition.opts), so a bbox that moves mid-flight cannot retune them.
+    // snapshot taken at the start of the drill would aim the ghosts at coordinates their successors
+    // have already left. The RECONCILE KNOBS are the opposite — frozen at transition start (see
+    // ActiveTransition.opts).
     transition.targets.length = fillTweenTargets(
       transition.targets, latest.layout.ids, positions, latest.nodesById, latest.getNodeSize,
     )
@@ -575,19 +643,33 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       transition.attrsById,
       transition.sizeById,
       transition.exitingIds,
-      dragRef.current.nodeId,
     )
+    // The two colour channels. One shared progress value for the whole transition, and the stage
+    // colour is re-read from the live props every frame so a theme flip mid-swap fades to the
+    // right colour.
+    transition.mix = stepEdgeMix(transition.mix)
+    applyEdgeFrame(
+      transition.edgeAttrs,
+      transition.edgeKinds,
+      transition.edgeBaseColors,
+      stageColor(latest.darkMode),
+      transition.mix,
+    )
+    applyColorFrame(transition.colorFades, transition.colorById, transition.mix)
     transition.frames += 1
-    if (isTransitionDone(result, transition.frames, transition.endEpsilon)) {
+    if (isTransitionDone(result, transition.frames)) {
       finishTransition()
       return false
     }
     return true
   }, [getTweenLayer, finishTransition])
 
-  // The frame. SHAPE IS LOAD-BEARING: tick() -> transition -> position write -> bbox -> repaint ->
-  // label pass. `advanced` is computed up front because the park test has to see whether the KERNEL
-  // moved, independently of whether the TRANSITION or the BBOX EASE is still moving pixels.
+  // The frame. SHAPE IS LOAD-BEARING: tick() -> position write -> transition -> bbox -> repaint ->
+  // label pass. The transition writes AFTER the position write and on top of it, never instead of
+  // it: the kernel owns position now, and the transition owns only what is not in the kernel (the
+  // ghosts) plus the scalar channels. `advanced` is computed up front because the park test has to
+  // see whether the KERNEL moved, independently of whether the TRANSITION or the BBOX EASE is still
+  // moving pixels.
   //
   // WHY THE LABEL PASS RUNS AFTER THE REPAINT. The competition probes sigma's own graphToViewport,
   // which composes the normalization (rebuilt only inside process(), i.e. by a refresh) with a
@@ -607,15 +689,17 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     const advanced = latest.layout.tick()
     const positions = latest.layout.readPositions()
 
-    // --- transition slot ---
-    // While a transition owns the picture it owns EVERY displayed position, entering and surviving
-    // nodes included (their targets are the kernel's live output, so they still track the layout —
-    // they just approach it rather than teleporting onto it). The plain write is the other branch,
-    // never both.
+    // --- position, then the transition on top of it ---
+    // THE KERNEL OWNS POSITION, always — survivors and newborns alike, transition or not. It can,
+    // because it was warm-started from the picture that was on screen: there is no discontinuity
+    // for a tween to hide any more. What is left for the transition layer is what the kernel has no
+    // opinion about: the GHOSTS (nodes in neither the graph nor the kernel, travelling into their
+    // successor) and the scalar channels (size, colour). Both write on top of this, never instead
+    // of it.
     let transitionActive = false
     if (positions) {
+      writePositions(positions, latest.layout.ids, latest.attrsById)
       if (transitionRef.current) transitionActive = stepTransition(positions)
-      else writePositions(positions, latest.layout.ids, latest.attrsById)
     }
 
     const atRest = !advanced && latest.layout.isSettled() && !transitionActive
@@ -723,11 +807,20 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     return parkLoop
   }, [graph, parkLoop])
 
-  // Where a drill becomes an animation. IcebugSigmaGraph cannot gain or lose nodes, so the swap is
-  // staged through a UNION graph — incoming nodes plus the ones on their way out — and the vendored
-  // KeyedTweenLayer owns every displayed position until the last ghost is gone. The kernel for the
-  // incoming graph is built by useForceLayout's own effect and starts settling immediately; the
-  // tween chases its live output rather than a snapshot.
+  // EVERY GRAPH SWAP PASSES THROUGH HERE, and this is where it is decided what the incoming picture
+  // inherits from the outgoing one. Three things happen, in this order:
+  //
+  //   1. CLASSIFY (lib/swapClass.ts). A new world, a drill, a rung morph or an in-place edit —
+  //      four kinds, one policy table, because the right answer for the kernel, the frame and the
+  //      camera is different for each and no single "is this new?" boolean can express that.
+  //   2. SEED (lib/warmSeed.ts, via the SeedPlan ref). Written HERE, from a layout effect, and
+  //      consumed by useForceLayout's build effect later in the same commit — so the kernel for the
+  //      incoming graph is built already holding the picture on screen. Everything downstream is
+  //      downstream of that: no teleport, no adoption, no eased survivor positions.
+  //   3. STAGE THE GHOSTS. IcebugSigmaGraph cannot gain or lose nodes, so the swap is staged
+  //      through a UNION graph — incoming nodes plus the ones on their way out — which stays on the
+  //      renderer until the last ghost has shrunk away. The vendored KeyedTweenLayer owns those
+  //      ghosts and the size/colour channels for that long, and nothing else.
   //
   // Deliberately separate from the park effect above, and deliberately WITHOUT a cleanup: it has to
   // list every value it reads (all of which move in lockstep with `graph` today), and a re-run that
@@ -735,31 +828,26 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   // any future drift between those values and `graph` parks the loop without anything restarting it.
   useLayoutEffect(() => {
     const prev = prevBundleRef.current
-    const prevFrameKey = prevFrameKeyRef.current
+    const prevKey = prevPictureKeyRef.current
     // BOTH refs are written before the early return: StrictMode re-invokes this effect on the same
-    // commit, and a frameKey recorded only on the branch that does work would be one commit stale
-    // for the swap after it.
-    prevBundleRef.current = { graph, nodesById, attrsById, getNodeSize }
-    prevFrameKeyRef.current = frameKey
+    // commit, and a key recorded only on the branch that does work would be one commit stale for
+    // the swap after it.
+    prevBundleRef.current = { graph, nodesById, attrsById, getNodeSize, links: graphData.links }
+    prevPictureKeyRef.current = pictureKey
     // `prev.graph === graph` means nothing structural happened and there is nothing to transition
     // between.
     if (prev && prev.graph === graph) return
 
-    // A MORPH: same picture, different granularity (the zoom ladder swapped the cluster level).
-    // The camera is the INPUT to that swap, so re-arming the fit here would animate the camera back
-    // to ratio 1, which reads as altitude 1, which is the base rung, which swaps the graph again —
-    // an infinite ladder loop. Suppressing the fit is what makes the ladder terminate; the tween
-    // below still runs, so the expand/collapse is still an animation.
-    // `frameKey === undefined` is a caller that does not use the ladder at all; treating two
-    // undefineds as the same picture would silently kill the auto-fit for it forever.
-    const morph = prev !== null && frameKey !== undefined && prevFrameKey === frameKey
-    preserveFrameRef.current = morph
-    if (!morph) fitPendingRef.current = true
     const layer = getTweenLayer()
+    const incomingIds = graphData.nodes.map(node => node.id)
 
+    // The first picture of this mount: nothing to inherit from, so the kernel keeps its own cold
+    // Halton start and the frame is seeded outright.
     if (!prev) {
+      preserveFrameRef.current = false
+      fitPendingRef.current = true
       layer.clear()
-      setFlexSurface(graphData.nodes.map(node => node.id), attrsById, undefined)
+      setFlexSurface(incomingIds, attrsById, undefined)
       return
     }
 
@@ -772,27 +860,70 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     const sourceAttrs = active ? active.attrsById : prev.attrsById
     const sourceSizes = active ? active.sizeById : null
     const outgoing: OutgoingNode[] = []
+    const drawnById = new Map<string, MutablePosition>()
     for (const [id, node] of sourceNodes) {
       const attrs = sourceAttrs.get(id)
       if (!attrs) continue
       const size = sourceSizes?.get(id)
       if (size === 0) continue                    // a ghost that already faded out; do not revive it
       outgoing.push({ node, x: attrs.x, y: attrs.y, size: size ?? prev.getNodeSize(node) })
+      drawnById.set(id, { x: attrs.x, y: attrs.y })
+    }
+
+    // --- what kind of swap is this, and what does the incoming picture inherit? ---------------
+    const kind = classifySwap(prevKey, pictureKey)
+    const entering = incomingIds.filter(id => !drawnById.has(id))
+    const outgoingIds = new Set(drawnById.keys())
+    const births = resolveBirths(entering, outgoingIds, genealogy, birthAnchor)
+    const policy = swapPolicy(kind, incomingIds.length > 0 ? entering.length / incomingIds.length : 0)
+
+    preserveFrameRef.current = policy.preserveFrame
+    if (policy.armFit) fitPendingRef.current = true
+
+    // THE WARM START (step 2 above): survivors at the exact coordinates they are being drawn at,
+    // newborns on a small ring around their TRUE parent, and `alpha` as this swap's energy —
+    // enough to relax the seams, not enough to reshuffle the part of the picture the user is
+    // looking at. A `fresh` swap gets an empty plan and keeps the kernel's own cold start.
+    seedPlanRef.current = {
+      input: layoutGraphInput,
+      positions: policy.warmSeed
+        ? buildWarmSeed({
+          ids: incomingIds,
+          drawnById,
+          parentById: births,
+          ring: BIRTH_RING_FRACTION * (layoutParams?.linkDistance ?? DEFAULT_LINK_DISTANCE),
+        })
+        : new Map(),
+      alpha: policy.alpha,
     }
 
     const { nodes: unionNodeList, exitingIds } = unionNodes(graphData.nodes, outgoing)
     transitionRef.current = null
 
-    // Nothing is leaving (the LLM cluster-naming path rewrites labels on the same node set), so
-    // there is nothing to animate out and no adoption source for anything entering. Hard swap.
-    if (exitingIds.length === 0) {
+    if (import.meta.env.DEV) {
+      console.debug('[SigmaGraphView] swap', {
+        kind, births: births.size, exits: exitingIds.length, alpha: policy.alpha,
+      })
+    }
+
+    // Nothing to animate. Either nothing is leaving (the LLM cluster-naming path rewrites labels on
+    // the same node set), or this is a fresh world — where every ghost would be travelling out of a
+    // picture that has nothing to do with the incoming one. Hard swap.
+    if (kind === 'fresh' || exitingIds.length === 0) {
       layer.clear()
-      setFlexSurface(graphData.nodes.map(node => node.id), attrsById, undefined)
+      setFlexSurface(incomingIds, attrsById, undefined)
       return
     }
 
+    // The union's edges: the incoming set plus whatever the outgoing picture had and the incoming
+    // one does not. Both sides were built with this same `getEdgeColor` already, so assembling the
+    // union assigns no NEW palette key and cannot shift any existing edge colour.
+    const { links: unionLinkList, kinds: edgeKinds } = unionLinks(
+      graphData.links,
+      active ? active.links : prev.links,
+    )
     const union = buildSigmaGraphBundle(
-      { nodes: unionNodeList, links: graphData.links },
+      { nodes: unionNodeList, links: unionLinkList },
       getEdgeColor,
       attrsById,
     )
@@ -805,39 +936,74 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       ghost.y = item.y
     }
 
-    // The seed: one reconcile against the outgoing set at its own current position and size. Every
-    // sprite is born on its own target, so the ease is a no-op and nothing moves — but from the
-    // next frame on those sprites are what entering nodes adopt and what exiting nodes travel from.
-    // The knobs are derived from the frame the transition STARTS in and then held (see
-    // ActiveTransition.opts): the frame itself moves while the drill runs.
-    const span = bboxSpan(bboxTargetRef.current ?? customBBoxRef.current)
-    const opts = reconcileOptsFor(span)
-    layer.clear()
-    layer.reconcile(seedTargets(outgoing), opts)
+    // Where each ghost is going: the node that actually succeeds it, by identity. `null` — a
+    // splitting parent, whose children are being born out of it — means fade in place, which the
+    // old spatial merge could not express and got wrong every time (it slid the parent sideways
+    // into whichever child happened to be nearest).
+    const deaths = resolveDeaths(exitingIds, new Set(incomingIds), genealogy)
 
+    // The seed: one reconcile against the outgoing set at its own current position and size, plus
+    // the entering set at radius 0 (the grow-in). Every sprite is born on its own target, so the
+    // ease is a no-op and nothing moves — but from the next frame on those sprites are the ones
+    // travelling out and the ones growing in.
+    const enteringSeeds: EnteringNode[] = entering.map(id => {
+      const seeded = seedPlanRef.current?.positions.get(id)
+      return { id, x: seeded?.x ?? 0, y: seeded?.y ?? 0 }
+    })
+    const opts = transitionOpts(key => deaths.get(key) ?? null)
+    layer.clear()
+    layer.reconcile(seedTargets(outgoing, enteringSeeds), opts)
+
+    // The size channel's starting point. Ghosts and survivors at the size they are drawn at;
+    // newborns at 0, because the reducer prefers this map over getNodeSize and the very first paint
+    // of the union must not show them at full radius. (This used to be produced by running a whole
+    // transition frame from inside the seed effect — a hack that only existed because that frame
+    // also owned position.)
     const sizeById = new Map<string, number>()
     for (const item of outgoing) sizeById.set(item.node.id, item.size)
+    for (const id of entering) sizeById.set(id, 0)
+
+    // The edge channel's starting point, for the same reason: the union graph is about to be put on
+    // the renderer, and an entering edge must be AT the stage colour on that first paint rather
+    // than at full strength between two endpoints that have not arrived yet.
+    const edgeBaseColors = union.edgeAttrs.map(attr => attr.color)
+    applyEdgeFrame(union.edgeAttrs, edgeKinds, edgeBaseColors, stageColor(darkMode), 0)
+
+    // …and the node-colour channel's. The union holds every node of both pictures, so one lookup
+    // answers for a newborn, its parent, a ghost and its successor alike.
+    const colorFades = buildColorFades(births, deaths, id => {
+      const node = union.nodesById.get(id)
+      return node ? nodeDisplayColor(node, getNodeColor) : undefined
+    })
+    const colorById = new Map<string, string>()
+    applyColorFrame(colorFades, colorById, 0)
 
     transitionRef.current = {
       graph: union.graph,
       nodesById: union.nodesById,
       attrsById: union.attrsById,
       sizeById,
+      colorById,
+      colorFades,
       exitingIds,
+      links: unionLinkList,
+      edgeAttrs: union.edgeAttrs,
+      edgeKinds,
+      edgeBaseColors,
+      mix: 0,
       targets: [],
       scratch: new Float32Array(unionNodeList.length * 2),
       opts,
-      endEpsilon: transitionEndEpsilon(span),
       frames: 0,
       finalGraph: graph,
-      finalIds: graphData.nodes.map(node => node.id),
+      finalIds: incomingIds,
       finalAttrsById: attrsById,
     }
 
     const basisMul = new Float32Array(unionNodeList.length)
     for (let i = 0; i < unionNodeList.length; i++) basisMul[i] = attrsById.has(unionNodeList[i].id) ? 1 : 0
     setFlexSurface(unionNodeList.map(node => node.id), union.attrsById, basisMul)
-  }, [graph, graphData, nodesById, attrsById, frameKey, getNodeSize, getEdgeColor, getTweenLayer, setFlexSurface])
+  }, [graph, graphData, nodesById, attrsById, pictureKey, genealogy, birthAnchor, layoutGraphInput, layoutParams, darkMode, getNodeSize, getNodeColor, getEdgeColor, getTweenLayer, setFlexSurface])
 
   // Seed + pin + start, on mount and on every graph change. Declared AFTER useForceLayout, so
   // the kernel for this graph is already built and `layout.ids` already matches it; declared
@@ -847,25 +1013,20 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   useEffect(() => {
     const positions = layout.readPositions()
     if (!positions) return
-    if (transitionRef.current) {
-      // A drill is starting, and the incoming nodes' attribute objects still hold the origin
-      // placeholder the bundle builder gave them. The style effect below is about to setGraph the
-      // union and paint it, so writing raw kernel coordinates here would flash every incoming node
-      // at its initial layout position for one frame before the tween pulled it back onto the
-      // cluster it came out of. Run the transition's FIRST frame instead: the union's very first
-      // paint then already shows children born on their parent and survivors still where they were.
-      stepTransition(positions)
-    } else {
-      writePositions(positions, layout.ids, attrsById)
-    }
-    // A new graph gets its frame outright, ease state and all: there is nothing to animate FROM
-    // (the previous graph's frame belongs to a different picture), and an ease left over from the
+    // The kernel owns every position, transition or not — and because it was WARM-SEEDED from the
+    // picture on screen (see the transition effect), this first write puts survivors back on the
+    // exact coordinates they were being drawn at and newborns on the ring around their parent.
+    // There is nothing to hide and nothing to ease: the union's very first paint is already
+    // continuous with the last frame of the outgoing picture.
+    writePositions(positions, layout.ids, attrsById)
+    // A FRESH picture gets its frame outright, ease state and all: there is nothing to animate FROM
+    // (the previous graph's frame belongs to a different world), and an ease left over from the
     // outgoing graph must not keep running against the incoming one's box.
     //
-    // A MORPH is the exception, and consumes the flag the transition effect left here. seedBBox is
-    // a hard, un-eased re-pin — it would cut the world scale out from under a camera whose ratio
-    // has to stay comparable across the swap. The morph keeps the frame it already has; the
-    // grow-only rule and the settle ease then carry it to the new extent continuously.
+    // Every other swap preserves it, and consumes the flag the transition effect left here.
+    // seedBBox is a hard, un-eased re-pin, which after a warm start would be a scale jump for no
+    // reason — the incoming picture already occupies the outgoing one's coordinates. The grow-only
+    // rule and the settle ease carry the frame to the new extent continuously instead.
     const preserveFrame = preserveFrameRef.current
     preserveFrameRef.current = false
     if (!preserveFrame) {
@@ -874,7 +1035,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     }
     runLabelPass()
     startLoop()
-  }, [attrsById, layout, seedBBox, startLoop, displayedBBox, runLabelPass, stepTransition])
+  }, [attrsById, layout, seedBBox, startLoop, displayedBBox, runLabelPass])
 
   // A layoutParams change is folded into the kernel by useForceLayout's own param effect
   // (which runs first) and reheats alpha there. All that is left is to wake the loop so a
@@ -917,11 +1078,13 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
         // union's (it is a superset of the incoming graph's).
         const graphNode = transition ? transition.nodesById.get(node) : latest.nodesById.get(node)
         const displayName = graphNode ? latest.getNodeDisplayName(graphNode) : ''
-        // The tween owns size for as long as it owns position: that is what makes a departing
-        // node visibly shrink away and a survivor grow into its new degree-derived size.
+        // The tween owns SIZE for the length of the transition: that is what makes a departing node
+        // visibly shrink away and an arriving one grow in from nothing instead of popping into
+        // existence at full radius.
         const tweenSize = transition ? transition.sizeById.get(node) : undefined
         const size = tweenSize ?? (graphNode ? latest.getNodeSize(graphNode) : 1)
-        const labelled = Boolean(graphNode) && size > 0 && (
+        const hidden = size <= TRANSITION_HIDE_BELOW
+        const labelled = Boolean(graphNode) && !hidden && (
           (graphNode !== undefined && isExpanderNode(graphNode))
           || latest.newlyExpandedNodeIds.has(node)
           || latest.focusedNodeId === node
@@ -932,14 +1095,15 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
           y: data.y,
           nodeType: data.nodeType,
           size,
-          color: !graphNode
-            ? '#999'
-            : isExpanderNode(graphNode)
-              ? '#f59e0b'
-              : latest.getNodeColor(graphNode),
+          // The tween owns COLOUR too, for the nodes whose colour is in flight: a newborn arrives
+          // in its parent's colour and resolves to its own, a ghost leaves in its successor's. Only
+          // those nodes are in the map; everything else takes the ordinary lookup.
+          color: transition?.colorById.get(node)
+            ?? (graphNode ? nodeDisplayColor(graphNode, latest.getNodeColor) : UNKNOWN_NODE_COLOR),
           label: labelled ? displayName : '',
           hoverLabel: displayName,
           isNewlyExpanded: latest.newlyExpandedNodeIds.has(node),
+          hidden,
           forceLabel: labelled,
         }
         return display

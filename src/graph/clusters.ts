@@ -60,6 +60,21 @@ export function parseClusterNodeId(nodeId: string): { level: number; clusterId: 
   }
 }
 
+/**
+ * The two halves of an expander id: `__expand__:node:{parentId}:{offset}`, the format Rust's
+ * `make_expander_node` builds (src-tauri/src/lib.rs). This is the decode side of that contract, and
+ * it lives here with the other id-string parsers rather than next to its consumer (graph/genealogy).
+ *
+ * `parentId` is itself a `{tableId}:{rowid}` pair, so the id contains four colons, not three: the
+ * offset is everything after the LAST one and the parent id is everything between the prefix and
+ * it. Returns null for anything that is not an expander id at all.
+ */
+export function parseExpanderNodeId(nodeId: string): { parentId: string; offset: number } | null {
+  const match = /^__expand__:node:(.+):(\d+)$/.exec(nodeId)
+  if (!match) return null
+  return { parentId: match[1], offset: Number(match[2]) }
+}
+
 export function getCoarsestClusterLevel(clusterLevels: GraphClusterLevel[]) {
   return clusterLevels.reduce<GraphClusterLevel | null>((coarsest, level) => (
     !coarsest || level.level > coarsest.level ? level : coarsest

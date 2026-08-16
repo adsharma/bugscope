@@ -1,6 +1,18 @@
-// Vendored from unstoppable@996723a — packages/field/src/lod/keyedTween.ts — deviations: the
-// `nearestWithin` import points at "./nearest" instead of "./cluster2d" (bugscope vendors only that
-// one helper out of cluster2d — see nearest.ts). The body is otherwise verbatim.
+// Vendored from unstoppable@996723a — packages/field/src/lod/keyedTween.ts — deviations:
+// (1) the `nearestWithin` import points at "./nearest" instead of "./cluster2d" (bugscope vendors
+//     only that one helper out of cluster2d — see nearest.ts).
+// (2) `ReconcileOpts.successorOf?: (key) => string | null | undefined` — an OPTIONAL, AUTHORITATIVE
+//     answer to "which live sprite does this exiting one travel into?", consulted in the EXIT/merge
+//     step in place of the spatial `nearestWithin(live, ..., mergeRadius)` search. Supplied ⇒ the
+//     spatial fallback is skipped ENTIRELY: a returned live key is the travel target, and
+//     null/undefined means fade in place. Omitted ⇒ every existing call site and test takes the
+//     original spatial path unchanged.
+// WHY: the host's two node sets come from a HIERARCHY, which knows exactly which node succeeds
+// which — and the spatial guess disagreed with it more often than it agreed (measured on the
+// bugscope fixture: 2 of 25 adoptions correct on a leaf drill, because the incoming layout's
+// coordinates have nothing to do with the outgoing one's). The nearest LIVE sprite is a good guess
+// only when no better answer exists; when one does, guessing is strictly worse. UPSTREAM CANDIDATE
+// for unstoppable's packages/field.
 // keyedTween — the keyed, EMA-tweened sprite layer behind the clustered overview
 // rung (ForceCanvas Phase 2/3). Extracted VERBATIM from ForceCanvas.renderClusters
 // so the reconcile lifecycle lives in one named, unit-tested, THREE-FREE unit — the
@@ -49,6 +61,10 @@ export interface ReconcileOpts {
   adoptRadius: number; // ENTER adopts the nearest EXITING sprite within this world radius — was ADOPT_WORLD
   mergeRadius: number; // EXIT travels into the nearest LIVE sprite within this world radius — was MERGE_WORLD
   exitRadius: number;  // delete a vanished sprite once its eased radius drops below this — was the 0.5 literal
+  // DEVIATION (2). The AUTHORITATIVE successor of an exiting key, when the consumer knows one: a
+  // live key to travel into, or null/undefined to fade in place. Supplied ⇒ mergeRadius is not
+  // consulted at all. Omitted ⇒ the original spatial merge.
+  successorOf?: (key: string) => string | null | undefined;
 }
 
 export class KeyedTweenLayer {
@@ -67,7 +83,7 @@ export class KeyedTweenLayer {
    * former ForceCanvas.renderClusters reconcile (steps 1–5).
    */
   reconcile(targets: Iterable<TweenTarget>, opts: ReconcileOpts): void {
-    const { ease, adoptRadius, mergeRadius, exitRadius } = opts;
+    const { ease, adoptRadius, mergeRadius, exitRadius, successorOf } = opts;
 
     // Materialize targets once (may be a single-use iterable; we iterate twice).
     const T = this._targets;
@@ -120,6 +136,9 @@ export class KeyedTweenLayer {
     //    merge it should SLIDE into its successor: retarget toward the nearest LIVE
     //    sprite's TARGET pos within mergeRadius (targets set in step 3) while fading.
     //    No successor in range → fade in place.
+    //    DEVIATION (2): with `successorOf` supplied the successor is NAMED rather than
+    //    searched for — same retarget onto its TARGET pos, no radius, no guess, and an
+    //    unnamed (or not-live) key fades in place.
     const live: Array<{ key: string; x: number; y: number }> = [];
     for (const key of this.seen) {
       const sp = this.sprites.get(key);
@@ -128,8 +147,16 @@ export class KeyedTweenLayer {
     for (const e of exiting) {
       const sp = this.sprites.get(e.key);
       if (!sp) continue;
-      const j = nearestWithin(live, sp.x, sp.y, mergeRadius);
-      if (j >= 0) { sp.targetX = live[j].x; sp.targetY = live[j].y; }
+      if (successorOf) {
+        const key = successorOf(e.key);
+        if (key !== null && key !== undefined && this.seen.has(key)) {
+          const into = this.sprites.get(key);
+          if (into) { sp.targetX = into.targetX; sp.targetY = into.targetY; }
+        }
+      } else {
+        const j = nearestWithin(live, sp.x, sp.y, mergeRadius);
+        if (j >= 0) { sp.targetX = live[j].x; sp.targetY = live[j].y; }
+      }
       sp.targetRadius = 0;
       sp.seen = false;
     }

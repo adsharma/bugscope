@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef } from 'react'
+import type { RefObject } from 'react'
 import { BarnesHutKernel } from '../lib/sage/force/backends/ts/barnesHut.ts'
 import { buildIndex } from '../lib/sage/force/core/graph.ts'
 import type { ForceKernel, ForceParams, GraphInput } from '../lib/sage/force/core/types.ts'
+import type { MutablePosition } from '../lib/forceSeam.ts'
 
 // useForceLayout — the React port of @sage/force's `useForce` (packages/force/src/useForce.ts),
 // minus Vue and minus the scheduler. It owns exactly one BarnesHutKernel and hands back an
@@ -31,6 +33,24 @@ const DEFAULT_PARAMS: ForceParams = {
   alpha: 1, alphaDecay: 0.0228, alphaMin: 0.001, alphaTarget: 0,
 }
 
+/**
+ * WHERE THE INCOMING LAYOUT STARTS. Without one of these a rebuilt kernel starts every body on the
+ * Halton lattice, which is right for the first picture of a world and a teleport for every other
+ * swap (lib/warmSeed.ts has the measurements). A plan says: start THESE bodies HERE, with THIS much
+ * energy — survivors at the coordinates they are being drawn at, newborns on a small ring around
+ * their true parent. Bodies the plan does not name keep their Halton slot.
+ *
+ * `input` is the plan's OWNER, and the reason the ref is never cleared on consumption: a plan is
+ * applied only to the kernel built for that exact GraphInput object, so a plan left behind by a
+ * commit whose kernel never got built cannot leak into the next graph's layout.
+ */
+export interface SeedPlan {
+  input: GraphInput
+  positions: ReadonlyMap<string, MutablePosition>
+  /** Initial alpha for this build, replacing the params' own. Omitted ⇒ the caller's alpha. */
+  alpha?: number
+}
+
 export interface UseForceLayoutOptions {
   /**
    * The graph to lay out, or null for "nothing to do". IDENTITY is the rebuild trigger — pass a
@@ -45,6 +65,17 @@ export interface UseForceLayoutOptions {
   params?: Partial<ForceParams>
   /** Deterministic Halton/PCG seed. A change rebuilds. Defaults to 1 (useForce's default). */
   seed?: number
+  /**
+   * Where the NEXT kernel should start (see SeedPlan). Read — never written, never cleared — by the
+   * build effect below.
+   *
+   * THE ORDERING THIS RELIES ON: the consumer writes the plan from a LAYOUT effect, and React runs
+   * every layout effect of a commit before any passive effect of that same commit. The build effect
+   * here is passive, so a plan written for the graph this commit produced is always already in the
+   * ref by the time the kernel for it is built — in the same commit, with no extra frame and no
+   * intermediate paint of an unseeded layout.
+   */
+  seedPlanRef?: RefObject<SeedPlan | null>
 }
 
 export interface ForceLayoutHandle {
@@ -93,7 +124,7 @@ const TUNABLE_KEYS = [
   'velocityDecay', 'dt', 'theta', 'alphaDecay', 'alphaMin', 'alphaTarget',
 ] as const
 
-export function useForceLayout({ graphInput, params, seed = 1 }: UseForceLayoutOptions): ForceLayoutHandle {
+export function useForceLayout({ graphInput, params, seed = 1, seedPlanRef }: UseForceLayoutOptions): ForceLayoutHandle {
   const kernelRef = useRef<ForceKernel | null>(null)
   const busyRef = useRef(false)
   const buildTokenRef = useRef(0)
@@ -194,6 +225,20 @@ export function useForceLayout({ graphInput, params, seed = 1 }: UseForceLayoutO
 
     if (!graphInput) return
 
+    // The warm start, if the consumer left one for THIS graph. The identity check is the whole
+    // safety story (see SeedPlan): a plan for any other input is not a plan for this kernel.
+    const offered = seedPlanRef?.current ?? null
+    const plan = offered && offered.input === graphInput ? offered : null
+    if (import.meta.env.DEV && offered && !plan) {
+      // Not fatal — the kernel just starts cold — but it means the layout effect that writes the
+      // plan and the passive effect that consumes it have come out of step, which is exactly the
+      // ordering assumption this seam is built on.
+      console.debug('[useForceLayout] seed plan does not match the graph being built', {
+        planNodes: offered.positions.size,
+        graphNodes: graphInput.nodes.length,
+      })
+    }
+
     // Superseded by THIS effect's own cleanup (unmount, or a rebuild about to start). The token
     // covers the other direction — a newer build that already started — so between them a late
     // publish() can never install a kernel the component has moved on from.
@@ -202,13 +247,31 @@ export function useForceLayout({ graphInput, params, seed = 1 }: UseForceLayoutO
     const k = new BarnesHutKernel()
     // init() is synchronous for this backend; the ForceKernel contract allows a promise, and the
     // token check is what makes the async case safe.
-    const pending: unknown = k.init(graphInput, paramsRef.current, seed)
+    //
+    // The alpha override has to ride the params COPY handed to init(): the kernel reads
+    // `params.alpha` exactly once, there (barnesHut.ts init), and every other way in — setParams —
+    // reheats to a full 1, which is the opposite of what a warm start is asking for. The copy is
+    // discardable: `handle.setParams` writes through to both objects, and alpha is never read from
+    // it again.
+    const initParams = plan?.alpha !== undefined ? { ...paramsRef.current, alpha: plan.alpha } : paramsRef.current
+    const pending: unknown = k.init(graphInput, initParams, seed)
     const publish = () => {
       if (superseded || token !== buildTokenRef.current) { k.dispose(); return }
       // `ids` is derived from the SAME deterministic buildIndex the kernel used internally, which
       // is why dense index i and ids[i] agree without the kernel exposing its own id array.
       idsRef.current = buildIndex(graphInput).ids
       kernelRef.current = k
+      if (!plan) return
+      // pin-then-unpin is a complete, exact, zero-velocity, alpha-neutral position write from
+      // outside the sim, and it is IDEMPOTENT — which is what lets the plan stay in the ref after
+      // it has been applied. StrictMode builds this kernel twice from the same plan and the second
+      // build produces exactly the same layout as the first.
+      for (const [id, position] of plan.positions) {
+        const index = k.indexOf(id)
+        if (index < 0) continue
+        k.pin(index, position.x, position.y, false)
+        k.unpin(index, false)
+      }
     }
     if (pending instanceof Promise) pending.then(publish)
     else publish()
@@ -222,7 +285,7 @@ export function useForceLayout({ graphInput, params, seed = 1 }: UseForceLayoutO
       k.dispose()
       busyRef.current = false
     }
-  }, [graphInput, seed])
+  }, [graphInput, seed, seedPlanRef])
 
   // Live param tuning. Field-wise comparison so a fresh `params` literal each render does not
   // reheat the sim; only a value that really moved calls setParams (which re-warms alpha to 1).

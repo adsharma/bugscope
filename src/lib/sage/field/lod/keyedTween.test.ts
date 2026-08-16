@@ -1,4 +1,7 @@
-// Vendored from unstoppable@996723a — packages/field/src/lod/keyedTween.test.ts — verbatim
+// Vendored from unstoppable@996723a — packages/field/src/lod/keyedTween.test.ts — deviations: the
+// three `successorOf` cases at the bottom, covering deviation (2) in keyedTween.ts. Everything
+// above them is verbatim, and they are additive: the legacy spatial behaviour they bracket is the
+// same behaviour those verbatim tests assert.
 import { describe, it, expect } from "vitest";
 import { KeyedTweenLayer, type TweenTarget } from "./keyedTween";
 
@@ -146,5 +149,34 @@ describe("KeyedTweenLayer", () => {
     const first = L.live;
     L.reconcile([t("A", 0, 0)], opts());
     expect(L.live).toBe(first); // no per-frame array allocation
+  });
+
+  // --- DEVIATION (2): successorOf --------------------------------------------------------
+  it("EXIT travels into its NAMED successor even when another live sprite is nearer", () => {
+    const L = new KeyedTweenLayer();
+    // A exits. "near" sits 1 unit away, "far" 100 units away — the spatial merge would pick "near"
+    // every time, and the consumer says the true successor is "far".
+    L.reconcile([t("A", 0, 0), t("near", 1, 0), t("far", 100, 0)], opts());
+    L.reconcile([t("near", 1, 0), t("far", 100, 0)], opts({ successorOf: () => "far" }));
+    const a = find(L, "A")!;
+    expect(a.x).toBeCloseTo(0 + (100 - 0) * EASE, 10); // 20 — sliding into "far"
+    expect(a.seen).toBe(false);
+  });
+
+  it("EXIT fades in place when successorOf names nobody, whatever mergeRadius says", () => {
+    const L = new KeyedTweenLayer();
+    L.reconcile([t("A", 0, 0), t("B", 1, 0)], opts());
+    // A huge mergeRadius would merge A into B on the spatial path; the named answer is null.
+    L.reconcile([t("B", 1, 0)], opts({ mergeRadius: 1000, successorOf: () => null }));
+    const a = find(L, "A")!;
+    expect(a.x).toBeCloseTo(0, 10);      // no travel
+    expect(a.radius).toBeCloseTo(4, 10); // still shrinking toward 0
+  });
+
+  it("without the option the spatial merge is exactly as it was", () => {
+    const L = new KeyedTweenLayer();
+    L.reconcile([t("A", 0, 0), t("near", 1, 0), t("far", 100, 0)], opts());
+    L.reconcile([t("near", 1, 0), t("far", 100, 0)], opts());
+    expect(find(L, "A")!.x).toBeCloseTo(0 + (1 - 0) * EASE, 10); // 0.2 — into the NEAREST
   });
 });
