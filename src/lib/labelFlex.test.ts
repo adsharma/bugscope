@@ -112,6 +112,47 @@ describe('labelFlexParams', () => {
   })
 })
 
+describe('THE TORN WINDOW: why the label pass has to run AFTER the repaint', () => {
+  // `setCustomBBox` only calls scheduleRender (sigma.ts:2341) — it does NOT set needToProcess. So
+  // between applying a new bbox and the next refresh, sigma holds two different frames at once:
+  // getGraphDimensions() already answers with the NEW box, while normalizationFunction is still
+  // the one process() built from the OLD one. graphToViewport composes normalization THEN camera
+  // matrix, so a probe taken in that window carries the old span — while `labelFlexParams` reads
+  // the new one straight out of our own ref. The span no longer cancels, and the competition runs
+  // on an allocation for a frame that was never drawn. On the settle frame the loop then parks,
+  // so that wrong label set is what stays on screen until the camera next moves.
+  const OLD_SPAN = 200
+  const NEW_SPAN = 200 / 1.3426           // the measured settle snap: padded frame -> true extent
+  const kAt = (span: number) => {
+    const p = probe({ ...VIEW, span })
+    return affineFromProbes(p.origin, p.unitX, p.unitY)!.k
+  }
+  const allocFor = (paramsSpan: number, probeSpan: number) =>
+    alloc(labelFlexParams(paramsSpan, 5).basisWorld, kAt(probeSpan), 260)
+
+  it('mis-sizes the allocation by exactly the bbox ratio while the two halves disagree', () => {
+    const torn = allocFor(NEW_SPAN, OLD_SPAN)         // params on the new box, probes on the old
+    const fresh = allocFor(NEW_SPAN, NEW_SPAN)        // both on the new box (post-repaint)
+    expect(torn / fresh).toBeCloseTo(NEW_SPAN / OLD_SPAN, 6)
+    expect(Math.abs(torn - fresh)).toBeGreaterThan(4) // ~4.6px on a 1200x800 stage: a real shift
+  })
+
+  it('and gets it exactly right once the repaint has rebuilt the normalization', () => {
+    // The cancellation only holds when basisWorld and k carry the SAME span — which is the whole
+    // reason the allocation is supposed to be independent of how big the graph is.
+    expect(allocFor(NEW_SPAN, NEW_SPAN)).toBeCloseTo(allocFor(OLD_SPAN, OLD_SPAN), 6)
+  })
+
+  it('and the projected positions the ranking is taken against move too', () => {
+    // Not just a size error: every candidate's screen position is computed through the same
+    // transform, so the centre-distance ranking is taken against the wrong picture as well.
+    const world = { x: 60, y: -40 }
+    const torn = sigmaProject(world, { ...VIEW, span: OLD_SPAN })
+    const fresh = sigmaProject(world, { ...VIEW, span: NEW_SPAN })
+    expect(Math.hypot(torn.x - fresh.x, torn.y - fresh.y)).toBeGreaterThan(20)
+  })
+})
+
 describe('fillFlexPositions', () => {
   const attrsById = new Map<string, MutablePosition>([['a', { x: 3, y: 4 }], ['b', { x: -7, y: 8 }]])
 

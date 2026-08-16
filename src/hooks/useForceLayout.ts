@@ -65,10 +65,24 @@ export interface ForceLayoutHandle {
   reheat(): void
   /** Live parameter tuning. Reheats alpha inside the kernel (BarnesHutKernel.setParams). */
   setParams(partial: Partial<ForceParams>): void
-  /** Pin a node to world coordinates (drag). Reheats. Returns false for an unknown id. */
-  pin(id: string, x: number, y: number): boolean
-  /** Release a pin. Reheats. Returns false for an unknown id. */
-  unpin(id: string): boolean
+  /**
+   * Pin a node to world coordinates (drag). Returns false for an unknown id — which is how a drag
+   * on a transition ghost is rejected, since a ghost is not in the kernel at all.
+   *
+   * `reheat` defaults to true (re-warm alpha to 1, the kernel's historical behaviour). A drag
+   * passes false for every move after the first: re-pinning the same node at a new pointer
+   * position is a position update, and reheating on each one holds the sim at maximum energy for
+   * the whole gesture. See DRAG_ALPHA_TARGET in lib/dragState.ts for the d3 shape this is half of.
+   */
+  pin(id: string, x: number, y: number, reheat?: boolean): boolean
+  /** Release a pin. `reheat` defaults to true. Returns false for an unknown id. */
+  unpin(id: string, reheat?: boolean): boolean
+  /**
+   * The value alpha decays TOWARD (d3's simulation.alphaTarget), set WITHOUT a reheat. Deliberately
+   * NOT written into the live params object: this is transient drag energy, and a kernel rebuilt
+   * mid-drag must start from the caller's real parameters and be able to settle.
+   */
+  setAlphaTarget(target: number): void
 }
 
 // Fields we compare to decide whether a param change is real. Scalars only: the array/object
@@ -143,22 +157,28 @@ export function useForceLayout({ graphInput, params, seed = 1 }: UseForceLayoutO
         kernelRef.current?.setParams?.(partial)     // re-warms alpha inside the kernel
       },
 
-      pin(id, x, y) {
+      pin(id, x, y, reheat = true) {
         const k = kernelRef.current
         if (!k) return false
         const i = k.indexOf(id)
         if (i < 0) return false
-        k.pin(i, x, y)                              // reheats
+        k.pin(i, x, y, reheat)                      // reheats unless told otherwise
         return true
       },
 
-      unpin(id) {
+      unpin(id, reheat = true) {
         const k = kernelRef.current
         if (!k) return false
         const i = k.indexOf(id)
         if (i < 0) return false
-        k.unpin(i)                                  // reheats
+        k.unpin(i, reheat)                          // reheats unless told otherwise
         return true
+      },
+
+      setAlphaTarget(target) {
+        // Optional on the ForceKernel contract (a backend with baked-in params cannot honour it);
+        // a backend without it simply keeps decaying toward its build-time target.
+        kernelRef.current?.setAlphaTarget?.(target)
       },
     }
   }, [])

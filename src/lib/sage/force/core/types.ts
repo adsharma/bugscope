@@ -1,4 +1,9 @@
-// Vendored from unstoppable@996723a — packages/force/src/core/types.ts — verbatim
+// Vendored from unstoppable@996723a — packages/force/src/core/types.ts — deviations: ForceKernel
+// gains an OPTIONAL trailing `reheat` flag on pin/unpin and an OPTIONAL `setAlphaTarget(target)`
+// member (see the comments at those members, and the matching deviation header in
+// backends/ts/barnesHut.ts, which is the only backend that implements them). Both are additive: a
+// backend with the original 3-arg pin / 1-arg unpin and no setAlphaTarget still satisfies this
+// interface, and no existing caller changes. UPSTREAM CANDIDATE for unstoppable's packages/force.
 // The core contract. Every backend (naive-TS reference, three/GPU, Rust/Wasm)
 // implements ForceKernel against these shapes; the reference below is the oracle
 // they're diffed against. Zero deps by design — this subtree lifts as-is into a
@@ -115,8 +120,16 @@ export interface ForceKernel {
   // omits this and the caller (useForce) falls back to reheat().
   setParams?(partial: Partial<ForceParams>): void;
   positions(): Float32Array;                 // interleaved [x0,y0,x1,y1,...], length 2*count
-  pin(index: number, x: number, y: number): void;
-  unpin(index: number): void;
+  // `reheat` (OPTIONAL, default true = the historical unconditional reheat) lets a caller move an
+  // already-pinned node without re-warming alpha to 1. A drag pins the same node every mousemove;
+  // reheating each time holds the sim at maximum energy for the whole gesture, which is not what
+  // d3-force does (one reheat at drag start, then alphaTarget≈0.3).
+  pin(index: number, x: number, y: number, reheat?: boolean): void;
+  unpin(index: number, reheat?: boolean): void;
+  // OPTIONAL, and the non-reheating half of the same story: set the value alpha decays TOWARD
+  // (d3's simulation.alphaTarget). setParams can also carry alphaTarget, but it reheats, so it
+  // cannot express "release the drag and let alpha keep cooling from where it is".
+  setAlphaTarget?(target: number): void;
   dispose(): void;
   readonly count: number;
   readonly indexOf: (id: string) => number;  // the adapter seam

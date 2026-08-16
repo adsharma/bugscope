@@ -8,6 +8,21 @@ import { drawSigmaEdgeLabel, drawSigmaLabel, drawSigmaNode } from '../graph/draw
 import { useForceLayout } from '../hooks/useForceLayout.ts'
 import type { BBox } from '../lib/forceSeam.ts'
 import { bboxCovers, positionsBBox, toForceGraphInput, writePositions } from '../lib/forceSeam.ts'
+import { beginBboxEase, bboxesEqual, stepBboxEase } from '../lib/bboxEase.ts'
+import type { BBoxEase } from '../lib/bboxEase.ts'
+import { createDragMapping, sameCameraState } from '../lib/dragMapping.ts'
+import type { CameraStateLike, DimensionsLike, DragMapping } from '../lib/dragMapping.ts'
+import {
+  DRAG_ALPHA_TARGET,
+  IDLE_DRAG,
+  canDrag,
+  clearMoved,
+  isCameraPan,
+  markMoved,
+  pressDown,
+  pressUp,
+} from '../lib/dragState.ts'
+import type { DragState } from '../lib/dragState.ts'
 import {
   applyTweenFrame,
   bboxSpan,
@@ -19,6 +34,7 @@ import {
   unionNodes,
 } from '../lib/drillTransition.ts'
 import type { OutgoingNode } from '../lib/drillTransition.ts'
+import type { ReconcileOpts } from '../lib/sage/field/lod/keyedTween.ts'
 import { affineFromProbes, fillFlexPositions, labelFlexParams, sameIdSet } from '../lib/labelFlex.ts'
 import { raf } from '../lib/rafLoop.ts'
 import { FlexSet } from '../lib/sage/field/altitude/flex.ts'
@@ -106,16 +122,20 @@ const SETTLED_BBOX_PADDING = 1
 
 // Zoom-to-fit, matching the force renderer's post-fetch `zoomToFit(400)`.
 //
-// WHY animatedReset IS A FIT HERE. Camera.animatedReset (core/camera.ts) animates to
+// WHERE THE FIT ACTUALLY COMES FROM. Camera.animatedReset (core/camera.ts) animates to
 // {x: 0.5, y: 0.5, ratio: 1, angle: 0} — nothing about the graph, just the camera's home. That
 // home IS the framed fit, because of what the custom bbox does to the two maps between world and
 // screen: createNormalizationFunction(customBBox) sends the bbox centre to (0.5, 0.5) and divides
 // by max(bboxWidth, bboxHeight), so the bbox lands centred inside [0,1]²; matrixFromCamera then
 // scales the [0,1]² box to fill min(width, height) − 2·stagePadding at ratio 1, with
 // getCorrectionRatio compensating the viewport aspect. So "camera home + custom bbox equal to the
-// node extent" is exactly "the graph, centred, filling the stage". The final SETTLED_BBOX_PADDING
-// re-pin at settle is what makes the bbox equal the node extent, which is why the fit is taken
-// there and nowhere else.
+// node extent" is exactly "the graph, centred, filling the stage".
+//
+// But an UNTOUCHED camera is already at that home, so on the normal path animatedReset animates
+// nothing and emits nothing (camera.ts:157). The motion the eye reads as a fit is entirely the
+// bbox landing on the node extent — which is why the bbox is now eased (lib/bboxEase.ts) instead
+// of swapped, and why this reset is fired alongside that ease rather than instead of it: it is a
+// no-op at home and a real animation for a camera the user (or a drill) moved away from home.
 const FIT_DURATION_MS = 400
 
 function sigmaLabelBackgroundColor(darkMode: boolean) {
@@ -214,6 +234,14 @@ interface ActiveTransition {
   targets: TweenTarget[]
   /** Interleaved displayed positions for the union, for the grow-only bbox pin. */
   scratch: Float32Array
+  /** Reconcile knobs, sized from the pinned frame ONCE at transition start. Re-deriving them per
+   *  frame meant a mid-flight bbox change (a grow re-pin, or now the bbox ease running through
+   *  every intermediate value) retuned the adoption radius and the end epsilon UNDER a transition
+   *  that was already half finished — the transition would start against one set of thresholds and
+   *  end against another. */
+  opts: ReconcileOpts
+  /** Likewise: the "survivors have caught up" threshold, frozen at transition start. */
+  endEpsilon: number
   frames: number
   finalGraph: IcebugSigmaGraph<SigmaNodeAttributes, SigmaEdgeAttributes>
   finalIds: string[]
@@ -235,15 +263,28 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   const containerRef = useRef<HTMLDivElement | null>(null)
   const rendererRef = useRef<Sigma<SigmaNodeAttributes, SigmaEdgeAttributes> | null>(null)
   const hoveredEdgeRef = useRef<string | null>(null)
-  // The bbox we want pinned. Held here because it is computed before the renderer exists on
-  // mount (the seed effect runs ahead of the construction effect).
+  // The bbox that is pinned RIGHT NOW. Held here because it is computed before the renderer
+  // exists on mount (the seed effect runs ahead of the construction effect).
   const customBBoxRef = useRef<{ x: Extent; y: Extent } | null>(null)
-  const draggedNodeRef = useRef<string | null>(null)
-  // Whether the current press actually moved. Sigma's own click-after-drag suppression counts
-  // `draggedEvents`, but it increments AFTER the `sigmaDefaultPrevented` early-return
-  // (captors/mouse.ts handleMove) — so a drag we intercept never registers there and the
-  // trailing click would still fire `clickNode`. We gate the click ourselves instead.
-  const dragMovedRef = useRef(false)
+  // Where the pinned frame is HEADING: the box the ease is aiming at, which is also the box the
+  // grow-only coverage test is taken against (testing against the eased intermediate would re-aim
+  // on every frame of every ease).
+  const bboxTargetRef = useRef<BBox | null>(null)
+  const bboxEaseRef = useRef<BBoxEase | null>(null)
+  // rafLoop hands its callbacks no timestamp, so the frame measures its own dt for the ease.
+  const lastFrameMsRef = useRef(0)
+
+  // The drag. `moved` is what swallows the click that trails a drag: sigma's own suppression
+  // counts `draggedEvents`, but it increments AFTER the `sigmaDefaultPrevented` early-return
+  // (captors/mouse.ts handleMove) — so a drag we intercept never registers there and the trailing
+  // click would still fire `clickNode`. See lib/dragState.ts for the rest of the machine.
+  const dragRef = useRef<DragState>(IDLE_DRAG)
+  // The FROZEN pointer -> world map for the drag in flight (lib/dragMapping.ts). Rebuilt only when
+  // the camera really moves; the bbox half never changes for the length of a drag.
+  const dragMappingRef = useRef<
+    { bbox: BBox; camera: CameraStateLike; dimensions: DimensionsLike; map: DragMapping } | null
+  >(null)
+  const clearMovedTimerRef = useRef(0)
 
   // One rAF slot per mounted view, plus a second for the label-only pass the parked view runs on
   // camera moves. rafLoop keys callbacks by id and REPLACES on re-add, so registering repeatedly
@@ -333,10 +374,44 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
 
   // Pin (or re-pin) the normalization frame. Before the renderer exists this only records the
   // box; the construction effect applies whatever is recorded.
+  //
+  // NOTE what setCustomBBox does NOT do (sigma.ts:2341): it calls scheduleRender(), not
+  // needToProcess. So between this call and the next `refresh()`, getGraphDimensions() answers with
+  // the NEW box while normalizationFunction still holds the OLD one — sigma's own coordinate
+  // conversions are internally inconsistent in that window. Everything that reads a projection
+  // (the label pass, the drag mapping) is therefore ordered to run outside it.
   const applyBBox = useCallback((bbox: { x: Extent; y: Extent }) => {
     customBBoxRef.current = bbox
     rendererRef.current?.setCustomBBox(bbox)
   }, [])
+
+  // Hard reset of the frame: no ease, no target history. For the seed effect, where a brand new
+  // graph's initial box has nothing to travel from (and easing from the previous graph's frame
+  // would be an animation between two unrelated pictures).
+  const seedBBox = useCallback((bbox: BBox) => {
+    bboxEaseRef.current = null
+    bboxTargetRef.current = bbox
+    applyBBox(bbox)
+  }, [applyBBox])
+
+  // Aim the frame at a new box. This is the ONLY caller of applyBBox during a run: a re-pin is an
+  // animation, not a swap (see lib/bboxEase.ts for the measured jumps this replaces).
+  const aimBBox = useCallback((target: BBox) => {
+    const current = customBBoxRef.current
+    if (!current) { seedBBox(target); return }
+    if (bboxesEqual(bboxTargetRef.current ?? current, target)) return
+    bboxTargetRef.current = target
+    bboxEaseRef.current = beginBboxEase(current, target)
+  }, [seedBBox])
+
+  // Land an ease immediately. Used when a drag starts mid-ease: the drag freezes the frame and
+  // snapshots it, so the frame has to be somewhere final before the snapshot is taken.
+  const finishBBoxEase = useCallback(() => {
+    const ease = bboxEaseRef.current
+    if (!ease) return
+    bboxEaseRef.current = null
+    applyBBox(ease.to)
+  }, [applyBBox])
 
   // ONE whole-graph repaint. `refresh()` with no options over
   // `graph.emit('eachNodeAttributesUpdated', ...)`: sigma's handler for that event
@@ -462,34 +537,49 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     const transition = transitionRef.current
     if (!transition) return false
     const latest = latestPropsRef.current
-    const span = bboxSpan(customBBoxRef.current)
     // Targets are re-read from the kernel EVERY frame: the incoming layout is still settling, so a
     // snapshot taken at the start of the drill would be aiming at coordinates that no longer exist
-    // by the time the sprites arrive.
+    // by the time the sprites arrive. The RECONCILE KNOBS are the opposite — frozen at transition
+    // start (see ActiveTransition.opts), so a bbox that moves mid-flight cannot retune them.
     transition.targets.length = fillTweenTargets(
       transition.targets, latest.layout.ids, positions, latest.nodesById, latest.getNodeSize,
     )
     const result = applyTweenFrame(
       getTweenLayer(),
       transition.targets,
-      reconcileOptsFor(span),
+      transition.opts,
       transition.attrsById,
       transition.sizeById,
       transition.exitingIds,
+      dragRef.current.nodeId,
     )
     transition.frames += 1
-    if (isTransitionDone(result, transition.frames, transitionEndEpsilon(span))) {
+    if (isTransitionDone(result, transition.frames, transition.endEpsilon)) {
       finishTransition()
       return false
     }
     return true
   }, [getTweenLayer, finishTransition])
 
-  // The frame. SHAPE IS LOAD-BEARING: tick() -> transition -> position write -> repaint.
-  // `advanced` is computed up front because the park test has to see whether the KERNEL moved,
-  // independently of whether the TRANSITION is still moving pixels.
+  // The frame. SHAPE IS LOAD-BEARING: tick() -> transition -> position write -> bbox -> repaint ->
+  // label pass. `advanced` is computed up front because the park test has to see whether the KERNEL
+  // moved, independently of whether the TRANSITION or the BBOX EASE is still moving pixels.
+  //
+  // WHY THE LABEL PASS RUNS AFTER THE REPAINT. The competition probes sigma's own graphToViewport,
+  // which composes the normalization (rebuilt only inside process(), i.e. by a refresh) with a
+  // matrix built from getGraphDimensions() (the live custom bbox). Run it between applyBBox and
+  // repaint and it reads a torn transform — new box, old normalization — and picks the label set
+  // for a frame that never existed. That mattered most on the frame the loop parks on, where the
+  // wrong set then STICKS until the camera next moves. After the repaint both halves agree. The
+  // cost is that a running frame paints last frame's set, which is invisible while everything is
+  // moving; the parking frame pays for one extra repaint instead, and only when the set changed.
   const frame = useCallback(() => {
     const latest = latestPropsRef.current
+    const now = performance.now()
+    // Clamped: a backgrounded tab can hand back a gap of seconds, which would jump the ease.
+    const dtMs = lastFrameMsRef.current ? Math.min(64, Math.max(0, now - lastFrameMsRef.current)) : 16
+    lastFrameMsRef.current = now
+
     const advanced = latest.layout.tick()
     const positions = latest.layout.readPositions()
 
@@ -504,38 +594,66 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       else writePositions(positions, latest.layout.ids, latest.attrsById)
     }
 
-    const extent = displayedBBox(positions, SETTLED_BBOX_PADDING)
-    if (extent) {
-      // Grow-only: only re-pin when what is drawn has actually outgrown the frame.
-      const pinned = customBBoxRef.current
-      if (!pinned || !bboxCovers(pinned, extent)) {
-        const grown = displayedBBox(positions, GROWTH_BBOX_PADDING)
-        if (grown) applyBBox(grown)
-      }
-    }
-    runLabelPass()
-    repaint()
+    const atRest = !advanced && latest.layout.isSettled() && !transitionActive
 
-    // A live transition holds the loop open even once the kernel has cooled: the sprites are still
-    // travelling, and parking here would freeze them mid-flight.
-    if (!advanced && latest.layout.isSettled() && !transitionActive) {
-      // Parked: alpha is below alphaMin, so nothing will move again until a reheat. Drop the
-      // rAF registration (zero work while idle) and hand the pinned frame its final value —
-      // the layout's true extent, which is what stock sigma would have computed itself.
-      parkLoop()
-      const settled = displayedBBox(positions, SETTLED_BBOX_PADDING)
-      if (settled) applyBBox(settled)
-      if (fitPendingRef.current) {
-        fitPendingRef.current = false
-        fitViewToGraph()
+    // --- the pinned frame ---
+    // FROZEN FOR THE LENGTH OF A DRAG. The drag inverts pointer -> world through this box, so a box
+    // that moved while the pointer was down would move the world point under a stationary pointer —
+    // which, with the grow-only re-pin below feeding on the pin it just placed, is a runaway (10x
+    // span in ~95 frames, measured). The dragged node may leave the frame meanwhile; the ordinary
+    // grow/settle logic takes it back the moment the drag ends.
+    if (!dragRef.current.nodeId) {
+      const extent = displayedBBox(positions, SETTLED_BBOX_PADDING)
+      if (extent) {
+        if (atRest) {
+          // The layout's true extent, which is what stock sigma would have computed itself. This is
+          // the fit: the ease below is what makes it visible.
+          aimBBox(extent)
+        } else {
+          // Grow-only: only re-pin when what is drawn has actually outgrown the frame we are
+          // heading for (not the intermediate the ease is passing through).
+          const aim = bboxTargetRef.current ?? customBBoxRef.current
+          if (!aim || !bboxCovers(aim, extent)) {
+            const grown = displayedBBox(positions, GROWTH_BBOX_PADDING)
+            if (grown) aimBBox(grown)
+          }
+        }
       }
-      runLabelPass()
-      repaint()
+      const ease = bboxEaseRef.current
+      if (ease) {
+        const next = stepBboxEase(ease, dtMs)
+        bboxEaseRef.current = next.done ? null : next
+        applyBBox(next.current)
+      }
     }
-  }, [repaint, parkLoop, applyBBox, displayedBBox, runLabelPass, stepTransition, fitViewToGraph])
+
+    // The camera half of the fit, fired ALONGSIDE the final bbox ease rather than after it: at the
+    // camera's home it is a no-op (that home is the fit — see FIT_DURATION_MS), and when the camera
+    // is NOT at home the two animations should be the same gesture, not a sequence.
+    if (atRest && fitPendingRef.current) {
+      fitPendingRef.current = false
+      fitViewToGraph()
+    }
+
+    // A live transition — or an unfinished bbox ease — holds the loop open even once the kernel has
+    // cooled: pixels are still moving, and parking here would freeze them mid-flight.
+    const parking = atRest && !bboxEaseRef.current
+
+    repaint()
+    const labelsChanged = runLabelPass()
+    if (parking) {
+      // Parked: alpha is below alphaMin and the frame has landed, so nothing will move again until
+      // a reheat. Drop the rAF registration (zero work while idle). The label pass above is the
+      // first one this graph has run against its final frame, so it is also the one whose result
+      // has to be painted rather than left for a next frame that will never come.
+      parkLoop()
+      if (labelsChanged) repaint()
+    }
+  }, [repaint, parkLoop, applyBBox, aimBBox, displayedBBox, runLabelPass, stepTransition, fitViewToGraph])
 
   const startLoop = useCallback(() => {
     loopRunningRef.current = true
+    lastFrameMsRef.current = 0
     raf.add(frame, { id: rafKey })
   }, [frame, rafKey])
 
@@ -564,6 +682,8 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   useEffect(() => { startLoopRef.current = startLoop }, [startLoop])
   const scheduleLabelPassRef = useRef(scheduleLabelPass)
   useEffect(() => { scheduleLabelPassRef.current = scheduleLabelPass }, [scheduleLabelPass])
+  const finishBBoxEaseRef = useRef(finishBBoxEase)
+  useEffect(() => { finishBBoxEaseRef.current = finishBBoxEase }, [finishBBoxEase])
 
   // Park synchronously on a graph swap. A layout effect runs before the browser can paint or
   // run another rAF frame, which is what stops a frame from pairing the newly built kernel
@@ -645,8 +765,12 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // The seed: one reconcile against the outgoing set at its own current position and size. Every
     // sprite is born on its own target, so the ease is a no-op and nothing moves — but from the
     // next frame on those sprites are what entering nodes adopt and what exiting nodes travel from.
+    // The knobs are derived from the frame the transition STARTS in and then held (see
+    // ActiveTransition.opts): the frame itself moves while the drill runs.
+    const span = bboxSpan(bboxTargetRef.current ?? customBBoxRef.current)
+    const opts = reconcileOptsFor(span)
     layer.clear()
-    layer.reconcile(seedTargets(outgoing), reconcileOptsFor(bboxSpan(customBBoxRef.current)))
+    layer.reconcile(seedTargets(outgoing), opts)
 
     const sizeById = new Map<string, number>()
     for (const item of outgoing) sizeById.set(item.node.id, item.size)
@@ -659,6 +783,8 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       exitingIds,
       targets: [],
       scratch: new Float32Array(unionNodeList.length * 2),
+      opts,
+      endEpsilon: transitionEndEpsilon(span),
       frames: 0,
       finalGraph: graph,
       finalIds: graphData.nodes.map(node => node.id),
@@ -689,11 +815,14 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     } else {
       writePositions(positions, layout.ids, attrsById)
     }
+    // A new graph gets its frame outright, ease state and all: there is nothing to animate FROM
+    // (the previous graph's frame belongs to a different picture), and an ease left over from the
+    // outgoing graph must not keep running against the incoming one's box.
     const box = displayedBBox(positions, INITIAL_BBOX_PADDING)
-    if (box) applyBBox(box)
+    if (box) seedBBox(box)
     runLabelPass()
     startLoop()
-  }, [attrsById, layout, applyBBox, startLoop, displayedBBox, runLabelPass, stepTransition])
+  }, [attrsById, layout, seedBBox, startLoop, displayedBBox, runLabelPass, stepTransition])
 
   // A layoutParams change is folded into the kernel by useForceLayout's own param effect
   // (which runs first) and reheats alpha there. All that is left is to wake the loop so a
@@ -805,17 +934,22 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     if (customBBoxRef.current) renderer.setCustomBBox(customBBoxRef.current)
 
     renderer.on('clickNode', ({ node }) => {
-      // Swallow the click that trails a drag (see dragMovedRef).
-      if (dragMovedRef.current) return
+      // Swallow the click that trails a drag (see dragRef / lib/dragState.ts).
+      if (dragRef.current.moved) return
       latestPropsRef.current.onNodeClick(node)
     })
+    // `schedule: true` — coalesce into sigma's next render frame instead of a synchronous full
+    // re-process. Sigma's hover pass ignores preventSigmaDefault entirely (mousemove is emitted at
+    // captors/mouse.ts:252, BEFORE the flag check on :255, and the handler never consults it), so
+    // these fire on every mousemove of every drag as well as on plain hover. One frame of latency
+    // on a hover highlight is not perceptible; a synchronous re-index per mousemove is.
     renderer.on('enterEdge', ({ edge }) => {
       hoveredEdgeRef.current = edge
-      renderer.refresh()
+      renderer.refresh({ schedule: true })
     })
     renderer.on('leaveEdge', () => {
       hoveredEdgeRef.current = null
-      renderer.refresh()
+      renderer.refresh({ schedule: true })
     })
 
     // Pan, zoom and the fit animation all land here (Camera.setState emits `updated` whenever the
@@ -826,50 +960,159 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     camera.on('updated', onCameraUpdated)
     renderer.on('resize', () => { scheduleLabelPassRef.current() })
 
+    // --- Auto-fit disarm ------------------------------------------------------------------
+    // The pending fit is a promise about the CURRENT graph's first settle. Once the user has moved
+    // the camera themselves, honouring it would yank the view back out from under them — so any
+    // deliberate camera gesture cancels it.
+    //
+    // The signal is taken at the CAPTOR, not from camera 'updated', because 'updated' cannot tell
+    // whose move it is: our own fit animation emits it, and so would any future programmatic
+    // camera move. The captor's own gestures are unambiguous: wheel (zoom), double-click (zoom),
+    // and a body-move while the button is down and no NODE drag is in flight (pan — a node drag
+    // calls preventSigmaDefault, so the camera never moves for one).
+    const captor = renderer.getMouseCaptor()
+    const disarmFit = () => { fitPendingRef.current = false }
+    const disarmOnPan = () => { if (isCameraPan(dragRef.current, captor.isMouseDown)) disarmFit() }
+    captor.on('wheel', disarmFit)
+    captor.on('doubleClick', disarmFit)
+    captor.on('mousemovebody', disarmOnPan)
+
     // --- Node dragging -------------------------------------------------------------------
     // The stock sigma v3 pattern (downNode -> moveBody -> upNode/upStage), except the position
     // goes into the kernel as a pin instead of into the graph: `pin` fixes the node's dense
-    // slot and reheats alpha, so the rest of the layout flows around the dragged node and the
-    // per-frame write-back reproduces the pinned coordinates verbatim (integrate() skips
-    // fixed nodes). Expander and cluster nodes are ordinary nodes here. A ghost mid-transition
-    // is not in the kernel at all, so `pin` rejects it and the drag never starts.
-    renderer.on('downNode', ({ node }) => {
-      draggedNodeRef.current = node
-      dragMovedRef.current = false
-    })
+    // slot, so the rest of the layout flows around the dragged node and the per-frame write-back
+    // reproduces the pinned coordinates verbatim (integrate() skips fixed nodes). Expander and
+    // cluster nodes are ordinary nodes here. A ghost mid-transition is not in the kernel at all,
+    // so `pin` rejects it and only the camera suppression applies.
+    //
+    // Three things are NOT stock, each with its own module: the state machine and its button gate
+    // (lib/dragState.ts), the frozen pointer -> world map (lib/dragMapping.ts), and the d3 energy
+    // shape — one reheat at the start, alphaTarget 0.3 for the gesture, no reheat on release.
+    const buildDragMapping = (bbox: BBox | null) => {
+      const box = bbox ?? customBBoxRef.current
+      if (!box) return null
+      const cameraState = camera.getState()
+      const dimensions = renderer.getDimensions()
+      const next = {
+        bbox: box,
+        camera: cameraState,
+        dimensions,
+        map: createDragMapping({
+          bbox: box,
+          camera: cameraState,
+          dimensions,
+          padding: renderer.getStagePadding(),
+        }),
+      }
+      dragMappingRef.current = next
+      return next
+    }
+
+    // The bbox half is frozen for the whole drag; the CAMERA and the VIEWPORT are not part of the
+    // feedback loop, so a real zoom or a window resize mid-drag rebuilds the map against the same
+    // frozen box rather than being ignored (which would slide the node out from under the cursor).
+    const dragMappingFor = () => {
+      const cached = dragMappingRef.current
+      const dimensions = renderer.getDimensions()
+      if (
+        cached
+        && sameCameraState(cached.camera, camera.getState())
+        && cached.dimensions.width === dimensions.width
+        && cached.dimensions.height === dimensions.height
+      ) return cached
+      return buildDragMapping(cached?.bbox ?? null)
+    }
+
+    const endDrag = () => {
+      const drag = dragRef.current
+      dragMappingRef.current = null
+      if (!drag.nodeId) return
+      dragRef.current = pressUp(drag)
+      // The moved flag has to outlive mouseup (the trailing click reads it) but not the gesture.
+      // Same deferral MouseCaptor.handleUp uses for its own draggedEvents reset (mouse.ts:223).
+      window.clearTimeout(clearMovedTimerRef.current)
+      clearMovedTimerRef.current = window.setTimeout(() => {
+        dragRef.current = clearMoved(dragRef.current)
+      }, 0)
+      // A press that never moved pinned nothing, so there is nothing to release — and unpin
+      // reheats by default, which would restart the whole simulation on every plain click.
+      if (!drag.moved) return
+      const latest = latestPropsRef.current
+      latest.layout.unpin(drag.nodeId, false)   // release WITHOUT re-warming alpha to 1…
+      latest.layout.setAlphaTarget(0)           // …and let it cool from where the drag left it (d3)
+      startLoopRef.current()
+    }
+
+    // Every press goes through here, including the ones that miss every node: ANY press clears the
+    // stale "this gesture was a drag" flag, and without that a drag released over the stage leaves
+    // it set and swallows the next legitimate click.
+    const onPressDown = (nodeId: string | null, original: MouseEvent | TouchEvent) => {
+      // A press arriving while a drag is somehow still in flight (a second button, a mouseup we
+      // never saw) ends that drag properly rather than orphaning its kernel pin.
+      if (dragRef.current.nodeId) endDrag()
+      // The new press owns the flag now, so the outgoing gesture's deferred reset must not fire.
+      window.clearTimeout(clearMovedTimerRef.current)
+      dragRef.current = pressDown(nodeId, original)
+      if (!dragRef.current.nodeId) return
+      // Land any bbox ease before snapshotting: from here until the drag ends the frame is frozen,
+      // and it has to be frozen somewhere final rather than mid-animation.
+      finishBBoxEaseRef.current()
+      buildDragMapping(null)
+    }
+    renderer.on('downNode', ({ node, event }) => { onPressDown(node, event.original) })
+    renderer.on('downStage', ({ event }) => { onPressDown(null, event.original) })
+    renderer.on('downEdge', ({ event }) => { onPressDown(null, event.original) })
 
     renderer.on('moveBody', ({ event }) => {
-      const node = draggedNodeRef.current
-      if (!node) return
-      const latest = latestPropsRef.current
-      const world = renderer.viewportToGraph(event)
-      if (!latest.layout.pin(node, world.x, world.y)) return
-      dragMovedRef.current = true
-      startLoopRef.current()
+      const drag = dragRef.current
+      if (!drag.nodeId) return
+      // THE PHANTOM-DRAG GATE. handleDown sets isMouseDown for the LEFT button only but emits
+      // mousedown for any button, and handleUp bails unless isMouseDown — so a right-click on a
+      // node starts a drag that no mouseup can ever end, and the node then follows plain hover
+      // forever. A move with no button down is not "skip this event", it is "this drag is over".
+      if (!canDrag(drag, { mouseDown: captor.isMouseDown, original: event.original })) {
+        endDrag()
+        return
+      }
       // Suppress the camera pan (the captor bails out on sigmaDefaultPrevented right after
-      // emitting mousemovebody) and the browser's own text selection / native drag.
+      // emitting mousemovebody) and the browser's own text selection / native drag — for EVERY
+      // live drag, including a ghost whose pin is about to be rejected. Doing this after the pin
+      // attempt meant dragging a ghost panned the stage instead.
       event.preventSigmaDefault()
       event.original.preventDefault()
       event.original.stopPropagation()
+
+      const mapping = dragMappingFor()
+      if (!mapping) return
+      const world = mapping.map(event)
+      const latest = latestPropsRef.current
+      const first = !drag.moved
+      // Reheat on the FIRST move only: every later move is a position update on an already-pinned
+      // node, and reheating there is what held alpha at ~0.98 for the whole drag.
+      if (!latest.layout.pin(drag.nodeId, world.x, world.y, first)) return
+      if (first) {
+        latest.layout.setAlphaTarget(DRAG_ALPHA_TARGET)
+        dragRef.current = markMoved(drag)
+      }
+      startLoopRef.current()
     })
 
-    const endDrag = () => {
-      const node = draggedNodeRef.current
-      if (!node) return
-      draggedNodeRef.current = null
-      // A press that never moved pinned nothing, so there is nothing to release — and unpin
-      // reheats unconditionally, which would restart the whole simulation on every plain click.
-      // dragMovedRef itself stays set until the next downNode: the trailing click fires after
-      // mouseup and has to be able to see that this was a drag.
-      if (!dragMovedRef.current) return
-      latestPropsRef.current.layout.unpin(node)   // reheats
-      startLoopRef.current()
-    }
     renderer.on('upNode', endDrag)
     renderer.on('upStage', endDrag)
+    renderer.on('upEdge', endDrag)
+    // A drag whose mouseup lands in another window never reaches the captor at all. Deliberately
+    // NOT mouseleave: leaving the container mid-drag is normal (the captor listens on document for
+    // exactly that reason), and ending the drag there would break dragging past the stage edge.
+    const onWindowBlur = () => { endDrag() }
+    window.addEventListener('blur', onWindowBlur)
 
     return () => {
       camera.removeListener('updated', onCameraUpdated)
+      captor.removeListener('wheel', disarmFit)
+      captor.removeListener('doubleClick', disarmFit)
+      captor.removeListener('mousemovebody', disarmOnPan)
+      window.removeEventListener('blur', onWindowBlur)
+      window.clearTimeout(clearMovedTimerRef.current)
       raf.remove(labelSlot)
       transitionRef.current = null
       tweenLayerRef.current?.clear()
@@ -888,7 +1131,8 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     const wanted = transitionRef.current?.graph ?? graph
     if (renderer.getGraph() !== wanted) {
       hoveredEdgeRef.current = null
-      draggedNodeRef.current = null
+      dragRef.current = IDLE_DRAG
+      dragMappingRef.current = null
       renderer.setGraph(wanted)
     } else {
       renderer.refresh()

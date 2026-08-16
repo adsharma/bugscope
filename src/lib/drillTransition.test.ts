@@ -190,6 +190,45 @@ describe('applyTweenFrame', () => {
     expect(sizeById.get('ghost')).toBe(0)
   })
 
+  // A drag during a drill. The tween is the sole displayed-position writer while a transition
+  // runs, so the dragged node's own kernel target — which the pointer moves EVERY frame — used to
+  // be eased like any other: the node rubber-banded behind the cursor, and its lag kept maxDelta
+  // above the end epsilon so the transition could only end at the 180-frame cap.
+  function dragDuringTransition(pinnedKey: string | null) {
+    const layer = new KeyedTweenLayer()
+    const positionsById = attrs([['a', 0, 0], ['drag', 0, 0]])
+    const sizeById = new Map<string, number>()
+    applyTweenFrame(layer, seedTargets([out('a', 0, 0), out('drag', 0, 0)]), opts, positionsById, sizeById, [])
+    let result = { exitingRemaining: 0, maxDelta: 0 }
+    let frames = 0
+    for (let i = 1; i <= 40; i++) {
+      frames += 1
+      result = applyTweenFrame(
+        layer,
+        [
+          { key: 'a', x: 0, y: 0, radius: 10, count: 1 },
+          { key: 'drag', x: 5 * i, y: 0, radius: 10, count: 1 },   // the pointer, moving every frame
+        ],
+        opts, positionsById, sizeById, [], pinnedKey,
+      )
+    }
+    return { result, frames, x: positionsById.get('drag')!.x }
+  }
+
+  it('a dragged key sits exactly under the pointer and cannot hold the transition open', () => {
+    const { result, frames, x } = dragDuringTransition('drag')
+    expect(x).toBe(200)                                            // no rubber band
+    expect(result.maxDelta).toBe(0)
+    expect(isTransitionDone(result, frames, transitionEndEpsilon(100))).toBe(true)
+  })
+
+  it('and without the marker the same run lags the pointer and never converges', () => {
+    const { result, frames, x } = dragDuringTransition(null)
+    expect(x).toBeLessThan(200 - 20)
+    expect(result.maxDelta).toBeGreaterThan(transitionEndEpsilon(100))
+    expect(isTransitionDone(result, frames, transitionEndEpsilon(100))).toBe(false)
+  })
+
   it('reports the largest survivor lag, which is what the end test waits on', () => {
     const layer = new KeyedTweenLayer()
     const positionsById = attrs([['a', 0, 0]])

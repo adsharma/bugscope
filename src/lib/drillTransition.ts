@@ -189,6 +189,14 @@ export function fillTweenTargets(
  * away instead of holding full size until it is deleted. Every exiting id the layer has already
  * dropped is pinned at size 0 so it stays invisible for the rest of the transition rather than
  * popping back to its resting size.
+ *
+ * `pinnedKey` is the node the user is DRAGGING, if any. The tween is the sole displayed-position
+ * writer while a transition runs, so without this a dragged node rubber-bands after the pointer at
+ * the ease rate — and worse, its target moves every single frame, so `maxDelta` never falls under
+ * the end epsilon and the transition can only end at the 180-frame cap. Snapping that one sprite
+ * onto its target after the ease fixes both at once: the node sits exactly under the pointer, its
+ * lag is zero so it cannot hold the transition open, and the sprite state stays consistent, so
+ * nothing jumps when the drag ends and the ease takes the key back.
  */
 export function applyTweenFrame(
   layer: KeyedTweenLayer,
@@ -197,6 +205,7 @@ export function applyTweenFrame(
   attrsById: Map<string, MutablePosition>,
   sizeById: Map<string, number>,
   exitingIds: readonly string[],
+  pinnedKey?: string | null,
 ): TweenFrameResult {
   layer.reconcile(targets, opts)
 
@@ -204,6 +213,10 @@ export function applyTweenFrame(
   let maxDelta2 = 0
   sizeById.clear()
   for (const sprite of layer.live) {
+    if (pinnedKey !== undefined && pinnedKey !== null && sprite.key === pinnedKey && sprite.seen) {
+      sprite.x = sprite.targetX
+      sprite.y = sprite.targetY
+    }
     const attrs = attrsById.get(sprite.key)
     if (attrs) {
       attrs.x = sprite.x
