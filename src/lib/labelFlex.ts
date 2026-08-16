@@ -1,0 +1,152 @@
+import type { MutablePosition } from './forceSeam.ts'
+import type { FlexParams } from './sage/field/altitude/flex.ts'
+
+// The sigma-side half of the flex label budget, kept out of SigmaGraphView so the arithmetic is
+// testable in a node environment (importing the sigma root entry evaluates WebGL2RenderingContext
+// at module scope and throws outside a browser).
+//
+// WHAT FLEX IS DOING HERE: labels used to be a fixed set computed in App (top-N by degree, plus the
+// focused node, plus whatever was just expanded) — a WORLD-space decision that ignored where the
+// camera was. FlexSet replaces the world-space half with a per-frame SCREEN-space competition: the
+// candidates are the nodes actually in view, they are ranked by distance to the viewport centre,
+// and the nearest `budget` of them win. The force renderer still consumes App's `labelNodeIds`
+// untouched; only the sigma path competes.
+//
+// THE TRANSFORM. FlexSet wants `sx = pos[2i]·k + tx`, `sy = pos[2i+1]·k + ty` — one uniform scale
+// and a translation. Sigma composes two affine maps to get from world to viewport: the
+// normalization into [0,1]² built from the custom bbox (utils/normalization.ts — a uniform scale
+// about the bbox centre) and the camera matrix (utils/coordinates.ts matrixFromCamera). Reading
+// that source, with angle 0 (bugscope never rotates the camera) the composition is
+//   x_px =  K·x + tx        y_px = -K·y + ty,      K = smallestDimension·correctionRatio / (cameraRatio · normalizationRatio)
+// i.e. a single magnitude with the y axis flipped, because framedGraphToViewport finishes with
+// `y = (1 - clipY)·height/2`. Rather than re-deriving that chain here (and re-deriving it again
+// whenever the fork moves), the affine is PROBED from sigma's own `graphToViewport` at three
+// points: the origin gives (tx, ty), (1,0) gives K, (0,1) gives the y scale. Three probes per
+// frame, each one 3x3 matrix arithmetic — versus one conversion per candidate node, which is the
+// same work multiplied by n. The y flip is then folded into the position buffer (`ySign`) so
+// FlexSet's single-`k` model stays exact instead of merely close.
+//
+// Probes MUST be taken with an explicit `cameraState` override: without one, graphToViewport reads
+// sigma's CACHED matrix, which is only recomputed inside render(). While the simulation is parked
+// and the user is panning, that cache is a frame behind the camera — which is precisely the case
+// the parked label pass exists to serve.
+//
+// One residual lag, deliberately accepted: the override rebuilds the camera matrix but NOT the
+// normalization, which sigma only recomputes inside process(). So on a frame where the custom bbox
+// was just re-pinned, the probe pairs the new bbox's graphDimensions with the previous bbox's
+// normalization. That happens a handful of times during a settling run (the pin is grow-only) and
+// never at all while the view is parked — which is the only state where a stale competition would
+// be visible for more than one frame.
+
+/** basisWorld = pinned frame span / this. See `labelFlexParams` for why the choice cancels out. */
+export const LABEL_BASIS_DIVISOR = 40
+
+/** Presence band (px). flex.ts's own test fixture uses 6/18; kept, because with the basis below it
+ *  lands exactly where it should — see `labelFlexParams`. */
+export const LABEL_FADE_LO = 6
+export const LABEL_FADE_HI = 18
+
+/** Allocation ceiling (px). Never reached at these bases; carried from flex.ts's fixture so the
+ *  clamp branch is exercised the way the module expects. */
+export const LABEL_MAX_PX = 260
+
+/** Live-set score discount. flex.ts defaults to 0.7 (a challenger must be ~16% closer in linear
+ *  distance to steal a slot); 0.5 raises that to ~29%. Labels are chosen deliberately stickier than
+ *  the cards flex was written for: a card swapping is a size wobble, a LABEL swapping is a word
+ *  appearing somewhere else on the screen, which the eye catches instantly. This is the hysteresis
+ *  that keeps a slow pan from strobing the label set. */
+export const LABEL_STICKY = 0.5
+
+/** Viewport cull margin (px) — flex.ts's default. A node this far outside the stage cannot have a
+ *  visible label anyway, so the slop only exists to stop candidacy flickering at the edge. */
+export const LABEL_CULL_MARGIN = 60
+
+/** The world→viewport affine, in the shape FlexFrame wants. `ySign` is the y scale divided by the
+ *  x scale (−1 for sigma with angle 0); fold it into the position buffer and `k` covers both axes. */
+export interface ViewportAffine {
+  k: number
+  tx: number
+  ty: number
+  ySign: number
+}
+
+export interface ProbePoint {
+  x: number
+  y: number
+}
+
+/**
+ * Recover the affine from three `graphToViewport` probes: world (0,0), (1,0) and (0,1).
+ * Returns null for a degenerate transform (zero or non-finite scale), which is what a renderer
+ * with a zero-sized container or an empty bbox produces — the caller then skips the frame instead
+ * of feeding NaN into the competition.
+ */
+export function affineFromProbes(origin: ProbePoint, unitX: ProbePoint, unitY: ProbePoint): ViewportAffine | null {
+  const k = unitX.x - origin.x
+  const ky = unitY.y - origin.y
+  if (!Number.isFinite(k) || k === 0) return null
+  if (!Number.isFinite(ky) || !Number.isFinite(origin.x) || !Number.isFinite(origin.y)) return null
+  return { k, tx: origin.x, ty: origin.y, ySign: ky / k }
+}
+
+/**
+ * Flex parameters for one frame.
+ *
+ * `basisWorld` is the pinned frame's span over LABEL_BASIS_DIVISOR, and that choice is what makes
+ * the fade band mean something stable. flex computes `alloc = min(maxPx, basisWorld·k)`, and k
+ * (above) carries `1 / normalizationRatio`, where the normalization ratio IS the pinned frame's
+ * span. The span therefore cancels, leaving
+ *   alloc = smallestViewportDimension · correctionRatio / (cameraRatio · 40)
+ * — a function of the viewport and the camera ONLY, with no dependence on how big the graph is or
+ * how far the layout has expanded while settling. On a ~1200x800 stage that is ≈18.5px at the fit
+ * camera (ratio 1): full presence at fadeHi 18. Zoom out 2x and it is ≈9px, still inside the band
+ * so the budget still runs; zoom out past ~3x and it drops under fadeLo and every label leaves.
+ * Zooming IN only raises it. In one sentence: labels are on from the fitted view inward, and fade
+ * out as the graph recedes — the same rule for a 5-node schema and a 400-node database.
+ */
+export function labelFlexParams(frameSpan: number, budget: number): FlexParams {
+  return {
+    basisWorld: Math.max(1, frameSpan) / LABEL_BASIS_DIVISOR,
+    fadeLo: LABEL_FADE_LO,
+    fadeHi: LABEL_FADE_HI,
+    maxPx: LABEL_MAX_PX,
+    budget: Math.max(0, budget),
+    // No node here needs warming (isWarm is left off, so flex treats every candidate as warm), so
+    // the stager can never bind; matching it to the budget says that explicitly.
+    promotePerFrame: Math.max(0, budget),
+    sticky: LABEL_STICKY,
+    cullM: LABEL_CULL_MARGIN,
+  }
+}
+
+/**
+ * Fill the interleaved position buffer FlexSet reads, in the order of `ids` (which is the dense
+ * index order the competition's results come back in). The y component is pre-multiplied by
+ * `ySign` so that flex's single-`k` projection reproduces sigma's flipped y exactly. Nodes with no
+ * attributes left (a graph swap racing a frame) are parked far off-screen rather than at the
+ * origin, so a missing node loses candidacy instead of winning it by sitting at the centre.
+ */
+export function fillFlexPositions(
+  ids: readonly string[],
+  attrsById: Map<string, MutablePosition>,
+  ySign: number,
+  out: Float32Array,
+): void {
+  for (let i = 0; i < ids.length; i++) {
+    const attrs = attrsById.get(ids[i])
+    if (!attrs) {
+      out[2 * i] = Number.MAX_SAFE_INTEGER
+      out[2 * i + 1] = Number.MAX_SAFE_INTEGER
+      continue
+    }
+    out[2 * i] = attrs.x
+    out[2 * i + 1] = attrs.y * ySign
+  }
+}
+
+/** Do two id sets hold exactly the same ids? The parked label pass only repaints when they differ. */
+export function sameIdSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false
+  for (const id of a) if (!b.has(id)) return false
+  return true
+}

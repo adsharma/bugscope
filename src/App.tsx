@@ -227,6 +227,15 @@ function App() {
 
   const maxDegree = useMemo(() => Math.max(1, ...Object.values(nodeDegree)), [nodeDegree])
 
+  // How many labels a view may show at once. The force renderer spends this budget on the
+  // top-N-by-degree set below; the sigma renderer spends the same number on a per-frame
+  // screen-space competition instead (see SigmaGraphView), which is why the number — and only the
+  // number — is shared between them.
+  const labelBudget = graphViewMode === 'schema' ? 12 : 5
+
+  // The force renderer's label set: top-N by degree, plus whatever was just expanded, plus the
+  // focused node. World-space and camera-blind by construction — it is computed from the graph, not
+  // from the view. The sigma path no longer consumes it.
   const topLabelNodeIds = useMemo(() => {
     return new Set(
       [
@@ -234,12 +243,12 @@ function App() {
         ...[...displayedGraphData.nodes]
         .sort((a, b) => (nodeDegree[b.id] || 0) - (nodeDegree[a.id] || 0))
         .filter(node => !isExpanderNode(node))
-        .slice(0, graphViewMode === 'schema' ? 12 : 5)
+        .slice(0, labelBudget)
         .map(node => node.id),
         ...(focusedNodeId ? [focusedNodeId] : []),
       ]
     )
-  }, [lastExpandedNodeIds, displayedGraphData.nodes, nodeDegree, focusedNodeId, graphViewMode])
+  }, [lastExpandedNodeIds, displayedGraphData.nodes, nodeDegree, focusedNodeId, labelBudget])
 
   const getNodeColor = useCallback((node: GraphNode) => {
     const key = node.colorKey || (node.community === undefined ? node.label : `${node.label}:${node.community}`)
@@ -394,7 +403,8 @@ function App() {
             <SigmaGraphView
               key={`${graphViewMode}-sigma`}
               graphData={displayedGraphData}
-              labelNodeIds={topLabelNodeIds}
+              labelBudget={labelBudget}
+              focusedNodeId={graphViewMode === 'schema' ? null : focusedNodeId}
               newlyExpandedNodeIds={graphViewMode === 'schema' ? EMPTY_ID_SET : lastExpandedNodeIds}
               darkMode={darkMode}
               alwaysShowEdgeLabels={graphViewMode === 'schema'}
