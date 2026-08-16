@@ -31,6 +31,7 @@ import { AUTO_DISPLAY_COLUMN, getNodeClusterLabel, getNodeDisplayName, sampleLab
 import { drawForceSchemaLinkLabel, drawSigmaEdgeLabel, drawSigmaLabel, drawSigmaNode } from './graph/draw.ts'
 import { createInitialLayout } from './graph/initialLayout.ts'
 import { expandSchemaSelfLinks, normalizeGraphData } from './graph/normalize.ts'
+import { createFirstEncounterPalette, EDGE_COLOR_PALETTE, NODE_COLOR_PALETTE } from './graph/palette.ts'
 import './App.css'
 
 interface ForceGraphLink {
@@ -47,15 +48,22 @@ type ForceGraphLinkObject = ForceGraphLink & {
   target?: string | number | ForceGraphNodeObject
 }
 
+// What lives in the graph itself: structure and position. Node styling is applied per
+// refresh by the nodeReducer instead, so label/color/size/highlight changes no longer
+// rebuild the graph (and therefore no longer rebuild the renderer).
 interface SigmaNodeAttributes extends Record<string, unknown> {
   x: number
   y: number
+  nodeType: string
+}
+
+// What the nodeReducer hands back to sigma on every refresh.
+interface SigmaNodeDisplayAttributes extends SigmaNodeAttributes {
   size: number
   color: string
   label: string
   hoverLabel: string
   isNewlyExpanded: boolean
-  nodeType: string
 }
 
 interface SigmaEdgeAttributes extends Record<string, unknown> {
@@ -78,26 +86,49 @@ interface SigmaGraphViewProps {
   onNodeClick: (nodeId: string) => void
 }
 
+// Canvas chrome colors. The theme-independent ones are constants; the two that follow
+// the theme are resolved at draw time from the latest props, so a theme flip never has
+// to rebuild the renderer.
+const SIGMA_LABEL_TEXT_COLOR = '#111827'
+const SIGMA_EXPANDED_TEXT_COLOR = '#111827'
+const SIGMA_EXPANDED_BACKGROUND_COLOR = 'rgba(254, 243, 199, 0.96)'
+const SIGMA_HOVER_TEXT_COLOR = '#111827'
+const SIGMA_HOVER_BACKGROUND_COLOR = 'rgba(255, 255, 255, 0.98)'
+const SIGMA_EDGE_LABEL_TEXT_COLOR = '#111827'
+
+function sigmaLabelBackgroundColor(darkMode: boolean) {
+  return darkMode ? 'rgba(248, 250, 252, 0.94)' : 'rgba(255, 255, 255, 0.9)'
+}
+
+function sigmaEdgeLabelBackgroundColor(darkMode: boolean) {
+  return darkMode ? 'rgba(248, 250, 252, 0.92)' : 'rgba(255, 255, 255, 0.92)'
+}
+
+// DEV-only: one line per `new Sigma(...)`, so the browser checklist can prove the
+// renderer is constructed exactly once per mount.
+let sigmaConstructionCount = 0
+
 function SigmaGraphView({ graphData, labelNodeIds, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: SigmaGraphViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
-  const rendererRef = useRef<Sigma | null>(null)
+  const rendererRef = useRef<Sigma<SigmaNodeAttributes, SigmaEdgeAttributes> | null>(null)
   const hoveredEdgeRef = useRef<string | null>(null)
 
-  const graph = useMemo(() => {
+  // Only structural inputs rebuild the graph. `getEdgeColor` is listed because edge
+  // styling is still baked into the graph, but the parent memoizes it with no
+  // dependencies, so it never actually triggers a rebuild. Edges keep baked attributes
+  // on purpose: an edgeReducer would visit edges in CSR order (grouped by source node),
+  // which would change the order the edge palette hands out colors in.
+  const { graph, nodesById } = useMemo(() => {
     const { positions } = createInitialLayout(graphData)
+    const nodesById = new Map<string, GraphNode>()
     const nodes = graphData.nodes.map(node => {
       const position = positions[node.id] || { x: 0, y: 0 }
-      const displayName = getNodeDisplayName(node)
+      nodesById.set(node.id, node)
       return {
         key: node.id,
         attributes: {
           x: position.x,
           y: position.y,
-          size: getNodeSize(node),
-          color: isExpanderNode(node) ? '#f59e0b' : getNodeColor(node),
-          label: isExpanderNode(node) || labelNodeIds.has(node.id) ? displayName : '',
-          hoverLabel: displayName,
-          isNewlyExpanded: newlyExpandedNodeIds.has(node.id),
           nodeType: node.label,
         },
       }
@@ -121,7 +152,7 @@ function SigmaGraphView({ graphData, labelNodeIds, newlyExpandedNodeIds, darkMod
     })
     const csr = graphCsrArrays(graphData)
 
-    return new IcebugSigmaGraph<SigmaNodeAttributes, SigmaEdgeAttributes>({
+    const graph = new IcebugSigmaGraph<SigmaNodeAttributes, SigmaEdgeAttributes>({
       directed: true,
       nodes,
       csr: {
@@ -132,85 +163,154 @@ function SigmaGraphView({ graphData, labelNodeIds, newlyExpandedNodeIds, darkMod
       edgeAttributes,
       edgeKeys,
     })
-  }, [graphData, labelNodeIds, newlyExpandedNodeIds, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor])
 
+    return { graph, nodesById }
+  }, [graphData, getEdgeColor])
+
+  // Every input the renderer reads after construction lives here, so the reducers, the
+  // draw callbacks and the event handlers can be registered once and still see current
+  // values. (Generalizes the hoveredEdgeRef pattern this component already used.)
+  const latestPropsRef = useRef({
+    graph,
+    nodesById,
+    labelNodeIds,
+    newlyExpandedNodeIds,
+    darkMode,
+    alwaysShowEdgeLabels,
+    getNodeDisplayName,
+    getNodeColor,
+    getNodeSize,
+    onNodeClick,
+  })
+
+  useEffect(() => {
+    latestPropsRef.current = {
+      graph,
+      nodesById,
+      labelNodeIds,
+      newlyExpandedNodeIds,
+      darkMode,
+      alwaysShowEdgeLabels,
+      getNodeDisplayName,
+      getNodeColor,
+      getNodeSize,
+      onNodeClick,
+    }
+  }, [graph, nodesById, labelNodeIds, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, getNodeDisplayName, getNodeColor, getNodeSize, onNodeClick])
+
+  // The renderer is built once per mount and killed on unmount. Nothing else recreates
+  // it, so the camera survives styling changes, theme flips and cluster drills.
   useEffect(() => {
     const container = containerRef.current
     if (!container) return
 
-    const labelTextColor = '#111827'
-    const labelBackgroundColor = darkMode ? 'rgba(248, 250, 252, 0.94)' : 'rgba(255, 255, 255, 0.9)'
-    const expandedTextColor = '#111827'
-    const expandedBackgroundColor = 'rgba(254, 243, 199, 0.96)'
-    const hoverTextColor = '#111827'
-    const hoverBackgroundColor = darkMode ? 'rgba(255, 255, 255, 0.98)' : 'rgba(255, 255, 255, 0.98)'
-    const edgeLabelTextColor = '#111827'
-    const edgeLabelBackgroundColor = darkMode ? 'rgba(248, 250, 252, 0.92)' : 'rgba(255, 255, 255, 0.92)'
+    if (import.meta.env.DEV) {
+      sigmaConstructionCount += 1
+      console.debug('[SigmaGraphView] new Sigma()', { constructions: sigmaConstructionCount })
+    }
 
-    rendererRef.current?.kill()
-    rendererRef.current = new Sigma(graph, container, {
+    const renderer = new Sigma(latestPropsRef.current.graph, container, {
       allowInvalidContainer: true,
       defaultEdgeType: 'arrow',
       enableEdgeEvents: true,
-      labelColor: { color: labelTextColor },
+      labelColor: { color: SIGMA_LABEL_TEXT_COLOR },
       renderEdgeLabels: true,
-      edgeLabelColor: { color: edgeLabelTextColor },
+      edgeLabelColor: { color: SIGMA_EDGE_LABEL_TEXT_COLOR },
       edgeLabelSize: 11,
       edgeLabelWeight: '600',
       labelRenderedSizeThreshold: 0,
       minCameraRatio: 0.03,
       maxCameraRatio: 12,
+      nodeReducer: (node, data) => {
+        const latest = latestPropsRef.current
+        const graphNode = latest.nodesById.get(node)
+        const displayName = graphNode ? latest.getNodeDisplayName(graphNode) : ''
+        const display: SigmaNodeDisplayAttributes = {
+          x: data.x,
+          y: data.y,
+          nodeType: data.nodeType,
+          size: graphNode ? latest.getNodeSize(graphNode) : 1,
+          color: !graphNode
+            ? '#999'
+            : isExpanderNode(graphNode)
+              ? '#f59e0b'
+              : latest.getNodeColor(graphNode),
+          label: graphNode && (isExpanderNode(graphNode) || latest.labelNodeIds.has(node)) ? displayName : '',
+          hoverLabel: displayName,
+          isNewlyExpanded: latest.newlyExpandedNodeIds.has(node),
+        }
+        return display
+      },
       defaultDrawEdgeLabel: (context, edgeData, sourceData, targetData) => {
+        const latest = latestPropsRef.current
         drawSigmaEdgeLabel(
           context,
-          edgeData,
+          { ...edgeData, label: edgeData.label ?? undefined },
           sourceData,
           targetData,
           hoveredEdgeRef.current,
-          alwaysShowEdgeLabels,
-          edgeLabelTextColor,
-          edgeLabelBackgroundColor,
+          latest.alwaysShowEdgeLabels,
+          SIGMA_EDGE_LABEL_TEXT_COLOR,
+          sigmaEdgeLabelBackgroundColor(latest.darkMode),
         )
       },
       defaultDrawNodeLabel: (context, data) => {
+        const isNewlyExpanded = Boolean(data.isNewlyExpanded)
         drawSigmaLabel(
           context,
-          data,
-          data.isNewlyExpanded ? expandedTextColor : labelTextColor,
-          data.isNewlyExpanded ? expandedBackgroundColor : labelBackgroundColor,
-          Boolean(data.isNewlyExpanded),
+          { ...data, label: data.label ?? undefined },
+          isNewlyExpanded ? SIGMA_EXPANDED_TEXT_COLOR : SIGMA_LABEL_TEXT_COLOR,
+          isNewlyExpanded
+            ? SIGMA_EXPANDED_BACKGROUND_COLOR
+            : sigmaLabelBackgroundColor(latestPropsRef.current.darkMode),
+          isNewlyExpanded,
         )
       },
       defaultDrawNodeHover: (context, data) => {
         const labelData = {
           ...data,
-          label: typeof data.hoverLabel === 'string' ? data.hoverLabel : data.label,
+          label: typeof data.hoverLabel === 'string' ? data.hoverLabel : data.label ?? undefined,
         }
 
-        drawSigmaNode(context, data, Boolean(data.isNewlyExpanded))
+        drawSigmaNode(context, labelData, Boolean(data.isNewlyExpanded))
 
-        drawSigmaLabel(context, labelData, hoverTextColor, hoverBackgroundColor, true)
+        drawSigmaLabel(context, labelData, SIGMA_HOVER_TEXT_COLOR, SIGMA_HOVER_BACKGROUND_COLOR, true)
       },
     })
-    rendererRef.current.on('clickNode', ({ node }: { node: string }) => {
-      onNodeClick(node)
-    })
-    rendererRef.current.on('enterEdge', ({ edge }: { edge: string }) => {
-      hoveredEdgeRef.current = edge
-      rendererRef.current?.refresh()
-    })
-    rendererRef.current.on('leaveEdge', () => {
-      hoveredEdgeRef.current = null
-      rendererRef.current?.refresh()
-    })
+    rendererRef.current = renderer
 
-    rendererRef.current.refresh()
+    renderer.on('clickNode', ({ node }) => {
+      latestPropsRef.current.onNodeClick(node)
+    })
+    renderer.on('enterEdge', ({ edge }) => {
+      hoveredEdgeRef.current = edge
+      renderer.refresh()
+    })
+    renderer.on('leaveEdge', () => {
+      hoveredEdgeRef.current = null
+      renderer.refresh()
+    })
 
     return () => {
-      rendererRef.current?.kill()
+      renderer.kill()
       rendererRef.current = null
     }
-  }, [graph, darkMode, alwaysShowEdgeLabels, onNodeClick])
+  }, [])
+
+  // Style changes re-run the reducers on the live renderer; a new graph is swapped in
+  // through setGraph. Both keep the camera state the user left behind.
+  useEffect(() => {
+    const renderer = rendererRef.current
+    if (!renderer) return
+
+    if (renderer.getGraph() !== graph) {
+      hoveredEdgeRef.current = null
+      renderer.setGraph(graph)
+      return
+    }
+
+    renderer.refresh()
+  }, [graph, labelNodeIds, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, getNodeDisplayName, getNodeColor, getNodeSize])
 
   return <div ref={containerRef} className="sigma-canvas" />
 }
@@ -532,8 +632,8 @@ function App() {
       })
   }, [selectedId, currentLlmClusterConfig, resetClusterNameRequests])
 
-  const colorMapRef = useRef<Record<string, string>>({})
-  const edgeColorMapRef = useRef<Record<string, string>>({})
+  const colorMapRef = useRef(createFirstEncounterPalette(NODE_COLOR_PALETTE))
+  const edgeColorMapRef = useRef(createFirstEncounterPalette(EDGE_COLOR_PALETTE))
 
   const handleNodeClick = useCallback((nodeId: string) => {
     const node = graphData.nodes.find(item => item.id === nodeId)
@@ -779,20 +879,10 @@ function App() {
 
   const getNodeColor = useCallback((node: GraphNode) => {
     const key = node.colorKey || (node.community === undefined ? node.label : `${node.label}:${node.community}`)
-    if (!colorMapRef.current[key]) {
-      const colors = ['#4e79a7', '#f28e2c', '#e15759', '#76b7b2', '#59a14f', '#edc949', '#af7aa1', '#ff9da7', '#9c755f', '#bab0ab']
-      colorMapRef.current[key] = colors[Object.keys(colorMapRef.current).length % colors.length]
-    }
-    return colorMapRef.current[key]
+    return colorMapRef.current(key)
   }, [])
 
-  const getEdgeColor = useCallback((label: string) => {
-    if (!edgeColorMapRef.current[label]) {
-      const colors = ['#5a9bd5', '#e07b39', '#d94452', '#6cc4a4', '#8cc63f', '#f0c040', '#c47ab6', '#ff7f7f', '#b8860b', '#7b9ea8']
-      edgeColorMapRef.current[label] = colors[Object.keys(edgeColorMapRef.current).length % colors.length]
-    }
-    return edgeColorMapRef.current[label]
-  }, [])
+  const getEdgeColor = useCallback((label: string) => edgeColorMapRef.current(label), [])
 
   const getNodeSize = useCallback((node: GraphNode) => {
     if (node.expansionKind === 'cluster') {
