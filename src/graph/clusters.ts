@@ -99,16 +99,24 @@ export function getClusterPathForNode(
     .filter(item => item.clusterId !== undefined)
 }
 
-export function buildClusterDrillGraph(
+// The one path with no drill filter at all. A module-level constant so every ladder view
+// hands the shared builder the SAME empty array rather than allocating one per call.
+const EMPTY_CLUSTER_PATH: ClusterPathItem[] = []
+
+// The whole cluster-view builder, with the level it is showing handed in rather than derived.
+// `clusterPath` still restricts which nodes are eligible and which clusters may appear (a drill);
+// `currentLevelNumber` says which level's clusters those are, and < 0 means "no clusters at all,
+// show the real nodes". buildClusterDrillGraph and buildClusterLevelGraph are the two ways to
+// choose that number — the body below is identical for both.
+function buildClusterViewGraph(
   graphData: NormalizedGraphData,
   clusterLevels: GraphClusterLevel[],
   clusterPath: ClusterPathItem[],
+  currentLevelNumber: number,
 ): NormalizedGraphData {
   const coarsestLevel = getCoarsestClusterLevel(clusterLevels)
   if (!coarsestLevel) return graphData
 
-  const parent = clusterPath[clusterPath.length - 1]
-  const currentLevelNumber = parent ? parent.level - 1 : coarsestLevel.level
   const nodeIndex = new Map(graphData.nodes.map((node, index) => [node.id, index]))
   const eligibleNodeIndexes = new Set<number>()
 
@@ -212,6 +220,42 @@ export function buildClusterDrillGraph(
     clusterLevels: graphData.clusterLevels,
     clusterDebug: graphData.clusterDebug,
   }
+}
+
+/**
+ * The drill view: the clusters one level below whatever the path already names, restricted to the
+ * children of the cluster being drilled into. An empty path shows the coarsest level; a path that
+ * reaches past level 0 shows the real member nodes.
+ */
+export function buildClusterDrillGraph(
+  graphData: NormalizedGraphData,
+  clusterLevels: GraphClusterLevel[],
+  clusterPath: ClusterPathItem[],
+): NormalizedGraphData {
+  const coarsestLevel = getCoarsestClusterLevel(clusterLevels)
+  if (!coarsestLevel) return graphData
+
+  const parent = clusterPath[clusterPath.length - 1]
+  const currentLevelNumber = parent ? parent.level - 1 : coarsestLevel.level
+  return buildClusterViewGraph(graphData, clusterLevels, clusterPath, currentLevelNumber)
+}
+
+/**
+ * The ladder view: ONE whole level, with no drill filter at all — every cluster at `level`, and
+ * every inter-cluster edge aggregated per ordered pair, INCLUDING pairs whose parents differ
+ * (which no drill view can ever show, because a drill only ever displays one parent's children).
+ * `level < 0` is the leaf view: the real nodes, stamped with their level-0 cluster.
+ *
+ * At the coarsest level this returns exactly what `buildClusterDrillGraph(graphData, levels, [])`
+ * returns — the root drill IS the coarsest whole level. That equivalence is what lets the zoom
+ * ladder's base rung stay a no-op: App keeps calling the drill builder there and nothing changes.
+ */
+export function buildClusterLevelGraph(
+  graphData: NormalizedGraphData,
+  clusterLevels: GraphClusterLevel[],
+  level: number,
+): NormalizedGraphData {
+  return buildClusterViewGraph(graphData, clusterLevels, EMPTY_CLUSTER_PATH, level)
 }
 
 export function realNodeIds(nodes: GraphNode[]): Set<string> {

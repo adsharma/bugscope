@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react'
 import { IcebugSigmaGraph, Sigma } from '../vendor/sigma-runtime.js'
-import type { Extent } from '../vendor/sigma-runtime.js'
+import type { CameraState, Extent } from '../vendor/sigma-runtime.js'
 import type { GraphNode, NormalizedGraphData } from '../types/graph.ts'
 import { isExpanderNode } from '../graph/clusters.ts'
 import { graphCsrArrays } from '../graph/csr.ts'
@@ -84,6 +84,20 @@ interface SigmaGraphViewProps {
   darkMode: boolean
   alwaysShowEdgeLabels: boolean
   layoutParams?: Partial<ForceParams>
+  /**
+   * Identity of the PICTURE the graph belongs to, excluding anything the camera itself decides.
+   *
+   * Two consecutive graphs that share a frameKey are the same picture at a different granularity —
+   * a zoom-driven expand/collapse — and that swap must NOT re-arm the auto-fit or hard-reset the
+   * pinned frame: the camera is the input that caused the swap, so resetting it to the fit would
+   * change the very altitude the ladder is reading and the two would chase each other forever.
+   * A changed frameKey is a genuinely new picture and behaves exactly as it always has.
+   */
+  frameKey?: unknown
+  /** Every camera move, with whether it is mid-animation (a settling zoom, our own fit). */
+  onCameraRatio?: (ratio: number, animating: boolean) => void
+  /** The picture landed: kernel settled, no transition, no bbox ease. */
+  onViewSettled?: () => void
   getNodeDisplayName: (node: GraphNode) => string
   getNodeColor: (node: GraphNode) => string
   getNodeSize: (node: GraphNode) => number
@@ -259,7 +273,7 @@ interface FlexSurface {
   basisMul: Float32Array | undefined
 }
 
-export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: SigmaGraphViewProps) {
+export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, frameKey, onCameraRatio, onViewSettled, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: SigmaGraphViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const rendererRef = useRef<Sigma<SigmaNodeAttributes, SigmaEdgeAttributes> | null>(null)
   const hoveredEdgeRef = useRef<string | null>(null)
@@ -304,9 +318,15 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   const prevBundleRef = useRef<RenderedBundle | null>(null)
   const flexSurfaceRef = useRef<FlexSurface | null>(null)
   const labelIdsRef = useRef<Set<string>>(new Set())
-  // Set on every graph identity change, consumed by that graph's FIRST settle. A drag or a param
-  // reheat re-settles without re-arming it, so the camera is never yanked out from under the user.
+  // Set on every graph identity change EXCEPT a morph (see frameKey), consumed by that graph's
+  // FIRST settle. A drag or a param reheat re-settles without re-arming it, so the camera is never
+  // yanked out from under the user.
   const fitPendingRef = useRef(false)
+  // The frameKey the CURRENT picture was committed with, and the answer the transition effect left
+  // for the seed effect: "this swap is a morph, keep the frame you already have". Refs rather than
+  // derived state because both are written and read inside effects of the same commit.
+  const prevFrameKeyRef = useRef<unknown>(undefined)
+  const preserveFrameRef = useRef(false)
 
   // Lazily constructed so a render never allocates one it throws away.
   const tweenLayerRef = useRef<KeyedTweenLayer | null>(null)
@@ -352,6 +372,8 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     getNodeColor,
     getNodeSize,
     onNodeClick,
+    onCameraRatio,
+    onViewSettled,
   })
 
   useEffect(() => {
@@ -369,8 +391,10 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       getNodeColor,
       getNodeSize,
       onNodeClick,
+      onCameraRatio,
+      onViewSettled,
     }
-  }, [graph, nodesById, attrsById, layout, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, getNodeDisplayName, getNodeColor, getNodeSize, onNodeClick])
+  }, [graph, nodesById, attrsById, layout, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, getNodeDisplayName, getNodeColor, getNodeSize, onNodeClick, onCameraRatio, onViewSettled])
 
   // Pin (or re-pin) the normalization frame. Before the renderer exists this only records the
   // box; the construction effect applies whatever is recorded.
@@ -648,6 +672,11 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       // has to be painted rather than left for a next frame that will never come.
       parkLoop()
       if (labelsChanged) repaint()
+      // THE PICTURE LANDED. Parking is exactly that — the kernel is cool, no transition owns a
+      // position, and the frame has stopped easing — which makes it the one moment where a camera
+      // ratio means what the ladder needs it to mean. Deliberately not emitted from the park layout
+      // effect or the unmount teardown: those park the loop without the picture having landed.
+      latestPropsRef.current.onViewSettled?.()
     }
   }, [repaint, parkLoop, applyBBox, aimBBox, displayedBBox, runLabelPass, stepTransition, fitViewToGraph])
 
@@ -706,12 +735,26 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   // any future drift between those values and `graph` parks the loop without anything restarting it.
   useLayoutEffect(() => {
     const prev = prevBundleRef.current
+    const prevFrameKey = prevFrameKeyRef.current
+    // BOTH refs are written before the early return: StrictMode re-invokes this effect on the same
+    // commit, and a frameKey recorded only on the branch that does work would be one commit stale
+    // for the swap after it.
     prevBundleRef.current = { graph, nodesById, attrsById, getNodeSize }
-    // StrictMode re-invokes this effect on the same commit; `prev.graph === graph` means nothing
-    // structural happened and there is nothing to transition between.
+    prevFrameKeyRef.current = frameKey
+    // `prev.graph === graph` means nothing structural happened and there is nothing to transition
+    // between.
     if (prev && prev.graph === graph) return
 
-    fitPendingRef.current = true
+    // A MORPH: same picture, different granularity (the zoom ladder swapped the cluster level).
+    // The camera is the INPUT to that swap, so re-arming the fit here would animate the camera back
+    // to ratio 1, which reads as altitude 1, which is the base rung, which swaps the graph again —
+    // an infinite ladder loop. Suppressing the fit is what makes the ladder terminate; the tween
+    // below still runs, so the expand/collapse is still an animation.
+    // `frameKey === undefined` is a caller that does not use the ladder at all; treating two
+    // undefineds as the same picture would silently kill the auto-fit for it forever.
+    const morph = prev !== null && frameKey !== undefined && prevFrameKey === frameKey
+    preserveFrameRef.current = morph
+    if (!morph) fitPendingRef.current = true
     const layer = getTweenLayer()
 
     if (!prev) {
@@ -794,7 +837,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     const basisMul = new Float32Array(unionNodeList.length)
     for (let i = 0; i < unionNodeList.length; i++) basisMul[i] = attrsById.has(unionNodeList[i].id) ? 1 : 0
     setFlexSurface(unionNodeList.map(node => node.id), union.attrsById, basisMul)
-  }, [graph, graphData, nodesById, attrsById, getNodeSize, getEdgeColor, getTweenLayer, setFlexSurface])
+  }, [graph, graphData, nodesById, attrsById, frameKey, getNodeSize, getEdgeColor, getTweenLayer, setFlexSurface])
 
   // Seed + pin + start, on mount and on every graph change. Declared AFTER useForceLayout, so
   // the kernel for this graph is already built and `layout.ids` already matches it; declared
@@ -818,8 +861,17 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // A new graph gets its frame outright, ease state and all: there is nothing to animate FROM
     // (the previous graph's frame belongs to a different picture), and an ease left over from the
     // outgoing graph must not keep running against the incoming one's box.
-    const box = displayedBBox(positions, INITIAL_BBOX_PADDING)
-    if (box) seedBBox(box)
+    //
+    // A MORPH is the exception, and consumes the flag the transition effect left here. seedBBox is
+    // a hard, un-eased re-pin — it would cut the world scale out from under a camera whose ratio
+    // has to stay comparable across the swap. The morph keeps the frame it already has; the
+    // grow-only rule and the settle ease then carry it to the new extent continuously.
+    const preserveFrame = preserveFrameRef.current
+    preserveFrameRef.current = false
+    if (!preserveFrame) {
+      const box = displayedBBox(positions, INITIAL_BBOX_PADDING)
+      if (box) seedBBox(box)
+    }
     runLabelPass()
     startLoop()
   }, [attrsById, layout, seedBBox, startLoop, displayedBBox, runLabelPass, stepTransition])
@@ -956,7 +1008,15 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // state actually moves — core/camera.ts). A resize changes the viewport the cull and the
     // centre-distance ranking are measured against, so it wants the same pass.
     const camera = renderer.getCamera()
-    const onCameraUpdated = () => { scheduleLabelPassRef.current() }
+    // The ladder's input. `isAnimated()` is the honest "this reading is mid-flight" flag: Camera
+    // .animate nulls its nextFrame BEFORE the final setState (core/camera.ts), so the LAST updated
+    // event of any camera animation — including a wheel notch's own 250ms zoom — arrives with
+    // isAnimated() false, and a burst of notches only ever completes its last animation. That is
+    // free wheel-storm coalescing: the owner ignores every animating reading outright.
+    const onCameraUpdated = (state: CameraState) => {
+      scheduleLabelPassRef.current()
+      latestPropsRef.current.onCameraRatio?.(state.ratio, camera.isAnimated())
+    }
     camera.on('updated', onCameraUpdated)
     renderer.on('resize', () => { scheduleLabelPassRef.current() })
 

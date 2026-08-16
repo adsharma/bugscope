@@ -10,8 +10,15 @@ import { useGraphData } from './hooks/useGraphData.ts'
 import { useLlmClusterNaming, useVisibleClusterNaming } from './hooks/useLlmClusterNaming.ts'
 import { useNodeSearch } from './hooks/useNodeSearch.ts'
 import { useViewSettings } from './hooks/useViewSettings.ts'
+import { useZoomGranularity } from './hooks/useZoomGranularity.ts'
 import type { GraphNode } from './types/graph.ts'
-import { buildClusterDrillGraph, isClusterNode, isExpanderNode } from './graph/clusters.ts'
+import {
+  buildClusterDrillGraph,
+  buildClusterLevelGraph,
+  getClusterLevel,
+  isClusterNode,
+  isExpanderNode,
+} from './graph/clusters.ts'
 import { getNodeDisplayName } from './graph/display.ts'
 import { expandSchemaSelfLinks, normalizeGraphData } from './graph/normalize.ts'
 import { createFirstEncounterPalette, EDGE_COLOR_PALETTE, NODE_COLOR_PALETTE } from './graph/palette.ts'
@@ -116,14 +123,45 @@ function App() {
     clusterBreadcrumbs,
     visibleClusterPath,
   } = useClusterNavigation(normalizedGraphData, clusterPath, setClusterPath)
-  const visibleGraphData = useMemo(() => (
-    clusterViewEnabled && clusterLevels.length > 0
-      ? buildClusterDrillGraph(normalizedGraphData, clusterLevels, visibleClusterPath)
-      : normalizedGraphData
-  ), [clusterViewEnabled, clusterLevels, normalizedGraphData, visibleClusterPath])
+  const visibleClusterPathKey = useMemo(() => (
+    visibleClusterPath.map(item => `${item.level}:${item.clusterId}`).join('/')
+  ), [visibleClusterPath])
+  // Zoom-as-granularity: the camera picks which level of the hierarchy is on screen. Only at the
+  // ROOT — inside a drill the path already names the level, and the two would fight over it.
+  const { zoomLevel, onCameraRatio, onViewSettled } = useZoomGranularity({
+    clusterLevels,
+    enabled: graphViewMode === 'data' && clusterViewEnabled && visibleClusterPath.length === 0,
+  })
+  const visibleGraphData = useMemo(() => {
+    if (!clusterViewEnabled || clusterLevels.length === 0) return normalizedGraphData
+    // A ladder rung shows one WHOLE level (every cluster at it, cross-parent edges included),
+    // which is what makes zooming out of a drill impossible to confuse with zooming a level.
+    if (zoomLevel !== null && visibleClusterPath.length === 0) {
+      return buildClusterLevelGraph(normalizedGraphData, clusterLevels, zoomLevel)
+    }
+    return buildClusterDrillGraph(normalizedGraphData, clusterLevels, visibleClusterPath)
+  }, [clusterViewEnabled, clusterLevels, normalizedGraphData, visibleClusterPath, zoomLevel])
+  // What is ACTUALLY on screen, which the ladder can move without touching the drill path. Null at
+  // the leaf rung (no level at all), which every consumer already treats as "not a cluster view".
+  const displayedClusterLevel = useMemo(() => (
+    zoomLevel !== null && visibleClusterPath.length === 0
+      ? getClusterLevel(clusterLevels, zoomLevel)
+      : currentClusterLevel
+  ), [clusterLevels, currentClusterLevel, visibleClusterPath.length, zoomLevel])
   const visibleSchemaGraphData = useMemo(() => (
     expandSchemaSelfLinks(normalizedSchemaGraphData)
   ), [normalizedSchemaGraphData])
+  // The identity of the PICTURE, deliberately excluding the zoom rung: a rung swap keeps this
+  // stable, which is how SigmaGraphView knows to morph in place instead of re-fitting the camera
+  // (a re-fit would move the camera, which would move the rung, which would swap again). Everything
+  // else that produces a genuinely different picture IS in here.
+  const frameKey = useMemo(() => [
+    graphViewMode,
+    normalizedGraphData,
+    visibleSchemaGraphData,
+    clusterViewEnabled,
+    visibleClusterPathKey,
+  ] as const, [graphViewMode, normalizedGraphData, visibleSchemaGraphData, clusterViewEnabled, visibleClusterPathKey])
   const displayedGraphData = graphViewMode === 'schema' ? visibleSchemaGraphData : visibleGraphData
   const displayedGraphSourceData = graphViewMode === 'schema' ? schemaGraphData : graphData
   const displayedLoading = graphViewMode === 'schema' ? schemaLoading : loading
@@ -132,7 +170,7 @@ function App() {
   useVisibleClusterNaming({
     clusterLevels,
     clusterViewEnabled,
-    currentClusterLevel,
+    currentClusterLevel: displayedClusterLevel,
     currentLlmClusterConfig,
     displayColumnsByLabel,
     normalizedGraphData,
@@ -241,7 +279,7 @@ function App() {
           visibleGraphData={visibleGraphData}
           clusterViewEnabled={clusterViewEnabled}
           clusterLevels={clusterLevels}
-          currentClusterLevel={currentClusterLevel}
+          currentClusterLevel={displayedClusterLevel}
           clusterBreadcrumbs={clusterBreadcrumbs}
           clusterPath={clusterPath}
           focusedNodeId={focusedNodeId}
@@ -280,6 +318,9 @@ function App() {
               darkMode={darkMode}
               alwaysShowEdgeLabels={graphViewMode === 'schema'}
               layoutParams={layoutParams}
+              frameKey={frameKey}
+              onCameraRatio={onCameraRatio}
+              onViewSettled={onViewSettled}
               getNodeDisplayName={getDisplayName}
               getNodeColor={getNodeColor}
               getNodeSize={getNodeSize}
