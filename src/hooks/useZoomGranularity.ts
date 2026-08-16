@@ -56,7 +56,10 @@ export function useZoomGranularity({ clusterLevels, enabled }: ZoomGranularityPa
    * Every camera move, animating readings included — a wheel notch's own 250ms zoom is exactly
    * what mounts a band mid-flight (the animation IS the crossfade). What an animating reading may
    * NOT do is demote a band to a plateau; resolveZoomView holds the band until a reading taken at
-   * rest, which the fork guarantees for the final `updated` event of any camera animation.
+   * rest, which is guaranteed for the final `updated` event of any camera animation — originally
+   * by the fork (Camera.animate nulled its frame before the final setState), now by our own
+   * camera tween patch (SigmaGraphView's construction effect), which replicates that ordering
+   * because this demotion gate depends on it.
    */
   const onCameraRatio = useCallback((ratio: number, animating: boolean) => {
     if (!active) return

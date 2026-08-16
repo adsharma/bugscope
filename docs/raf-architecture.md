@@ -1,142 +1,187 @@
-# The rAF Architecture (as built — Phase 12, "the bare loop")
+# The rAF Architecture (as built — Phase 12 "the bare loop" + Phase 12b "one client")
 
-How BugScope schedules frames after the Phase 12 unification: input handlers record and wake, the
-tick does all the work, ONE render per frame, owned by us. This document describes the code as it
-IS; the mechanics live in `src/components/SigmaGraphView.tsx` (the frame, the wake sources, the
-scheduler redirect) and `src/lib/frameInbox.ts` (the input↔frame seam).
+How BugScope schedules frames: input handlers record and wake, one tick does all the work, ONE
+render per frame — and, since Phase 12b, **literally one `requestAnimationFrame` callback in the
+entire application**. The mechanics live in `src/lib/rafLoop.ts` (the store and its single loop),
+`src/components/SigmaGraphView.tsx` (the frame, the wake sources, the three instance patches) and
+`src/lib/frameInbox.ts` (the input↔frame seam).
 
-It replaces two earlier recon documents (`raf-unification-plan.md`, `raf-unification-final-plan.md`,
-preserved in git history at `9c496ab`). Their four-loop inventory was right; two of their central
-claims were not — see "Corrected facts" below — and their strategy of editing the sigma fork under
-`.deps/` is forbidden (`.deps/` is regenerated build output; edits evaporate).
+It replaces two earlier recon documents (`raf-unification-plan.md`,
+`raf-unification-final-plan.md`, preserved in git history at `9c496ab`); their strategy of editing
+the sigma fork under `.deps/` is forbidden (`.deps/` is regenerated build output; edits evaporate).
+
+## Why one client (the design's rationale)
+
+There is a hidden tax in the browser for multiple rAF callbacks, even when they do nothing. Each
+callback is a separate scheduler client; on Apple hardware, Safari's rAF is a CADisplayLink client
+co-paced with the compositor in silicon, and every extra client contributes **phase noise** —
+sub-frame microjitter that frame-granularity profilers cannot see, because every frame still
+"hits" its slot. This is the product of the author's ~15 years of chasing sub-frame microjitters:
+a single loop gives the compositor one clean client to pace, and a modest phone can then render
+essentially anything ("my iPhone 12 mini can render anything if you give it a single loop"). The
+pattern that has served: a **rAF singleton store** — registration of animations, add/remove/active,
+one rAF iterating the registered callbacks each tick, and a framerate getter smoothed across ~5
+frames. `src/lib/rafLoop.ts` is that store.
+
+The corollary is the **timer rule**: no scheduler clients in the render path but the singleton. A
+`setTimeout` wake is another scheduler client, so render-path deferrals ride the loop (zero-
+duration one-shots); only genuine UI-level timers survive (the QueryBox 3s typing debounce).
+
+## The store (`src/lib/rafLoop.ts`)
+
+One `Map<string, callback>`, one rAF, lazy in both directions: self-starts on the first `add`,
+self-stops (cancelling its frame) when the last registration leaves. A parked app is **zero**
+scheduler clients — no rAF, no timers.
+
+- `add(fn, { id })` / `remove(id)` — replace-on-re-add; callbacks receive `(dt, now)` measured by
+  the loop itself (dt 0 on the first tick of a running span; a parked gap is never handed out).
+- `active()` / `size` / `running` — introspection; `active()` lists registered ids in insertion
+  order, animations included.
+- `fps()` — observed frame rate smoothed over the last 5 measured deltas (`N·1000 / Σdeltas`).
+  Measured, never assumed: a ProMotion display reads ~120. While parked it reports the last
+  measured window; read `running` to interpret it.
+- `animate(onTick, { duration, easing?, id? })` — the timed-animation primitive: fire-and-forget,
+  awaitable (`done` resolves `'completed' | 'cancelled'`, never rejects), cancellable by handle or
+  `cancel(id)`. `onTick` receives eased t ∈ [0,1]; the final tick fires with t exactly 1, once,
+  and `done` resolves after it. Starting a new animation under a live id cancels/replaces the old
+  one (the fork's camera-animate semantics, promoted to a store rule). Zero duration = one tick at
+  t=1 on the next frame.
+- `tweenTo(ref, target, opts)` — the object tween: in-place interpolation of a live object's
+  nested numeric leaves toward a partial target, compiled once per start into flat arrays and
+  applied with zero allocations per tick, exact target values verbatim on the final tick, and
+  ping/pong continuity via same-id replacement (`from` is captured from the object's current,
+  possibly mid-flight values). Every rule is documented in `src/lib/objectTween.ts`'s header.
+- `createRafLoop(scheduler?)` — the injected-scheduler seam node tests drive manually; the shared
+  `raf` export is the app's singleton.
+- `useRAF(id, fn, enabled?)` (`src/hooks/useRAF.ts`) — lifecycle-bound registration for React
+  consumers: latest-fn ref (re-renders never re-register), StrictMode-safe. SigmaGraphView
+  deliberately does not use it — its frame parks itself by leaving the store.
 
 ## The loops: before and after
 
-Before Phase 12, four independent `requestAnimationFrame` chains interleaved:
+Before Phase 12, four independent rAF chains interleaved (our loop, sigma's `renderFrame`, a
+parked-label one-shot, `Camera.animate()`'s chain) plus sigma's `renderHighlightedNodesFrame`.
+Phase 12 killed the middle two and left two survivors alive by design. Phase 12b absorbed the
+survivors:
 
-1. **Our frame loop** (`src/lib/rafLoop.ts`, one callback slot per mounted `SigmaGraphView`) —
-   layout tick, position writes, transitions, bbox easing, repaint, label pass.
-2. **Sigma's `renderFrame`** — `scheduleRender()` debounces a `render()` to the next rAF; fired by
-   sigma's own camera `updated` handler, window resize, `setSetting`/`setSettings`,
-   `setCustomBBox`, and any `refresh({ schedule: true })`.
-3. **A parked-label one-shot** — a second `rafLoop` slot (`labelRafKey`) that camera moves and
-   resizes scheduled while our loop was parked, running a label-only pass + conditional repaint.
-4. **`Camera.animate()`'s own rAF chain** — the 250ms wheel-zoom easing.
+- **`Camera.animate()`'s rAF chain** → the **camera tween redirect**: an instance patch drives
+  the same interpolation (extracted to `src/lib/cameraTween.ts`, fork-parity easings and
+  defaults) from a `raf.animate` registration under `${rafKey}:camtween`. A wheel zoom's 250ms
+  easing now ticks inside our loop.
+- **`renderHighlightedNodesFrame`** → the **highlight redirect**: `scheduleHighlightedNodesRender`
+  is instance-patched to a dirty flag + wake; the frame covers the flag with its ordinary repaint,
+  or — when the flag is the tick's only dirty work — runs sigma's own lightweight hover pass
+  (`renderHighlightedNodes` + `renderEdgeLabels`, both private-but-runtime-reachable) instead of a
+  full refresh.
+- The drag machine's `setTimeout(0)` click-flag clear → a zero-duration `raf.animate` one-shot
+  (`${rafKey}:clearmoved`). The trailing `click` is dispatched in the same input-task sequence as
+  its mouseup, before any rendering opportunity, so the next loop tick still outlives it.
 
-Plus a fifth, minor one: sigma's `renderHighlightedNodesFrame` (hover highlights).
+End state: `grep -rn "requestAnimationFrame" src/` finds exactly one call site — the store's own
+`tick` (plus its default-scheduler wrapper) in `rafLoop.ts`. Sigma's remaining internal timers are
+`.deps` event-time artifacts (the captor's double-click window and its post-mouseup
+`draggedEvents` reset), not per-frame clients; a parked idle view runs zero rAF callbacks and zero
+timers.
 
-After Phase 12, loops 2 and 3 are gone. What remains, by design:
+## The three instance patches (zero `.deps` edits)
 
-- **Our frame loop** — the ONLY loop that renders. One `renderer.refresh()` per frame, from step 6
-  of the frame (below). It parks itself when nothing is moving; a parked idle view runs **zero**
-  rAF callbacks (`rafLoop` cancels its own frame when the last callback leaves).
-- **`Camera.animate()`'s rAF chain** — deliberately untouched. It is math + `setState()` +
-  `updated` emission only; it renders nothing. Its `updated` events post to the camera inbox and
-  wake our loop, so during a wheel zoom the render cadence is still ours: one per frame.
-- **`renderHighlightedNodesFrame`** (guarded at sigma.ts:1239) — deliberately untouched. It
-  repaints hover highlights only; one frame of redundancy on wakeup is accepted.
+All three are patched on THE INSTANCE in SigmaGraphView's construction effect — `.deps/` is
+regenerated build output, and an instance patch is visible, greppable, and survives a rebuild.
 
-## The scheduler redirect (zero `.deps` edits)
+1. **The scheduler redirect** (`renderer.scheduleRender`): every internal deferred-render caller
+   (sigma's camera `updated` handler ~:359, window resize ~:405, `setSetting`/`setSettings`,
+   `setCustomBBox` :2343, any `refresh({ schedule: true })`) is *owed a render*; the redirect
+   records the debt (`renderOwedRef`) and wakes the loop, and the frame's repaint pays it. A pure
+   no-op would silently break those callers; the debt flag is what keeps the cheap highlights
+   path from ever standing in for a promised full render.
+2. **The camera tween redirect** (`camera.animate` + `camera.isAnimated`). Coverage is total
+   because the captors look `animate` up at call time (mouse.ts:162/:205/:348,
+   touch.ts:145/:182 — no bind-time capture) and `animatedZoom`/`animatedUnzoom`/`animatedReset`
+   all route through `this.animate` (camera.ts:245-286). Fork parity: same durations and easings
+   (named per call site; defaults `quadraticInOut`/150ms ported in `cameraTween.ts`), exact
+   target state on the final tick, a replacing animate invokes the superseded callback
+   (camera.ts:230-238), partial-target merge via `validateState`.
 
-Immediately after `new Sigma(...)`, the construction effect overrides the INSTANCE's scheduler:
-
-```ts
-renderer.scheduleRender = (() => {
-  wakeLoopRef.current()
-  return renderer
-}) as typeof renderer.scheduleRender
-```
-
-- **Instance, not fork.** `.deps/` is regenerated build output — an edit there evaporates on the
-  next rebuild. The instance patch is visible, greppable, and survives.
-- **Redirect, not no-op.** Every internal `scheduleRender`/`scheduleRefresh` caller is *owed a
-  render*: `scheduleRefresh()` is `refresh({ ...opts, schedule: true })`, which has already set
-  `needToProcess` by the time it reaches `scheduleRender()`. A pure no-op would silently break
-  every such caller (its render would simply never happen). The redirect keeps the promise while
-  moving the render into the frame's single `repaint()` — the woken frame's synchronous
-  `refresh()` honours the `needToProcess` state those callers left behind.
-- Internal callers now funnelled into our loop: sigma's own camera `updated` handler (sigma.ts
-  ~:359), window resize (~:405), `setSetting`/`setSettings` (~:1939/:1970), `setCustomBBox`
-  (:2343), and any `refresh({ schedule: true })` site.
-- No pre-patch stray frame exists: the Sigma constructor ends in a *synchronous* `refresh()`.
+   **The load-bearing invariant**: the zoom publisher's band demotion (`resolveZoomView`) acts
+   only on a reading taken with `isAnimated() === false`, relying on the final `updated` of any
+   camera animation arriving at rest. The fork guaranteed this by nulling `nextFrame` BEFORE the
+   final `setState` (camera.ts:202-204; `isAnimated()` is `!!this.nextFrame`, :137-139). The
+   patch replicates it: the tween's live flag is cleared, THEN the final `setState` emits, THEN
+   the completion callback runs — and `isAnimated` is patched to read that flag, because the
+   original's `nextFrame` stays null forever under the patch (unpatched, no reading would ever
+   look animated and every band would work; but a reading taken DURING a tween must look
+   animated, or a mid-flight zoom could demote a band it is still crossing).
+3. **The highlight redirect** (`scheduleHighlightedNodesRender`, private → runtime method): set
+   `highlightsDirtyRef`, wake. Callers: hover enter/leave-node transitions (sigma.ts :428/:439)
+   and stage-leave (:480/:485). The fork's own guard (:1239 — suppressed under a pending full
+   render) is subsumed: flag + wake is idempotent and a full repaint clears the debt anyway
+   (render() ends by rendering highlighted nodes, :1335-1336).
 
 ## The inbox pattern (`src/lib/frameInbox.ts`)
 
-Input handlers fire inside wheel/mousemove dispatch — the worst place to do work. The flame-chart
-offender this phase removed: the camera `updated` handler computed band progress, called App's
-zoom publisher (`useZoomGranularity`), and could trigger a React re-render that *builds a graph* —
-all synchronously inside wheel dispatch.
-
-Now every hot handler is **record-and-wake**: it posts its reading to a latest-reading mailbox
-(`createFrameInbox<T>()`: `post` overwrites, `take` consumes, `isEmpty` for the parking predicate)
-and wakes the loop. The frame consumes each inbox at most once per tick:
-
-- **Camera inbox** (`{ ratio, animating }`). The handler's body is the post + wake — O(1), ~15
-  events per wheel gesture. The frame writes the band's `targetP` (a pure function of the ratio
-  over the band geometry) FIRST, then calls the publisher at most once per frame. `animating` is
-  captured at event time because the reading outlives the event: the publisher's resting-only
-  band demotion must judge the flag the reading was taken under (the final `updated` of any
-  camera animation arrives with `isAnimated()` false — the one reading allowed to demote).
-- **Drag inbox** (`{ x, y }` viewport pointer). `moveBody` keeps only what must be synchronous —
-  the gate checks and `preventSigmaDefault()`/`preventDefault()`/`stopPropagation()` (the captor
-  reads the flag right after the handler returns) — then posts + wakes. The frame applies the
-  frozen-bbox mapping (`src/lib/dragMapping.ts`) and the kernel pin once per frame from the
-  latest pointer; the pin is idempotent on position, so kernel semantics are unchanged. `endDrag`
-  flushes the inbox at event time so a release never loses its final move or the moved flag, and
-  only a pin that LANDS marks the gesture as moved (a rejected ghost/disc pin must not swallow
-  the trailing click).
-- **Hover** (`enterEdge`/`leaveEdge`) needs no payload: set the hovered ref + wake. The frame's
-  repaint draws the highlight ≤1 frame later.
-- The captor `wheel` fit-disarm stays in-event: one boolean write.
+Unchanged from Phase 12. Hot input handlers (camera `updated`, drag `moveBody`) are
+record-and-wake: post the latest reading to a one-slot mailbox, wake the loop; the frame consumes
+each inbox at most once per tick. The camera reading carries `{ ratio, animating }` captured at
+event time — `animating` now answered by the patched `isAnimated()` — because the reading outlives
+the event and the demotion gate must judge the flag it was taken under. During a camera tween the
+emissions arrive from our own loop tick rather than a fork rAF, but the seam is identical: the
+tween registration ticks, `setState` emits, the handler posts, the (already running) loop's next
+frame consumes.
 
 ## The frame (`frame()` in SigmaGraphView.tsx)
 
 ```
+0. consume the highlight flag (set by the highlight redirect)
 1. consume inboxes   (camera → band targetP + zoom publisher; drag → mapping + pin)
 2. layout.tick()
 3. positions → attrs (writePositions | applyBandFrame + applyBandEdgeFrame)
 4. stepTransition    (ghosts + scalar channels)
 5. bbox aim/ease     (+ the pending fit, fired alongside the final ease)
-6. repaint()         — the ONE renderer.refresh(); synchronous, cancels nothing because
-                       nothing else schedules
-7. runLabelPass()    — must read post-repaint state (the torn-transform fix): between
-                       setCustomBBox and the next render, sigma's getGraphDimensions() and
-                       normalizationFunction disagree
-8. park when atRest && no transition && no bbox ease && bandClean && inboxes empty
+6. THE RENDER DECISION:
+     highlights-only tick (flag set; settled; no readings; no fit; no owed render)
+       → renderHighlightsOnly()          — sigma's lightweight hover pass
+     otherwise
+       → repaint()                       — the ONE renderer.refresh() of the frame
+7. runLabelPass()    — post-render state (the torn-transform fix); runs on both paths
+8. park when settled && inboxes empty && flag clear && no owed render
 ```
 
-The one sanctioned second repaint: on the parking frame, if the label pass changed the label set,
-it is repainted before the park — a parked view's labels must be painted, not left for a next
-frame that will never come. The inbox-emptiness veto is evaluated at the park decision itself
-(after the repaint), because sigma can emit events synchronously from inside a render while
-`loopRunningRef` is still true — that poster's `wakeLoop()` was a no-op, and the veto is what
-keeps its reading from being stranded by the park.
+The frame receives `(dt)` from the loop (it no longer measures its own). The one sanctioned second
+repaint survives: on the parking frame, a changed label set is repainted before the park. The park
+veto now covers four late arrivals — either inbox, a highlight flag set during the render, and a
+render debt recorded during it.
 
 ## Wake sources (`wakeLoop`, the only wake mechanism)
 
-- The **scheduler redirect** — every internal sigma `scheduleRender`/`scheduleRefresh` caller.
-- The **camera inbox** post (pan, zoom, the fit animation's ticks).
+- The **scheduler redirect** — every internal sigma `scheduleRender`/`scheduleRefresh` caller
+  (these also record the render debt).
+- The **camera inbox** post (pan, zoom, every camera-tween tick — the tween itself rides the loop
+  as a registration, so its emissions originate inside our own tick).
+- The **highlight redirect** (hover enter/leave-node, stage-leave).
 - The renderer's **`resize`** event (labels re-rank against the new viewport).
 - **Hover** (`enterEdge`/`leaveEdge`).
 - The **drag inbox** post (`moveBody`), and `endDrag`'s cool-down after a released drag.
 - The **seed effect** (mount and every graph swap) and the **layoutParams reheat** effect.
 - The **style effect** (label competition re-run after a prop repaint).
 
-A wake while the loop runs is a no-op; a parked view wakes, runs one full frame (tick no-ops when
-settled), and re-parks.
+Not wake sources but registrations of their own, under this mount's reserved ids: the camera
+tween (`:camtween`) and the click-flag one-shot (`:clearmoved`) — both cancelled in the
+construction effect's teardown.
 
-## Corrected facts (what the recon docs got wrong)
+## Corrected facts (verified against `.deps/sigma.js/packages/sigma/src/sigma.ts`)
 
-Both verified against `.deps/sigma.js/packages/sigma/src/sigma.ts`:
+1. **`refresh(opts)` is either/or** (sigma.ts:2121): a plain `refresh()` renders synchronously
+   and schedules NOTHING.
+2. **`render()` self-cancels** (sigma.ts:1264-1267): a scheduled frame racing a synchronous
+   render could never double-paint.
 
-1. **`refresh(opts)` is either/or** (sigma.ts:2121): `if (schedule) this.scheduleRender(); else
-   this.render();`. A plain `refresh()` renders synchronously and schedules NOTHING. The recon
-   docs' headline claim — "our frame double-renders because refresh() also schedules" — is false.
-2. **`render()` self-cancels** (sigma.ts:1264-1267): it cancels any pending scheduled render
-   before drawing, so even a scheduled frame racing a synchronous render could not double-paint.
+## Flame-chart expectations (what a profile of the built app should show)
 
-The real per-frame waste before Phase 12 was therefore not a systematic double paint but the
-*extra* renders around ours — sigma's deferred camera/resize/settings renders racing our loop, the
-hover `refresh({ schedule: true })` renders, and the parked-label one-shot — plus the event-time
-work in the camera handler. All of those are now either redirected into, or performed by, the one
-frame.
+- **One rAF callback per frame, total** — the store's `tick`, whatever is animating.
+- **Wheel zoom**: the camera tween's easing and `setState` appear INSIDE our tick (a
+  `:camtween` registration running alongside the frame); each emitted reading is consumed by the
+  frame's inbox pass on the following tick — the same ≤1-frame seam two sibling rAF callbacks
+  had, now inside a single client. No sigma-owned rAF anywhere.
+- **Hover on a parked graph**: one flag write + wake at event time; one loop tick running the
+  lightweight highlight pass; re-park. No reducer sweep, no full refresh.
+- **Parked idle**: zero rAF callbacks, zero timers.

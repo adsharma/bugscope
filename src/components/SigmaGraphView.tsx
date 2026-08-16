@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react'
 import { IcebugSigmaGraph, Sigma } from '../vendor/sigma-runtime.js'
-import type { CameraState, Extent } from '../vendor/sigma-runtime.js'
+import type { AnimateOptions, CameraState, Extent } from '../vendor/sigma-runtime.js'
 import type { GraphNode, NormalizedGraphData, NormalizedGraphLink } from '../types/graph.ts'
 import { isExpanderNode, parseClusterNodeId } from '../graph/clusters.ts'
 import { graphCsrArrays } from '../graph/csr.ts'
@@ -27,6 +27,7 @@ import { BIRTH_RING_FRACTION, buildWarmSeed } from '../lib/warmSeed.ts'
 import { altitudeFromCameraRatio, bandProgress } from '../lib/zoomLadder.ts'
 import { buildIndex } from '../lib/sage/force/core/graph.ts'
 import { beginBboxEase, bboxesEqual, stepBboxEase } from '../lib/bboxEase.ts'
+import { CAMERA_ANIMATE_DEFAULTS, createCameraTween, resolveCameraEasing } from '../lib/cameraTween.ts'
 import type { BBoxEase } from '../lib/bboxEase.ts'
 import { createDragMapping, sameCameraState } from '../lib/dragMapping.ts'
 import type { CameraStateLike, DimensionsLike, DragMapping, Point } from '../lib/dragMapping.ts'
@@ -401,6 +402,15 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   const containerRef = useRef<HTMLDivElement | null>(null)
   const rendererRef = useRef<Sigma<SigmaNodeAttributes, SigmaEdgeAttributes> | null>(null)
   const hoveredEdgeRef = useRef<string | null>(null)
+  // The HIGHLIGHT REDIRECT's record (see the instance patch in the construction effect): sigma's
+  // hover paths asked for a highlights repaint. The frame consumes it once per tick, and parking
+  // treats a set flag exactly like a non-empty inbox (the veto at the park decision).
+  const highlightsDirtyRef = useRef(false)
+  // A caller of the (redirected) scheduleRender is OWED a full render — that is the redirect's
+  // contract — and the frame's next repaint() is what pays the debt. Tracked so the cheap
+  // highlights-only path can never swallow a render someone was promised (e.g. a window resize
+  // or a setSetting landing on the same tick as a hover).
+  const renderOwedRef = useRef(false)
   // The bbox that is pinned RIGHT NOW. Held here because it is computed before the renderer
   // exists on mount (the seed effect runs ahead of the construction effect).
   const customBBoxRef = useRef<{ x: Extent; y: Extent } | null>(null)
@@ -409,8 +419,6 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   // on every frame of every ease).
   const bboxTargetRef = useRef<BBox | null>(null)
   const bboxEaseRef = useRef<BBoxEase | null>(null)
-  // rafLoop hands its callbacks no timestamp, so the frame measures its own dt for the ease.
-  const lastFrameMsRef = useRef(0)
 
   // The drag. `moved` is what swallows the click that trails a drag: sigma's own suppression
   // counts `draggedEvents`, but it increments AFTER the `sigmaDefaultPrevented` early-return
@@ -422,7 +430,6 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   const dragMappingRef = useRef<
     { bbox: BBox; camera: CameraStateLike; dimensions: DimensionsLike; map: DragMapping } | null
   >(null)
-  const clearMovedTimerRef = useRef(0)
 
   // THE INBOXES (lib/frameInbox.ts): the seam between input dispatch and the frame. The camera
   // `updated` handler and the drag's `moveBody` handler fire at pointer-event rates INSIDE
@@ -591,6 +598,22 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   // program fill from scratch. `skipIndexation: true` is invalid here by definition — x/y move.
   const repaint = useCallback(() => {
     rendererRef.current?.refresh()
+  }, [])
+
+  // The lightweight highlights pass — exactly what sigma's own scheduled hover frame ran
+  // (sigma.ts:1241-1248): renderHighlightedNodes() then renderEdgeLabels(). Both are PRIVATE on
+  // the class, which at runtime means plain methods the type system merely hides — the cast is
+  // access, not mutation. Called by the frame's cheap path when the highlight flag is the only
+  // dirty work of a tick: the full refresh (reducers + program fills over every node and edge)
+  // would redraw an identical picture under an updated hover overlay.
+  const renderHighlightsOnly = useCallback(() => {
+    const renderer = rendererRef.current as unknown as {
+      renderHighlightedNodes(): void
+      renderEdgeLabels(): void
+    } | null
+    if (!renderer) return
+    renderer.renderHighlightedNodes()
+    renderer.renderEdgeLabels()
   }, [])
 
   const parkLoop = useCallback(() => {
@@ -832,12 +855,16 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   // moving; the parking frame pays for one extra repaint instead, and only when the set changed —
   // the single sanctioned second repaint, kept because a parked view's labels must be PAINTED,
   // not left for a next frame that will never come.
-  const frame = useCallback(() => {
+  const frame = useCallback((dt: number) => {
     const latest = latestPropsRef.current
-    const now = performance.now()
-    // Clamped: a backgrounded tab can hand back a gap of seconds, which would jump the ease.
-    const dtMs = lastFrameMsRef.current ? Math.min(64, Math.max(0, now - lastFrameMsRef.current)) : 16
-    lastFrameMsRef.current = now
+    // `dt` is the loop's measured delta between its own ticks. Clamped: a backgrounded tab can
+    // hand back a gap of seconds, which would jump the ease. Zero (the loop's first tick of a
+    // running span — a parked gap is never handed out as a delta) gets the nominal frame.
+    const dtMs = dt > 0 ? Math.min(64, dt) : 16
+    // Consume the highlight flag up front; a re-set during this frame (sigma emits synchronously
+    // from inside a render) is caught by the park veto below, like a late inbox post.
+    const highlightsDirty = highlightsDirtyRef.current
+    highlightsDirtyRef.current = false
 
     // --- 1. the inboxes: everything the input handlers deferred to this tick ---
     // CAMERA. The targetP write comes FIRST, before the publisher call: when the reading is the
@@ -931,8 +958,10 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // The camera half of the fit, fired ALONGSIDE the final bbox ease rather than after it: at the
     // camera's home it is a no-op (that home is the fit — see FIT_DURATION_MS), and when the camera
     // is NOT at home the two animations should be the same gesture, not a sequence.
+    let firedFit = false
     if (atRest && fitPendingRef.current) {
       fitPendingRef.current = false
+      firedFit = true
       fitViewToGraph()
     }
 
@@ -944,13 +973,37 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     const bandClean = !band || band.targetP === band.p
     const settled = atRest && !bboxEaseRef.current && bandClean
 
-    repaint()
+    // THE RENDER DECISION. Normally the frame's one repaint(). The exception — the HIGHLIGHTS-
+    // ONLY CHEAP PATH — fires when the highlight flag was this tick's ONLY dirty work: no camera
+    // or drag reading consumed, kernel at rest with no transition, no live bbox ease, band
+    // presence applied, no fit fired, and no redirected scheduleRender caller owed a render
+    // (`renderOwed` is read HERE, after the bbox section, because applyBBox itself goes through
+    // setCustomBBox -> the redirect — a re-pinned frame owes the full repaint that follows).
+    // Then the full refresh would redraw an identical picture, and sigma's own lightweight hover
+    // pass repaints just the overlay: hovering a parked graph costs a flag and one cheap pass,
+    // not a reducer sweep. The full repaint also covers a set flag for free — render() ends by
+    // rendering highlighted nodes (sigma.ts:1335-1336) — which is why the flag needs no
+    // repaint of its own on the normal path.
+    const renderOwed = renderOwedRef.current
+    const highlightsOnly = highlightsDirty && settled && !renderOwed
+      && !cameraReading && !dragReading && !firedFit
+    if (highlightsOnly) {
+      renderHighlightsOnly()
+    } else {
+      renderOwedRef.current = false
+      repaint()
+    }
+    // Runs on the cheap path too: it is what keeps a coincident wake honest (a style-effect or
+    // resize wake landing on the same tick as a hover still gets its label re-rank, and a
+    // changed set forces the full repaint below at the park).
     const labelsChanged = runLabelPass()
     // NON-EMPTY INBOXES veto the park, checked HERE — at the decision, after the repaint — not up
     // with `settled`: sigma can emit events synchronously from inside the render above, and a
     // reading posted there finds loopRunningRef still true, so its wakeLoop() was a no-op. The
-    // next frame consumes it instead of a park stranding it.
-    if (settled && cameraInboxRef.current.isEmpty() && dragInboxRef.current.isEmpty()) {
+    // next frame consumes it instead of a park stranding it. The highlight flag and a pending
+    // owed render veto identically.
+    if (settled && cameraInboxRef.current.isEmpty() && dragInboxRef.current.isEmpty()
+      && !highlightsDirtyRef.current && !renderOwedRef.current) {
       // Parked: alpha is below alphaMin and the frame has landed, so nothing will move again until
       // a reheat — or, mid-band, until the camera writes a new targetP and wakes the loop. Drop
       // the rAF registration (zero work while idle; a HELD half-expanded band is exactly as idle
@@ -960,24 +1013,28 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       parkLoop()
       if (labelsChanged) repaint()
     }
-  }, [repaint, parkLoop, applyBBox, aimBBox, applyBandNow, displayedBBox, runLabelPass, stepTransition, fitViewToGraph])
+  }, [repaint, renderHighlightsOnly, parkLoop, applyBBox, aimBBox, applyBandNow, displayedBBox, runLabelPass, stepTransition, fitViewToGraph])
 
   const startLoop = useCallback(() => {
     loopRunningRef.current = true
-    lastFrameMsRef.current = 0
     raf.add(frame, { id: rafKey })
   }, [frame, rafKey])
 
   // THE ONLY WAKE MECHANISM. Everything that wants pixels to change goes through here; the frame
   // does the work and parks itself when nothing is left. A wake while the loop is running is a
-  // no-op (which also keeps the frame's own dt measurement honest — startLoop resets it).
+  // no-op. (The dt the frame receives is the LOOP's own measurement, and stays honest across a
+  // park either way: a fully stopped loop restarts with no previous timestamp — dt 0, treated as
+  // nominal — and a loop kept alive by another registration hands the true delta.)
   //
   // Every wake source, enumerated:
   //   - the SCHEDULER REDIRECT (construction effect): every internal sigma scheduleRender /
   //     scheduleRefresh caller — sigma's own camera `updated` handler (sigma.ts ~:359), window
   //     resize (~:405), setSetting/setSettings (~:1939/:1970), setCustomBBox (:2343), and any
   //     refresh({ schedule: true })
-  //   - the CAMERA INBOX post (our `updated` handler: pan, zoom, the fit animation's ticks)
+  //   - the CAMERA INBOX post (our `updated` handler: pan, zoom, every camera-tween tick — the
+  //     tween itself rides the same loop as a `${rafKey}:camtween` registration)
+  //   - the HIGHLIGHT REDIRECT (construction effect): sigma's hover paths' own
+  //     scheduleHighlightedNodesRender, now a dirty flag + wake (cheap pass or full repaint)
   //   - the renderer's `resize` event (labels re-rank against the new viewport)
   //   - HOVER (enterEdge/leaveEdge — the frame's repaint draws the highlight, ≤1 frame late)
   //   - the DRAG INBOX post (moveBody), and endDrag's cool-down after a released drag
@@ -1470,15 +1527,33 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     //
     // A REDIRECT, NOT A NO-OP: those callers are owed a render — a no-op would silently break
     // every refresh({ schedule: true }) site (its render would simply never happen). Redirecting
-    // into wakeLoop keeps the promise while moving the render into the frame's single repaint().
-    // The one sigma rAF deliberately NOT touched is renderHighlightedNodesFrame (guarded at
-    // :1239) — it repaints hover highlights only, and one frame of redundancy on wakeup is
-    // accepted. Camera.animate()'s own rAF chain is math + `updated` emission only (no
-    // rendering), so it stays too.
+    // into wakeLoop keeps the promise while moving the render into the frame's single repaint();
+    // `renderOwedRef` records the debt so the frame's cheap highlights path can never stand in
+    // for the full render these callers were promised. The other two sigma rAFs get their own
+    // instance patches below: Camera.animate's tween chain (the camera tween redirect, with the
+    // camera handlers) and scheduleHighlightedNodesRender (the highlight redirect, next) — after
+    // which sigma holds NO requestAnimationFrame of its own on this instance.
     renderer.scheduleRender = (() => {
+      renderOwedRef.current = true
       wakeLoopRef.current()
       return renderer
     }) as typeof renderer.scheduleRender
+
+    // THE HIGHLIGHT REDIRECT — the hover paths' own rAF, absorbed. scheduleHighlightedNodesRender
+    // (private; a plain method at runtime, shadowed on the instance exactly like scheduleRender)
+    // is called from sigma's hover transitions — enter/leave node in handleMove (sigma.ts
+    // :428/:439) and stage-leave (:480/:485) — and debounced a hover repaint to its own
+    // requestAnimationFrame (:1241), guarded so a pending full render swallowed it (:1239).
+    // Redirected to record-and-wake: the frame either covers a set flag with its ordinary full
+    // repaint (render() ends by rendering highlighted nodes) or, when the flag is the only dirty
+    // work of the tick, runs the same lightweight pass the fork's scheduled callback ran
+    // (renderHighlightsOnly: renderHighlightedNodes + renderEdgeLabels, sigma.ts:1243-1248).
+    // The fork's own guard is subsumed: flag + wake is idempotent, and a tick that repaints
+    // fully clears the flag's debt the same way a pending renderFrame did.
+    ;(renderer as unknown as { scheduleHighlightedNodesRender: () => void }).scheduleHighlightedNodesRender = () => {
+      highlightsDirtyRef.current = true
+      wakeLoopRef.current()
+    }
 
     // The seed effect ran first and already computed the frame for this graph; apply it before
     // anything can paint an auto-rescaled view.
@@ -1508,6 +1583,77 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       wakeLoopRef.current()
     })
 
+    const camera = renderer.getCamera()
+
+    // THE CAMERA TWEEN REDIRECT — the second instance patch, absorbing the fork's last built-in
+    // rAF chain into the singleton loop. Camera.animate() on the fork drives its own
+    // requestAnimationFrame recursion (core/camera.ts:227/:233); patched, the same animation is a
+    // registration on `raf` under a reserved id, so a wheel zoom's easing ticks inside OUR loop.
+    //
+    // Coverage (verified against the fork): the captors look `animate` up at CALL time — every
+    // site is `this.renderer.getCamera().animate(...)` or a local `camera` fetched in the same
+    // handler (mouse.ts:162/:205/:348, touch.ts:145/:182) — and animatedZoom / animatedUnzoom /
+    // animatedReset all route through `this.animate` (camera.ts:245-286). One instance patch
+    // therefore covers wheel zoom, double-click zoom, pan inertia, touch, and our own fit.
+    //
+    // THE LOAD-BEARING INVARIANT: the publisher's band demotion (lib/zoomLadder.ts
+    // resolveZoomView) acts only on a reading taken with isAnimated() === false, and relies on
+    // the final `updated` of any camera animation arriving at rest. The fork guarantees that by
+    // nulling its `nextFrame` BEFORE the final setState (camera.ts:202-204, with isAnimated() =
+    // `!!this.nextFrame`, :137-139). Our tween replicates it: `cameraTweenLive` is cleared before
+    // the final setState, and isAnimated is patched to read that flag — the original's private
+    // `nextFrame` stays null forever under this patch, so leaving isAnimated unpatched would
+    // deadlock every band (no reading would ever look animated). Feel is fork-identical: same
+    // durations and easings (the sites name them; defaults ported in lib/cameraTween.ts), same
+    // exact-target final state, per-frame cadence at display rate. The one timing difference:
+    // the fork runs its first interpolation step synchronously inside animate() when idle
+    // (camera.ts:234) — at t≈0, a visual no-op — where ours always starts on the next loop tick.
+    //
+    // Callback bookkeeping mirrors the fork's single `animationCallback` slot: a REPLACING
+    // animate() invokes the superseded animation's callback (camera.ts:230-238) — raf.animate's
+    // same-id replacement handles the cancellation, this closure keeps the callback promise.
+    const cameraTweenId = `${rafKey}:camtween`
+    // The drag machine's deferred click-flag clear (endDrag below) — a zero-duration one-shot on
+    // the singleton, reserved here beside the tween id so every raf key this mount owns is
+    // declared in one place.
+    const clearMovedId = `${rafKey}:clearmoved`
+    let cameraTweenLive = false
+    let cameraTweenCallback: (() => void) | undefined
+    camera.isAnimated = () => cameraTweenLive
+    function patchedAnimate(
+      state: Partial<CameraState>,
+      opts?: Partial<AnimateOptions>,
+      callback?: () => void,
+    ): void | Promise<void> {
+      if (!callback) return new Promise<void>(resolve => { patchedAnimate(state, opts, resolve) })
+      // Fork parity (camera.ts:182): a disabled camera animates nothing and never invokes the
+      // callback. `enabled` is a private field on the compiled class — a plain runtime property —
+      // read through a cast because no public accessor exists.
+      if (!(camera as unknown as { enabled: boolean }).enabled) return
+      const options = { ...CAMERA_ANIMATE_DEFAULTS, ...opts }
+      const tween = createCameraTween(camera.getState(), camera.validateState(state))
+      if (cameraTweenLive) {
+        const superseded = cameraTweenCallback
+        cameraTweenCallback = undefined
+        superseded?.()
+      }
+      cameraTweenCallback = callback
+      cameraTweenLive = true
+      raf.animate(t => {
+        if (t === 1) {
+          // Order is the invariant: flag down, THEN the final emission, THEN the callback.
+          cameraTweenLive = false
+          camera.setState(tween.step(1))
+          const finished = cameraTweenCallback
+          cameraTweenCallback = undefined
+          finished?.()
+        } else {
+          camera.setState(tween.step(t))
+        }
+      }, { duration: options.duration, easing: resolveCameraEasing(options.easing), id: cameraTweenId })
+    }
+    camera.animate = patchedAnimate as typeof camera.animate
+
     // Pan, zoom and the fit animation all land here (Camera.setState emits `updated` whenever the
     // state actually moves — core/camera.ts), ~15 times per wheel gesture, INSIDE wheel/mousemove
     // dispatch. So the handler is record-and-wake and nothing else — O(1), no band math, no
@@ -1515,10 +1661,9 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // and whatever React render it causes, the label re-rank) happens in the frame's step 1, once
     // per frame from the latest reading. `isAnimated()` is captured AT EVENT TIME because the
     // reading outlives the event: the publisher's resting-only band demotion must judge the flag
-    // this reading was taken under, and Camera.animate nulls its nextFrame BEFORE the final
-    // setState (core/camera.ts), so the LAST updated event of any animation arrives with
-    // isAnimated() false — the one reading allowed to demote.
-    const camera = renderer.getCamera()
+    // this reading was taken under, and the camera tween above clears its live flag BEFORE the
+    // final setState (fork parity — camera.ts:202-204), so the LAST updated event of any
+    // animation arrives with isAnimated() false — the one reading allowed to demote.
     const onCameraUpdated = (state: CameraState) => {
       cameraInbox.post({ ratio: state.ratio, animating: camera.isAnimated() })
       wakeLoopRef.current()
@@ -1628,11 +1773,16 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       if (!drag.nodeId) return
       dragRef.current = pressUp(drag)
       // The moved flag has to outlive mouseup (the trailing click reads it) but not the gesture.
-      // Same deferral MouseCaptor.handleUp uses for its own draggedEvents reset (mouse.ts:223).
-      window.clearTimeout(clearMovedTimerRef.current)
-      clearMovedTimerRef.current = window.setTimeout(() => {
+      // A zero-duration one-shot on the singleton, where this used to be a setTimeout(0) (the
+      // deferral MouseCaptor.handleUp uses for its own draggedEvents reset, mouse.ts:223): the
+      // browser dispatches the trailing `click` in the same input-task sequence as the mouseup
+      // that got us here, before any rendering opportunity — so the next loop tick is strictly
+      // after the click, exactly the ordering the setTimeout bought, without keeping a second
+      // scheduler client (the timer queue) alive in the render path. Same-id registration
+      // replaces any still-pending clear from a previous gesture.
+      raf.animate(() => {
         dragRef.current = clearMoved(dragRef.current)
-      }, 0)
+      }, { duration: 0, id: clearMovedId })
       // A press that never moved pinned nothing, so there is nothing to release — and unpin
       // reheats by default, which would restart the whole simulation on every plain click.
       if (!drag.moved) return
@@ -1650,7 +1800,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       // never saw) ends that drag properly rather than orphaning its kernel pin.
       if (dragRef.current.nodeId) endDrag()
       // The new press owns the flag now, so the outgoing gesture's deferred reset must not fire.
-      window.clearTimeout(clearMovedTimerRef.current)
+      raf.cancel(clearMovedId)
       dragRef.current = pressDown(nodeId, original)
       if (!dragRef.current.nodeId) return
       // Land any bbox ease before snapshotting: from here until the drag ends the frame is frozen,
@@ -1710,16 +1860,25 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     window.addEventListener('blur', onWindowBlur)
 
     return () => {
+      // Kill any in-flight camera tween registration WITHOUT invoking its callback: the fork's
+      // kill() never cancels a camera animation at all (its chain would keep ticking a dead
+      // camera), so cancelling here is strictly cleaner and no caller can observe the difference.
+      raf.cancel(cameraTweenId)
+      cameraTweenLive = false
+      cameraTweenCallback = undefined
       camera.removeListener('updated', onCameraUpdated)
       captor.removeListener('wheel', disarmFit)
       captor.removeListener('doubleClick', disarmFit)
       captor.removeListener('mousemovebody', disarmOnPan)
       window.removeEventListener('blur', onWindowBlur)
-      window.clearTimeout(clearMovedTimerRef.current)
+      raf.cancel(clearMovedId)
       // Drain both inboxes: a StrictMode re-mount reuses the mount-level inbox refs, and a stale
       // reading from the killed renderer's coordinate space must not leak into the next frame.
+      // The two flags are mount-level refs for the same reason.
       cameraInbox.take()
       dragInbox.take()
+      highlightsDirtyRef.current = false
+      renderOwedRef.current = false
       applyDragMoveRef.current = null
       transitionRef.current = null
       bandRef.current = null
@@ -1727,7 +1886,9 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       renderer.kill()
       rendererRef.current = null
     }
-  }, [])
+    // rafKey is a useId value — stable for the component's whole life, listed only to satisfy
+    // exhaustive-deps. The effect still runs exactly once per mount.
+  }, [rafKey])
 
   // Style changes re-run the reducers on the live renderer; a new graph is swapped in
   // through setGraph. Both keep the camera state the user left behind. While a drill is running
