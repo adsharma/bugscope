@@ -3,7 +3,9 @@ import type { LlmClusterNamingConfig } from '../types/graph.ts'
 
 export function invokeCommand<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (!isTauri()) {
-    return Promise.reject(new Error('Native app bridge is unavailable. Open this screen through the Tauri desktop app.'))
+    // Browser fixture mode: `npm run dev:frontend` has no Rust backend, so serve
+    // the fixtures instead. Imported lazily so it never lands in the prod chunk.
+    return import('./devMockIpc.ts').then(module => module.mockInvoke<T>(cmd, args))
   }
   return invoke<T>(cmd, args)
 }
