@@ -206,6 +206,15 @@ function App() {
     graphRef.current.d3ReheatSimulation?.()
   }, [renderer, graphViewMode, forceGraphData])
 
+  // Sigma's force layout. The kernel's link rest length (ForceParams.linkDistance, read by
+  // applyLink in core/forces.ts) is the same intent as the d3-force `link.distance()` the force
+  // renderer is tuned with just above, so the schema/data split carries over unchanged. Every
+  // other parameter stays on the kernel defaults. Memoized: a fresh object each render would
+  // reheat the simulation on every render.
+  const layoutParams = useMemo(() => ({
+    linkDistance: graphViewMode === 'schema' ? 150 : 40,
+  }), [graphViewMode])
+
   const nodeDegree = useMemo(() => {
     const degrees: Record<string, number> = {}
     displayedGraphData.nodes.forEach(n => degrees[n.id] = 0)
@@ -389,6 +398,7 @@ function App() {
               newlyExpandedNodeIds={graphViewMode === 'schema' ? EMPTY_ID_SET : lastExpandedNodeIds}
               darkMode={darkMode}
               alwaysShowEdgeLabels={graphViewMode === 'schema'}
+              layoutParams={layoutParams}
               getNodeDisplayName={getDisplayName}
               getNodeColor={getNodeColor}
               getNodeSize={getNodeSize}

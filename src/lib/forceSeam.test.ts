@@ -1,0 +1,229 @@
+import { describe, it, expect } from 'vitest'
+import { bboxCovers, positionsBBox, toForceGraphInput, writePositions, type MutablePosition } from './forceSeam.ts'
+import { BarnesHutKernel } from './sage/force/backends/ts/barnesHut.ts'
+import { buildIndex, buildCSR } from './sage/force/core/graph.ts'
+import type { ForceParams } from './sage/force/core/types.ts'
+import type { GraphNode, NormalizedGraphData } from '../types/graph.ts'
+
+// NOTE: nothing here may import 'sigma' (or SigmaGraphView, which does). The sigma root entry
+// evaluates WebGL2RenderingContext at module scope and throws in a node environment.
+
+const PARAMS: ForceParams = {
+  charge: -30, linkDistance: 40, linkStrength: 1,
+  center: [0, 0], centerStrength: 0.05, velocityDecay: 0.4, dt: 1, theta: 0.9,
+}
+
+function node(id: string): GraphNode {
+  return { id, name: id, label: 'Row' }
+}
+
+function graph(ids: string[], links: Array<[string, string]>): NormalizedGraphData {
+  return {
+    nodes: ids.map(node),
+    links: links.map(([source, target]) => ({ source, target, label: 'rel' })),
+  }
+}
+
+describe('toForceGraphInput', () => {
+  it('projects nodes and links one for one, in bugscope insertion order', () => {
+    const input = toForceGraphInput(graph(['a', 'b', 'c'], [['a', 'b'], ['b', 'c']]))
+
+    expect(input.nodes).toEqual([{ id: 'a' }, { id: 'b' }, { id: 'c' }])
+    expect(input.edges).toEqual([
+      { source: 'a', target: 'b' },
+      { source: 'b', target: 'c' },
+    ])
+  })
+
+  it('leaves weight unset so every edge takes the kernel default of 1', () => {
+    const input = toForceGraphInput(graph(['a', 'b'], [['a', 'b']]))
+    expect(input.edges[0].weight).toBeUndefined()
+
+    const csr = buildCSR(input, buildIndex(input))
+    expect(Array.from(csr.weights)).toEqual([1, 1])   // one entry per direction
+  })
+
+  // The builder deliberately does NOT pre-filter. Each of these asserts the KERNEL's handling,
+  // which is the thing the builder is trusting.
+  it('passes self-loops through, and the kernel drops them', () => {
+    const input = toForceGraphInput(graph(['a', 'b'], [['a', 'a'], ['a', 'b']]))
+    expect(input.edges).toHaveLength(2)
+
+    const csr = buildCSR(input, buildIndex(input))
+    expect(csr.edgeCount).toBe(1)
+    expect(Array.from(csr.degree)).toEqual([1, 1])
+  })
+
+  it('passes parallel edges through, and the kernel collapses them with summed weight', () => {
+    const input = toForceGraphInput(graph(['a', 'b'], [['a', 'b'], ['a', 'b'], ['b', 'a']]))
+    expect(input.edges).toHaveLength(3)
+
+    const csr = buildCSR(input, buildIndex(input))
+    expect(csr.edgeCount).toBe(1)
+    expect(Array.from(csr.weights)).toEqual([3, 3])   // 1 + 1 + 1, both directions
+  })
+
+  it('passes dangling endpoints through, and the kernel drops them', () => {
+    const input = toForceGraphInput(graph(['a', 'b'], [['a', 'ghost'], ['a', 'b']]))
+    expect(input.edges).toHaveLength(2)
+
+    const csr = buildCSR(input, buildIndex(input))
+    expect(csr.edgeCount).toBe(1)
+  })
+
+  it('passes duplicate node ids through, and the kernel collapses them to one dense slot', () => {
+    const input = toForceGraphInput(graph(['a', 'b', 'a'], []))
+    expect(input.nodes).toHaveLength(3)
+
+    const index = buildIndex(input)
+    expect(index.count).toBe(2)
+    expect(index.ids).toEqual(['a', 'b'])
+  })
+
+  it('builds a kernel that steps, straight off the projection', () => {
+    const input = toForceGraphInput(graph(['a', 'b', 'c'], [['a', 'b'], ['b', 'c'], ['c', 'a']]))
+    const kernel = new BarnesHutKernel()
+    kernel.init(input, PARAMS, 42)
+
+    expect(kernel.count).toBe(3)
+    const before = Array.from(kernel.positions())
+    kernel.step(1)
+    expect(Array.from(kernel.positions())).not.toEqual(before)
+  })
+})
+
+// The port's single most dangerous seam: kernel arrays are in LEXICAL id order, sigma iterates
+// in INSERTION order. This fixture's insertion order deliberately disagrees with both the
+// lexical order and (via the uppercase 'A') with a case-insensitive reading of it.
+const SCRAMBLED_IDS = ['b', 'a', 'c', 'A']
+
+describe('id <-> dense index seam', () => {
+  it('orders dense indices lexically, not by insertion', () => {
+    const input = toForceGraphInput(graph(SCRAMBLED_IDS, []))
+    const { ids } = buildIndex(input)
+
+    expect(ids).not.toEqual(SCRAMBLED_IDS)
+    expect(ids).toEqual(['A', 'a', 'b', 'c'])              // uppercase sorts first
+    expect(ids).toEqual([...ids].sort())
+  })
+
+  it('round-trips every id through indexOf', () => {
+    const input = toForceGraphInput(graph(SCRAMBLED_IDS, [['b', 'a'], ['c', 'A']]))
+    const { ids, indexOf } = buildIndex(input)
+
+    for (const id of SCRAMBLED_IDS) {
+      expect(ids[indexOf(id)]).toBe(id)
+    }
+    expect(indexOf('nope')).toBe(-1)
+  })
+
+  it('agrees with the kernel that the graph was built from', () => {
+    const input = toForceGraphInput(graph(SCRAMBLED_IDS, [['b', 'a'], ['c', 'A']]))
+    const { ids } = buildIndex(input)
+    const kernel = new BarnesHutKernel()
+    kernel.init(input, PARAMS, 42)
+
+    // The hook derives `ids` by calling buildIndex itself; that is only sound because the
+    // kernel used the very same deterministic function internally.
+    expect(kernel.count).toBe(ids.length)
+    for (let i = 0; i < ids.length; i++) {
+      expect(kernel.indexOf(ids[i])).toBe(i)
+    }
+  })
+
+  it('writes positions back onto the node the id names, not the node in that slot', () => {
+    const input = toForceGraphInput(graph(SCRAMBLED_IDS, [['b', 'a'], ['c', 'A'], ['a', 'c']]))
+    const { ids } = buildIndex(input)
+    const kernel = new BarnesHutKernel()
+    kernel.init(input, PARAMS, 42)
+    kernel.step(1)
+
+    const positions = kernel.positions()
+    const byId = new Map<string, MutablePosition>(SCRAMBLED_IDS.map(id => [id, { x: 0, y: 0 }]))
+    writePositions(positions, ids, byId)
+
+    // Every node landed on ITS OWN dense slot.
+    for (const id of SCRAMBLED_IDS) {
+      const slot = kernel.indexOf(id)
+      expect(byId.get(id)).toEqual({ x: positions[2 * slot], y: positions[2 * slot + 1] })
+    }
+
+    // And the mapping is genuinely by id: reading dense order as insertion order would have
+    // put slot 0 ('A') onto 'b'. Assert that did NOT happen.
+    expect(byId.get('b')).not.toEqual({ x: positions[0], y: positions[1] })
+    expect(byId.get('A')).toEqual({ x: positions[0], y: positions[1] })
+  })
+
+  it('skips dense slots with no matching node instead of writing past the map', () => {
+    const ids = ['a', 'b', 'c']
+    const byId = new Map<string, MutablePosition>([['b', { x: -1, y: -1 }]])
+    writePositions(Float32Array.from([1, 2, 3, 4, 5, 6]), ids, byId)
+
+    expect(byId.size).toBe(1)
+    expect(byId.get('b')).toEqual({ x: 3, y: 4 })
+  })
+
+  it('keeps a pinned node exactly where it was pinned across a step', () => {
+    const input = toForceGraphInput(graph(SCRAMBLED_IDS, [['b', 'a'], ['c', 'A']]))
+    const { ids } = buildIndex(input)
+    const kernel = new BarnesHutKernel()
+    kernel.init(input, PARAMS, 42)
+
+    kernel.pin(kernel.indexOf('c'), 12.5, -7.25)
+    kernel.step(1)
+
+    const byId = new Map<string, MutablePosition>(SCRAMBLED_IDS.map(id => [id, { x: 0, y: 0 }]))
+    writePositions(kernel.positions(), ids, byId)
+    expect(byId.get('c')).toEqual({ x: 12.5, y: -7.25 })
+  })
+})
+
+describe('positionsBBox', () => {
+  it('scales the extent about its own center', () => {
+    const bbox = positionsBBox(Float32Array.from([0, 0, 10, 20]), 2)
+    expect(bbox).toEqual({ x: [-5, 15], y: [-10, 30] })
+  })
+
+  it('returns the plain extent at padding 1', () => {
+    expect(positionsBBox(Float32Array.from([-4, 2, 6, 12]), 1)).toEqual({ x: [-4, 6], y: [2, 12] })
+  })
+
+  it('never returns a collapsed axis', () => {
+    // One node, and a row of nodes sharing a y — both would make sigma's normalization divide
+    // by zero if the box were taken literally.
+    expect(positionsBBox(Float32Array.from([5, 5]), 1)).toEqual({ x: [4, 6], y: [4, 6] })
+    expect(positionsBBox(Float32Array.from([0, 3, 10, 3]), 1)).toEqual({ x: [0, 10], y: [2, 4] })
+  })
+
+  it('falls back to a unit box for an empty graph', () => {
+    expect(positionsBBox(new Float32Array(0), 2)).toEqual({ x: [-1, 1], y: [-1, 1] })
+  })
+})
+
+describe('bboxCovers', () => {
+  const outer = { x: [-10, 10] as [number, number], y: [-10, 10] as [number, number] }
+
+  it('accepts a box inside, and a box exactly on the edge', () => {
+    expect(bboxCovers(outer, { x: [-5, 5], y: [-5, 5] })).toBe(true)
+    expect(bboxCovers(outer, outer)).toBe(true)
+  })
+
+  it('rejects an overflow on any single side', () => {
+    expect(bboxCovers(outer, { x: [-11, 5], y: [-5, 5] })).toBe(false)
+    expect(bboxCovers(outer, { x: [-5, 11], y: [-5, 5] })).toBe(false)
+    expect(bboxCovers(outer, { x: [-5, 5], y: [-11, 5] })).toBe(false)
+    expect(bboxCovers(outer, { x: [-5, 5], y: [-5, 11] })).toBe(false)
+  })
+
+  it('is what keeps the pinned frame grow-only as a layout relaxes', () => {
+    // A settling layout expands well past its initial extent, so the initial pin is re-checked
+    // every frame and only widened when the nodes would otherwise be drawn outside the frame.
+    const start = Float32Array.from([-1, -1, 1, 1])
+    const grown = Float32Array.from([-40, -40, 40, 40])
+    const pinned = positionsBBox(start, 2)
+
+    expect(bboxCovers(pinned, positionsBBox(start, 1))).toBe(true)
+    expect(bboxCovers(pinned, positionsBBox(grown, 1))).toBe(false)
+    expect(bboxCovers(positionsBBox(grown, 1.5), positionsBBox(grown, 1))).toBe(true)
+  })
+})
