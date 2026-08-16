@@ -60,15 +60,18 @@
 // Callers keep `positions`, `ids`, `edges` and the `sizeOf` closures across queries and refill
 // in place.
 
-import type { ViewportAffine } from './labelFlex.ts'
+import type { ViewportAffine } from '../render/viewTransform.ts'
+import { MIN_EDGE_THICKNESS as SETTINGS_MIN_EDGE_THICKNESS, ZOOM_TO_SIZE_RATIO } from '../render/settings.ts'
 
-/** The fork's default zoomToSizeRatioFunction (settings.ts:150). */
+/** The fork's default zoomToSizeRatioFunction (settings.ts:150) — owned by src/render/settings.ts
+ *  now; this is just the convenience alias below its natural home. */
 function sizeRatioOf(ratio: number): number {
-  return Math.sqrt(ratio)
+  return ZOOM_TO_SIZE_RATIO(ratio)
 }
 
-/** The fork's default settings.minEdgeThickness (settings.ts:134) — the edge hit slop floor. */
-export const MIN_EDGE_THICKNESS = 1.7
+/** The fork's default settings.minEdgeThickness (settings.ts:134) — the edge hit slop floor.
+ *  Re-exported from src/render/settings.ts so the seam stays authoritative. */
+export const MIN_EDGE_THICKNESS = SETTINGS_MIN_EDGE_THICKNESS
 
 export interface PickNodeArgs {
   /** Query position, viewport px (the space sigma's captor events and graphToViewport share). */

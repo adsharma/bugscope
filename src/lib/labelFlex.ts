@@ -19,24 +19,20 @@ import type { FlexParams } from './sage/field/altitude/flex.ts'
 // that source, with angle 0 (bugscope never rotates the camera) the composition is
 //   x_px =  K·x + tx        y_px = -K·y + ty,      K = smallestDimension·correctionRatio / (cameraRatio · normalizationRatio)
 // i.e. a single magnitude with the y axis flipped, because framedGraphToViewport finishes with
-// `y = (1 - clipY)·height/2`. Rather than re-deriving that chain here (and re-deriving it again
-// whenever the fork moves), the affine is PROBED from sigma's own `graphToViewport` at three
-// points: the origin gives (tx, ty), (1,0) gives K, (0,1) gives the y scale. Three probes per
-// frame, each one 3x3 matrix arithmetic — versus one conversion per candidate node, which is the
-// same work multiplied by n. The y flip is then folded into the position buffer (`ySign`) so
-// FlexSet's single-`k` model stays exact instead of merely close.
+// `y = (1 - clipY)·height/2`. The affine is now the CLOSED FORM from the owned coordinate
+// authority (src/render/viewTransform.ts viewportAffine), computed at f64 directly from the
+// frame — replacing the old runtime strategy of PROBING sigma's `graphToViewport` at three
+// points (origin → (tx,ty), (1,0) → K, (0,1) → y scale). The probes were three 3x3 matrix
+// multiplications per frame; the closed form is three multiplications per frame total. The
+// probe RECOVERY (`affineFromProbes` below) is kept as the testing oracle: labelFlex.test.ts
+// asserts the closed form equals the probe recovery within 1e-9 across several zooms.
 //
-// Probes MUST be taken with an explicit `cameraState` override: without one, graphToViewport reads
-// sigma's CACHED matrix, which is only recomputed inside render(). While the simulation is parked
-// and the user is panning, that cache is a frame behind the camera — which is precisely the case
-// the parked label pass exists to serve.
-//
-// One residual lag, deliberately accepted: the override rebuilds the camera matrix but NOT the
-// normalization, which sigma only recomputes inside process(). So on a frame where the custom bbox
-// was just re-pinned, the probe pairs the new bbox's graphDimensions with the previous bbox's
-// normalization. That happens a handful of times during a settling run (the pin is grow-only) and
-// never at all while the view is parked — which is the only state where a stale competition would
-// be visible for more than one frame.
+// One residual lag, deliberately accepted (now historical): the probe path rebuilt the camera
+// matrix but NOT the normalization, which sigma only recomputes inside process(). So on a frame
+// where the custom bbox was just re-pinned, the probe paired the new bbox's graphDimensions
+// with the previous bbox's normalization. The closed form pairs ONE live frame — the same bbox
+// feeds the normalization and the graphDimensions — which is the plan's "strictly more
+// consistent" reading.
 
 /** basisWorld = pinned frame span / this. See `labelFlexParams` for why the choice cancels out. */
 export const LABEL_BASIS_DIVISOR = 40
@@ -61,14 +57,12 @@ export const LABEL_STICKY = 0.5
  *  visible label anyway, so the slop only exists to stop candidacy flickering at the edge. */
 export const LABEL_CULL_MARGIN = 60
 
-/** The world→viewport affine, in the shape FlexFrame wants. `ySign` is the y scale divided by the
- *  x scale (−1 for sigma with angle 0); fold it into the position buffer and `k` covers both axes. */
-export interface ViewportAffine {
-  k: number
-  tx: number
-  ty: number
-  ySign: number
-}
+import type { ViewportAffine } from '../render/viewTransform.ts'
+
+/** The world→viewport affine — the shape viewTransform's closed form produces and the flex
+ *  competition consumes. Owned by src/render/viewTransform.ts; re-exported here so the
+ *  historical import paths (cpuPicking, SigmaGraphView, tests) keep working. */
+export type { ViewportAffine } from '../render/viewTransform.ts'
 
 export interface ProbePoint {
   x: number
@@ -80,6 +74,10 @@ export interface ProbePoint {
  * Returns null for a degenerate transform (zero or non-finite scale), which is what a renderer
  * with a zero-sized container or an empty bbox produces — the caller then skips the frame instead
  * of feeding NaN into the competition.
+ *
+ * E1: no runtime caller remains (the probes lived in SigmaGraphView and are replaced by
+ * viewTransform.viewportAffine). Kept as the TESTING ORACLE — labelFlex.test.ts asserts the
+ * closed form and the probe recovery agree within 1e-9.
  */
 export function affineFromProbes(origin: ProbePoint, unitX: ProbePoint, unitY: ProbePoint): ViewportAffine | null {
   const k = unitX.x - origin.x

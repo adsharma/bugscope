@@ -13,6 +13,8 @@ import {
   labelFlexParams,
   sameIdSet,
 } from './labelFlex.ts'
+import { viewportAffine } from '../render/viewTransform.ts'
+import type { ViewFrame } from '../render/viewTransform.ts'
 
 // Sigma's world -> viewport map with angle 0, reproduced from the fork's own arithmetic:
 //   normalization: framed = 0.5 + (world - centre) / span        (utils/normalization.ts)
@@ -113,6 +115,12 @@ describe('labelFlexParams', () => {
 })
 
 describe('THE TORN WINDOW: why the label pass has to run AFTER the repaint', () => {
+  // E1 NOTE: the probe path this block describes is GONE — viewportAffine (above) pairs one
+  // live frame, so the two halves can no longer disagree. The block is kept because the
+  // ordering constraint it motivates (the label pass must read a settled frame) still holds:
+  // the closed form must read the bbox and dimensions AFTER the frame's repaint-side writes.
+  // The math is also the exact cancellation the closed form preserves (basisWorld carries the
+  // span, k carries 1/span — the allocation cannot depend on how big the graph is).
   // `setCustomBBox` only calls scheduleRender (sigma.ts:2341) — it does NOT set needToProcess. So
   // between applying a new bbox and the next refresh, sigma holds two different frames at once:
   // getGraphDimensions() already answers with the NEW box, while normalizationFunction is still
@@ -263,5 +271,88 @@ describe('the competition, with this app\'s parameters', () => {
     for (const i of flex.active) if (flex.isLive(i)) live.add(ids[i])
     expect(live.has('n0')).toBe(false)
     expect(live).toEqual(new Set(['n1', 'n2', 'n3']))
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// E1: THE CLOSED FORM (sigma-ectomy Part 4). viewportAffine from the owned coordinate authority
+// (src/render/viewTransform.ts) replaces the three graphToViewport probes that used to be the
+// only source of the world→viewport affine. The tests below assert the closed form equals the
+// 3-probe recovery within 1e-9 at several camera states — the guarantee that the replacement is
+// exact in f64, with no drift from the fork's own math.
+// ---------------------------------------------------------------------------------------------
+describe('E1: viewportAffine closed form vs 3-probe recovery', () => {
+  // The test fixture from the oracle: f64 sigmaProject at the home camera (x=0.5, y=0.5).
+  const VIEW = { span: 200, centre: [10, -5] as [number, number], width: 1200, height: 800, ratio: 1, padding: 30, cr: 1 }
+
+  /** sigmaProject (the existing f64 oracle) — home camera only. */
+  function sigmaProject(world: MutablePosition, opts: typeof VIEW): MutablePosition {
+    const { span, centre, width, height, ratio, padding, cr } = opts
+    const sd = Math.min(width, height) - 2 * padding
+    const framedX = 0.5 + (world.x - centre[0]) / span
+    const framedY = 0.5 + (world.y - centre[1]) / span
+    const clipX = ((framedX - 0.5) / ratio) * 2 * (sd / width) * cr
+    const clipY = ((framedY - 0.5) / ratio) * 2 * (sd / height) * cr
+    return { x: ((1 + clipX) * width) / 2, y: ((1 - clipY) * height) / 2 }
+  }
+
+  /** A generalized f64 oracle that supports any camera x,y (not just 0.5). */
+  function sigmaProjectAt(world: MutablePosition, opts: typeof VIEW, cam: { x: number; y: number }): MutablePosition {
+    const { span, centre, width, height, ratio, padding, cr } = opts
+    const sd = Math.min(width, height) - 2 * padding
+    const framedX = 0.5 + (world.x - centre[0]) / span
+    const framedY = 0.5 + (world.y - centre[1]) / span
+    const clipX = ((framedX - cam.x) / ratio) * 2 * (sd / width) * cr
+    const clipY = ((framedY - cam.y) / ratio) * 2 * (sd / height) * cr
+    return { x: ((1 + clipX) * width) / 2, y: ((1 - clipY) * height) / 2 }
+  }
+
+  function frameOf(ratio: number, cam: { x: number; y: number } = { x: 0.5, y: 0.5 }): ViewFrame {
+    return {
+      bbox: { x: [VIEW.centre[0] - VIEW.span / 2, VIEW.centre[0] + VIEW.span / 2], y: [VIEW.centre[1] - VIEW.span / 2, VIEW.centre[1] + VIEW.span / 2] },
+      camera: { x: cam.x, y: cam.y, ratio, angle: 0 },
+      dimensions: { width: VIEW.width, height: VIEW.height },
+      padding: VIEW.padding,
+    }
+  }
+
+  function probeAffine(ratio: number, cam: { x: number; y: number } = { x: 0.5, y: 0.5 }) {
+    const opts = { ...VIEW, ratio }
+    const origin = sigmaProjectAt({ x: 0, y: 0 }, opts, cam)
+    const unitX = sigmaProjectAt({ x: 1, y: 0 }, opts, cam)
+    const unitY = sigmaProjectAt({ x: 0, y: 1 }, opts, cam)
+    return affineFromProbes(origin, unitX, unitY)!
+  }
+
+  it('equals the 3-probe recovery within 1e-9 at the home camera, several zooms', () => {
+    for (const ratio of [1, 0.4, 2.5, 5]) {
+      const closed = viewportAffine(frameOf(ratio))!
+      const probed = probeAffine(ratio)
+      expect(Math.abs(closed.k - probed.k)).toBeLessThan(1e-9)
+      expect(Math.abs(closed.tx - probed.tx)).toBeLessThan(1e-9)
+      expect(Math.abs(closed.ty - probed.ty)).toBeLessThan(1e-9)
+      expect(Math.abs(closed.ySign - probed.ySign)).toBeLessThan(1e-9)
+    }
+  })
+
+  it('equals the 3-probe recovery within 1e-9 when the camera is panned (not just home)', () => {
+    const cams = [{ x: 0.5, y: 0.5 }, { x: 0.82, y: 0.14 }, { x: 0.3, y: 0.7 }]
+    for (const cam of cams) {
+      const closed = viewportAffine(frameOf(1, cam))!
+      const probed = probeAffine(1, cam)
+      expect(Math.abs(closed.k - probed.k)).toBeLessThan(1e-9)
+      expect(Math.abs(closed.tx - probed.tx)).toBeLessThan(1e-9)
+      expect(Math.abs(closed.ty - probed.ty)).toBeLessThan(1e-9)
+      expect(Math.abs(closed.ySign - probed.ySign)).toBeLessThan(1e-9)
+    }
+  })
+
+  it('projects arbitrary world points the same as the oracle (home camera, ratio 1)', () => {
+    const closed = viewportAffine(frameOf(1))!
+    for (const w of [{ x: 0, y: 0 }, { x: 55, y: -30 }, { x: -120, y: 87.5 }]) {
+      const expected = sigmaProject(w, VIEW)
+      expect(w.x * closed.k + closed.tx).toBeCloseTo(expected.x, 9)
+      expect(w.y * closed.ySign * closed.k + closed.ty).toBeCloseTo(expected.y, 9)
+    }
   })
 })

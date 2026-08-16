@@ -1,9 +1,25 @@
 import type { BBox } from './forceSeam.ts'
+import {
+  createViewportToWorldMapping,
+  getCorrectionRatio,
+  graphDimensionsOf as viewTransformGraphDimensionsOf,
+  normalizationOf as viewTransformNormalizationOf,
+  sameCameraState as viewTransformSameCameraState,
+} from '../render/viewTransform.ts'
+import type { CameraStateLike, DimensionsLike, Point } from '../render/viewTransform.ts'
 
 // Pointer -> world for a node drag, computed from a SNAPSHOT of sigma's frame instead of from
 // sigma's live state. Kept out of SigmaGraphView so the arithmetic is testable in a node
 // environment (importing the sigma root entry evaluates WebGL2RenderingContext at module scope
 // and throws outside a browser).
+//
+// E1 (the sigma-ectomy): this module is now a THIN CONSUMER of the owned coordinate authority
+// (src/render/viewTransform.ts). The math it used to hand-roll — the inverse camera matrix in
+// closed form, the correction ratio, the normalization parameters — lives there now, ported
+// verbatim from the fork with file:line citations. The observable contract is unchanged: the
+// same snapshot produces the same numbers, and createDragMapping still costs two multiplies and
+// two adds per mousemove (the closed-form mapping viewTransform builds, with no matrix assembly
+// per call).
 //
 // WHY THIS EXISTS: `renderer.viewportToGraph(event)` inverts through whatever normalization is
 // pinned RIGHT NOW, and the pinned frame is grow-only — it re-pins to 1.5x the node extent as
@@ -18,7 +34,8 @@ import type { BBox } from './forceSeam.ts'
 // while a drag is live) and (2) invert through the snapshot below rather than through live state,
 // so even a bbox that somehow moved cannot move the world point under the pointer.
 //
-// THE CHAIN, mirrored exactly (sigma.ts viewportToGraph:2284 = normalizationFunction.inverse ∘
+// THE CHAIN (mirrored exactly by viewTransform's createViewportToWorldMapping, whose derivation
+// is the fork's sigma.ts viewportToGraph:2284 = normalizationFunction.inverse ∘
 // viewportToFramedGraph:2249):
 //
 //   clip   = (px/width·2 − 1,  1 − py/height·2)
@@ -32,28 +49,8 @@ import type { BBox } from './forceSeam.ts'
 // custom bbox but the normalization from whatever process() last built, so between a
 // setCustomBBox and the next render its own inverse is internally inconsistent. One frozen bbox
 // feeds both halves here, which is the consistent reading of the same math.
-//
-// The matrix is written out in closed form rather than assembled from 3x3 primitives: the chain
-// is four fixed factors with angle 0 in this app, and dragMapping.test.ts checks it against a
-// literal transcription of sigma's own identity/scale/rotate/translate/multiply pipeline (the
-// same oracle strategy labelFlex.test.ts uses for the forward direction).
 
-export interface CameraStateLike {
-  x: number
-  y: number
-  ratio: number
-  angle: number
-}
-
-export interface DimensionsLike {
-  width: number
-  height: number
-}
-
-export interface Point {
-  x: number
-  y: number
-}
+export type { CameraStateLike, DimensionsLike, Point } from '../render/viewTransform.ts'
 
 export interface DragMappingInput {
   /** The pinned custom bbox. Snapshotted at drag start and held for the whole drag. */
@@ -71,86 +68,37 @@ export interface DragMappingInput {
 export type DragMapping = (viewportPoint: Point) => Point
 
 /**
- * sigma's `getCorrectionRatio` (utils/coordinates.ts:12), verbatim in behaviour: the factor that
- * makes two nodes touch opposite sides of the stage at camera ratio 1 whatever the two aspect
- * ratios are.
+ * sigma's `getCorrectionRatio` (utils/coordinates.ts:12) — owned by viewTransform now, re-exported
+ * under the historical name so the callers and tests keep their import.
  */
-export function correctionRatioFor(viewport: DimensionsLike, graph: DimensionsLike): number {
-  const viewportRatio = viewport.height / viewport.width
-  const graphRatio = graph.height / graph.width
-  if ((viewportRatio < 1 && graphRatio > 1) || (viewportRatio > 1 && graphRatio < 1)) return 1
-  return Math.min(Math.max(graphRatio, 1 / graphRatio), Math.max(1 / viewportRatio, viewportRatio))
-}
+export const correctionRatioFor = getCorrectionRatio
 
 /**
- * sigma's `getGraphDimensions` (sigma.ts:1855) for a given bbox — note the per-axis `|| 1`, which
- * is NOT the same guard as the normalization's (that one takes the max of the two spans first).
+ * sigma's `getGraphDimensions` (sigma.ts:1855) — owned by viewTransform (see there for the
+ * per-axis `|| 1` guard).
  */
-export function graphDimensionsOf(bbox: BBox): DimensionsLike {
-  return {
-    width: bbox.x[1] - bbox.x[0] || 1,
-    height: bbox.y[1] - bbox.y[0] || 1,
-  }
-}
+export const graphDimensionsOf = viewTransformGraphDimensionsOf
 
 /**
  * The normalization parameters `createNormalizationFunction(bbox)` (utils/normalization.ts:12)
- * would build: one uniform span for both axes plus the bbox centre, with the fork's own
- * degenerate-input guards.
+ * would build — owned by viewTransform (see there for the fork's degenerate-input guards).
  */
-export function normalizationOf(bbox: BBox): { span: number; cx: number; cy: number } {
-  const [minX, maxX] = bbox.x
-  const [minY, maxY] = bbox.y
-  let span = Math.max(maxX - minX, maxY - minY)
-  let cx = (maxX + minX) / 2
-  let cy = (maxY + minY) / 2
-  if (span === 0 || Math.abs(span) === Infinity || Number.isNaN(span)) span = 1
-  if (Number.isNaN(cx)) cx = 0
-  if (Number.isNaN(cy)) cy = 0
-  return { span, cx, cy }
-}
+export const normalizationOf = viewTransformNormalizationOf
 
 /**
- * Build the frozen pointer -> world map for one drag.
- *
- * Everything that does not depend on the pointer is computed once here, so a mousemove costs two
- * multiplies and two adds per axis — no matrix assembly, and no read of sigma state that could
- * have moved since the drag started.
+ * Build the frozen pointer -> world map for one drag, in closed form via the owned coordinate
+ * authority (viewTransform.createViewportToWorldMapping — angle 0). Everything that does not
+ * depend on the pointer is computed once here, so a mousemove costs two multiplies and two adds
+ * per axis — no matrix assembly, and no read of sigma state that could have moved since the
+ * drag started.
  */
-export function createDragMapping({ bbox, camera, dimensions, padding }: DragMappingInput): DragMapping {
-  const { width, height } = dimensions
-  const { span, cx, cy } = normalizationOf(bbox)
-  const smallestDimension = Math.min(width, height) - 2 * padding
-  const cr = correctionRatioFor(dimensions, graphDimensionsOf(bbox))
-
-  // The inverse camera matrix's linear part: ratio · R(angle) · diag(kx, ky).
-  const kx = width / smallestDimension / 2 / cr
-  const ky = height / smallestDimension / 2 / cr
-  const cos = Math.cos(camera.angle)
-  const sin = Math.sin(camera.angle)
-  const m00 = camera.ratio * cos * kx
-  const m01 = camera.ratio * -sin * ky
-  const m10 = camera.ratio * sin * kx
-  const m11 = camera.ratio * cos * ky
-
-  return (viewportPoint: Point): Point => {
-    const clipX = (viewportPoint.x / width) * 2 - 1
-    const clipY = 1 - (viewportPoint.y / height) * 2
-    let framedX = camera.x + m00 * clipX + m01 * clipY
-    let framedY = camera.y + m10 * clipX + m11 * clipY
-    // sigma zeroes a NaN component here (sigma.ts:2268); a zero-sized container is the way to get
-    // one. Infinity cannot survive the multiply either, so the finite test covers both and keeps a
-    // degenerate frame from ever reaching the kernel as a pin.
-    if (!Number.isFinite(framedX)) framedX = 0
-    if (!Number.isFinite(framedY)) framedY = 0
-    return {
-      x: cx + span * (framedX - 0.5),
-      y: cy + span * (framedY - 0.5),
-    }
-  }
+export function createDragMapping(input: DragMappingInput): DragMapping {
+  // The closed form handles every camera angle (the app never rotates, but the oracle tests the
+  // math does) and zeroes non-finite outputs on a degenerate container the way the fork's own
+  // inverse does, so the degenerate test's finite guarantee holds.
+  return createViewportToWorldMapping(input)
 }
 
-/** Has the camera actually moved? Four scalars — cheap enough to check on every mousemove. */
-export function sameCameraState(a: CameraStateLike, b: CameraStateLike): boolean {
-  return a.x === b.x && a.y === b.y && a.ratio === b.ratio && a.angle === b.angle
-}
+/** Has the camera actually moved? Four scalars — cheap enough to check on every mousemove.
+ *  Owned by viewTransform; re-exported for the historical import path. */
+export const sameCameraState = viewTransformSameCameraState

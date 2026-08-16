@@ -62,12 +62,14 @@ import {
 } from '../lib/drillTransition.ts'
 import type { ColorFade, EdgeLifecycle, EnteringNode, OutgoingNode } from '../lib/drillTransition.ts'
 import type { ReconcileOpts } from '../lib/sage/field/lod/keyedTween.ts'
-import { affineFromProbes, fillFlexPositions, labelFlexParams, sameIdSet } from '../lib/labelFlex.ts'
+import { fillFlexPositions, labelFlexParams, sameIdSet } from '../lib/labelFlex.ts'
 import { raf } from '../lib/rafLoop.ts'
 import { FlexSet } from '../lib/sage/field/altitude/flex.ts'
 import { KeyedTweenLayer } from '../lib/sage/field/lod/keyedTween.ts'
 import type { TweenTarget } from '../lib/sage/field/lod/keyedTween.ts'
 import type { ForceParams } from '../lib/sage/force/core/types.ts'
+import { viewportAffine } from '../render/viewTransform.ts'
+import { FIT_DURATION_MS, SIGMA_SETTINGS, STAGE_PADDING } from '../render/settings.ts'
 
 // What lives in the graph itself: structure and position. Node styling is applied per
 // refresh by the nodeReducer instead, so label/color/size/highlight changes no longer
@@ -209,7 +211,9 @@ const SETTLED_BBOX_PADDING = 1
 // bbox landing on the node extent — which is why the bbox is now eased (lib/bboxEase.ts) instead
 // of swapped, and why this reset is fired alongside that ease rather than instead of it: it is a
 // no-op at home and a real animation for a camera the user (or a drill) moved away from home.
-const FIT_DURATION_MS = 400
+//
+// The 400ms duration is pinned in src/render/settings.ts (FIT_DURATION_MS) — the Part 2 table's
+// "fit uses explicit 400ms" override of the 150ms camera animate default.
 
 // What an edge fades to and from: the canvas behind it (--bg-primary, src/index.css). An edge mixed
 // all the way to this is indistinguishable from the background, which is what "not drawn yet" and
@@ -746,15 +750,21 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     const { width, height } = renderer.getDimensions()
     if (!(width > 0) || !(height > 0)) return false
 
-    // Probe sigma's own conversion rather than re-deriving its matrix chain, and force it to
-    // rebuild from the LIVE camera state: without the override it answers from the matrix cached
-    // at the last render(), which during a pan is exactly one frame stale.
+    // E1: the closed-form world→viewport affine from the owned coordinate authority
+    // (src/render/viewTransform.ts), over ONE live frame — the pinned bbox, the LIVE camera
+    // state and the live dimensions. The old 3-probe path forced sigma's graphToViewport to
+    // rebuild its camera matrix from the live state but kept whatever normalisation process()
+    // last built; the closed form pairs the same bbox for both halves, so the probe path's
+    // frame-stale window is gone (docs/sigma-ectomy-plan.md Part 4 E1 risk note).
+    const box = customBBoxRef.current
+    if (!box) return false
     const cameraState = renderer.getCamera().getState()
-    const affine = affineFromProbes(
-      renderer.graphToViewport({ x: 0, y: 0 }, { cameraState }),
-      renderer.graphToViewport({ x: 1, y: 0 }, { cameraState }),
-      renderer.graphToViewport({ x: 0, y: 1 }, { cameraState }),
-    )
+    const affine = viewportAffine({
+      bbox: box,
+      camera: cameraState,
+      dimensions: { width, height },
+      padding: STAGE_PADDING,
+    })
     if (!affine) return false
 
     fillFlexPositions(surface.ids, surface.attrsById, affine.ySign, surface.pos)
@@ -902,16 +912,17 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   // whether the KERNEL moved, independently of whether the TRANSITION or the BBOX EASE is still
   // moving pixels.
   //
-  // WHY THE LABEL PASS RUNS AFTER THE REPAINT. The competition probes sigma's own graphToViewport,
-  // which composes the normalization (rebuilt only inside process(), i.e. by a refresh) with a
-  // matrix built from getGraphDimensions() (the live custom bbox). Run it between applyBBox and
-  // repaint and it reads a torn transform — new box, old normalization — and picks the label set
-  // for a frame that never existed. That mattered most on the frame the loop parks on, where the
-  // wrong set then STICKS until the camera next moves. After the repaint both halves agree. The
-  // cost is that a running frame paints last frame's set, which is invisible while everything is
-  // moving; the parking frame pays for one extra repaint instead, and only when the set changed —
-  // the single sanctioned second repaint, kept because a parked view's labels must be PAINTED,
-  // not left for a next frame that will never come.
+  // WHY THE LABEL PASS RUNS AFTER THE REPAINT. E1 changed the projection source: the label
+  // pass now consumes the closed-form affine from src/render/viewTransform.ts over ONE live
+  // frame (the pinned bbox + live camera), so sigma's torn-transform window no longer touches
+  // the competition at all. The ordering constraint that remains is the opposite half of the
+  // same story: the affine must read the bbox and dimensions AFTER this frame's repaint-side
+  // writes (the bbox ease lands here), or it projects last frame's picture — the same sticky
+  // wrong-set failure the probe path had. After the repaint both halves agree. The cost is that
+  // a running frame paints last frame's set, which is invisible while everything is moving; the
+  // parking frame pays for one extra repaint instead, and only when the set changed — the
+  // single sanctioned second repaint, kept because a parked view's labels must be PAINTED, not
+  // left for a next frame that will never come.
   const frame = useCallback((dt: number) => {
     const latest = latestPropsRef.current
     // `dt` is the loop's measured delta between its own ticks. Clamped: a backgrounded tab can
@@ -1492,17 +1503,12 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     }
 
     const renderer = new Sigma(latestPropsRef.current.graph, container, {
-      allowInvalidContainer: true,
-      defaultEdgeType: 'arrow',
-      enableEdgeEvents: true,
+      // E1: every static setting feeds from src/render/settings.ts (SIGMA_SETTINGS — the
+      // feel-change seam). Only the two label colours and the three React-closing callbacks
+      // stay inline here.
+      ...SIGMA_SETTINGS,
       labelColor: { color: SIGMA_LABEL_TEXT_COLOR },
-      renderEdgeLabels: true,
       edgeLabelColor: { color: SIGMA_EDGE_LABEL_TEXT_COLOR },
-      edgeLabelSize: 11,
-      edgeLabelWeight: '600',
-      labelRenderedSizeThreshold: 0,
-      minCameraRatio: 0.03,
-      maxCameraRatio: 12,
       nodeReducer: (node, data) => {
         const latest = latestPropsRef.current
         const transition = transitionRef.current
@@ -1687,14 +1693,19 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       pickCacheRef.current = cache
       const surface = flexSurfaceRef.current
       if (!surface || surface.ids.length === 0) return cache
-      // The affine is probed from sigma's own conversion with the LIVE camera state — the
-      // labelFlex pattern (see runLabelPass) — so a pick during a pan is not a frame behind.
+      // E1: the same closed-form affine as runLabelPass — over the LIVE camera state so a pick
+      // during a pan is not a frame behind (the pick cache's one-generation tolerance absorbs
+      // the rest). One consistent frame: the pinned bbox feeds both the normalisation and the
+      // graphDimensions, which the old probe path could not guarantee.
+      const box = customBBoxRef.current
+      if (!box) return cache
       const cameraState = camera.getState()
-      const affine = affineFromProbes(
-        renderer.graphToViewport({ x: 0, y: 0 }, { cameraState }),
-        renderer.graphToViewport({ x: 1, y: 0 }, { cameraState }),
-        renderer.graphToViewport({ x: 0, y: 1 }, { cameraState }),
-      )
+      const affine = viewportAffine({
+        bbox: box,
+        camera: cameraState,
+        dimensions: renderer.getDimensions(),
+        padding: STAGE_PADDING,
+      })
       if (!affine) return cache
       const ids = surface.ids
       if (pickPositions.length < ids.length * 2) pickPositions = new Float32Array(ids.length * 2)
@@ -1988,7 +1999,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
           bbox: box,
           camera: cameraState,
           dimensions,
-          padding: renderer.getStagePadding(),
+          padding: STAGE_PADDING,
         }),
       }
       dragMappingRef.current = next

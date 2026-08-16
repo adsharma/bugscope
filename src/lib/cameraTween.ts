@@ -20,6 +20,8 @@
 // - ZERO ALLOCATION PER STEP: one Partial is allocated per tween and rewritten in place each
 //   step (the consumer's setState reads it synchronously and copies the values).
 
+import { CAMERA_ANIMATE_DURATION_MS, CAMERA_ANIMATE_EASING } from '../render/settings.ts'
+
 /** Structural CameraState — x/y/ratio/angle, no sigma import. */
 export interface CameraTweenState {
   x: number
@@ -55,8 +57,12 @@ export const cameraEasings: Record<string, CameraEasing> = {
   cubicInOut,
 }
 
-/** The fork's ANIMATE_DEFAULTS (utils/animate.ts:14-17). */
-export const CAMERA_ANIMATE_DEFAULTS = { easing: 'quadraticInOut', duration: 150 } as const
+/** The fork's ANIMATE_DEFAULTS (utils/animate.ts:14-17) — sourced from the feel-change seam
+ *  (src/render/settings.ts, the Part 2 table's "Camera animate defaults" row). */
+export const CAMERA_ANIMATE_DEFAULTS = {
+  easing: CAMERA_ANIMATE_EASING,
+  duration: CAMERA_ANIMATE_DURATION_MS,
+} as const
 
 /**
  * The fork's easing resolution (camera.ts:190-191): a function passes through, a name looks up
