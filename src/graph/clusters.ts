@@ -1,0 +1,219 @@
+// Cluster and expander node identity.
+//
+// The string-ID formats below are CONTRACTS, not implementation details:
+//   `__cluster__:{level}:{id}`  built by getClusterNodeId, parsed by parseClusterNodeId
+//   `__expand__:`               the expander-node prefix, shared with src-tauri/src/lib.rs
+// Both encode/decode sides must agree, and the `__expand__:` prefix is also produced by
+// the Rust backend. Never change these strings.
+
+import type {
+  ClusterPathItem,
+  GraphCluster,
+  GraphClusterLevel,
+  GraphNode,
+  NormalizedGraphData,
+} from '../types/graph.ts'
+import { buildGraphCsr } from './csr.ts'
+
+export const EXPANDER_PREFIX = '__expand__:'
+
+export function isExpanderNode(node: GraphNode) {
+  return node.expansionKind === 'node' || node.id.startsWith(EXPANDER_PREFIX)
+}
+
+export function isClusterNode(node: GraphNode) {
+  return node.expansionKind === 'cluster'
+}
+
+export function buildCommunityClusterLevels(graphData: NormalizedGraphData): GraphClusterLevel[] {
+  if (graphData.clusterLevels?.length) return graphData.clusterLevels
+
+  const communityIds = graphData.nodes.map(node => node.community)
+  if (communityIds.some(id => id === undefined)) return []
+
+  const counts = new Map<number, number>()
+  communityIds.forEach(id => {
+    if (id !== undefined) counts.set(id, (counts.get(id) || 0) + 1)
+  })
+
+  return [{
+    level: 0,
+    membership: communityIds.map(id => id ?? 0),
+    clusters: [...counts.entries()].map(([clusterId, size]) => ({
+      clusterId,
+      label: `Community ${clusterId}`,
+      size,
+    })),
+  }]
+}
+
+export function getClusterNodeId(level: number, clusterId: number) {
+  return `__cluster__:${level}:${clusterId}`
+}
+
+export function parseClusterNodeId(nodeId: string): { level: number; clusterId: number } | null {
+  const match = /^__cluster__:(\d+):(\d+)$/.exec(nodeId)
+  if (!match) return null
+  return {
+    level: Number(match[1]),
+    clusterId: Number(match[2]),
+  }
+}
+
+export function getCoarsestClusterLevel(clusterLevels: GraphClusterLevel[]) {
+  return clusterLevels.reduce<GraphClusterLevel | null>((coarsest, level) => (
+    !coarsest || level.level > coarsest.level ? level : coarsest
+  ), null)
+}
+
+export function getClusterLevel(clusterLevels: GraphClusterLevel[], level: number) {
+  return clusterLevels.find(item => item.level === level) || null
+}
+
+export function nodeMatchesClusterPath(
+  clusterLevels: GraphClusterLevel[],
+  nodeIndex: number,
+  clusterPath: ClusterPathItem[],
+) {
+  return clusterPath.every(pathItem => (
+    getClusterLevel(clusterLevels, pathItem.level)?.membership[nodeIndex] === pathItem.clusterId
+  ))
+}
+
+export function clusterBelongsToPath(cluster: GraphCluster, clusterPath: ClusterPathItem[]) {
+  const parent = clusterPath[clusterPath.length - 1]
+  return !parent || cluster.parentClusterId === parent.clusterId
+}
+
+export function getClusterPathForNode(
+  graphData: NormalizedGraphData,
+  clusterLevels: GraphClusterLevel[],
+  nodeId: string,
+): ClusterPathItem[] {
+  const nodeIndex = graphData.nodes.findIndex(node => node.id === nodeId)
+  if (nodeIndex < 0) return []
+
+  return [...clusterLevels]
+    .sort((a, b) => b.level - a.level)
+    .map(level => ({ level: level.level, clusterId: level.membership[nodeIndex] }))
+    .filter(item => item.clusterId !== undefined)
+}
+
+export function buildClusterDrillGraph(
+  graphData: NormalizedGraphData,
+  clusterLevels: GraphClusterLevel[],
+  clusterPath: ClusterPathItem[],
+): NormalizedGraphData {
+  const coarsestLevel = getCoarsestClusterLevel(clusterLevels)
+  if (!coarsestLevel) return graphData
+
+  const parent = clusterPath[clusterPath.length - 1]
+  const currentLevelNumber = parent ? parent.level - 1 : coarsestLevel.level
+  const nodeIndex = new Map(graphData.nodes.map((node, index) => [node.id, index]))
+  const eligibleNodeIndexes = new Set<number>()
+
+  graphData.nodes.forEach((node, index) => {
+    if (isExpanderNode(node)) return
+    if (nodeMatchesClusterPath(clusterLevels, index, clusterPath)) {
+      eligibleNodeIndexes.add(index)
+    }
+  })
+
+  if (currentLevelNumber < 0) {
+    const finestLevel = getClusterLevel(clusterLevels, 0)
+    const nodes = graphData.nodes.filter((node, index) => {
+      if (isExpanderNode(node)) {
+        return graphData.links.some(link => (
+          (link.source === node.id && eligibleNodeIndexes.has(nodeIndex.get(link.target) ?? -1))
+          || (link.target === node.id && eligibleNodeIndexes.has(nodeIndex.get(link.source) ?? -1))
+        ))
+      }
+      return eligibleNodeIndexes.has(index)
+    }).map((node, index) => {
+      if (isExpanderNode(node)) return node
+      const sourceIndex = nodeIndex.get(node.id) ?? index
+      const clusterId = finestLevel?.membership[sourceIndex]
+      return clusterId === undefined
+        ? node
+        : { ...node, community: clusterId, colorKey: `cluster:0:${clusterId}` }
+    })
+    const visibleNodeIds = new Set(nodes.map(node => node.id))
+    const links = graphData.links.filter(link => (
+      visibleNodeIds.has(link.source) && visibleNodeIds.has(link.target)
+    ))
+
+    return {
+      nodes,
+      links,
+      csr: buildGraphCsr({ nodes, links }),
+      clusterLevels: graphData.clusterLevels,
+      clusterDebug: graphData.clusterDebug,
+    }
+  }
+
+  const currentLevel = getClusterLevel(clusterLevels, currentLevelNumber)
+  if (!currentLevel) return graphData
+
+  const clusterCounts = new Map<number, number>()
+  eligibleNodeIndexes.forEach(index => {
+    const clusterId = currentLevel.membership[index]
+    clusterCounts.set(clusterId, (clusterCounts.get(clusterId) || 0) + 1)
+  })
+
+  const nodes: GraphNode[] = currentLevel.clusters
+    .filter(cluster => clusterCounts.has(cluster.clusterId))
+    .filter(cluster => clusterBelongsToPath(cluster, clusterPath))
+    .sort((a, b) => b.size - a.size || a.clusterId - b.clusterId)
+    .map(cluster => ({
+      id: getClusterNodeId(currentLevel.level, cluster.clusterId),
+      name: cluster.label || `Cluster ${cluster.clusterId}`,
+      label: currentLevel.level === coarsestLevel.level ? 'Cluster' : `Cluster L${currentLevel.level}`,
+      community: cluster.clusterId,
+      colorKey: `cluster:${currentLevel.level}:${cluster.clusterId}`,
+      expansionKind: 'cluster',
+      hiddenCount: clusterCounts.get(cluster.clusterId) ?? cluster.size,
+    }))
+  const visibleClusterIds = new Set(nodes.map(node => node.community).filter(id => id !== undefined))
+  const visibleNodeIds = new Set(nodes.map(node => node.id))
+  const edgeCounts = new Map<string, { source: string; target: string; labels: Map<string, number>; count: number }>()
+
+  graphData.links.forEach(link => {
+    const sourceIndex = nodeIndex.get(link.source)
+    const targetIndex = nodeIndex.get(link.target)
+    if (sourceIndex === undefined || targetIndex === undefined) return
+    if (!eligibleNodeIndexes.has(sourceIndex) || !eligibleNodeIndexes.has(targetIndex)) return
+
+    const sourceCluster = currentLevel.membership[sourceIndex]
+    const targetCluster = currentLevel.membership[targetIndex]
+    if (sourceCluster === targetCluster) return
+    if (!visibleClusterIds.has(sourceCluster) || !visibleClusterIds.has(targetCluster)) return
+
+    const source = getClusterNodeId(currentLevel.level, sourceCluster)
+    const target = getClusterNodeId(currentLevel.level, targetCluster)
+    if (!visibleNodeIds.has(source) || !visibleNodeIds.has(target)) return
+
+    const key = `${source}\t${target}`
+    const record = edgeCounts.get(key) || { source, target, labels: new Map<string, number>(), count: 0 }
+    record.count += 1
+    record.labels.set(link.label, (record.labels.get(link.label) || 0) + 1)
+    edgeCounts.set(key, record)
+  })
+
+  const links = [...edgeCounts.values()].map(record => ({
+    source: record.source,
+    target: record.target,
+    label: record.count === 1 ? [...record.labels.keys()][0] || 'edge' : `${record.count} edges`,
+  }))
+
+  return {
+    nodes,
+    links,
+    csr: buildGraphCsr({ nodes, links }),
+    clusterLevels: graphData.clusterLevels,
+    clusterDebug: graphData.clusterDebug,
+  }
+}
+
+export function realNodeIds(nodes: GraphNode[]): Set<string> {
+  return new Set(nodes.filter(node => !isExpanderNode(node) && !isClusterNode(node)).map(node => node.id))
+}
