@@ -310,6 +310,173 @@ describe('createRafLoop', () => {
     })
   })
 
+  describe('before / after (the one-shot phase queues)', () => {
+    it('tick order is before -> registered (insertion order) -> after, with (dt, now) args', () => {
+      const sched = testScheduler()
+      const loop = createRafLoop(sched.scheduler)
+      const calls: [string, number, number][] = []
+      loop.add((dt, now) => calls.push(['a', dt, now]), { id: 'a' })
+      sched.step(100) // establish a previous timestamp so the next dt is measured
+      calls.length = 0
+      loop.before((dt, now) => calls.push(['before', dt, now]))
+      loop.after((dt, now) => calls.push(['after', dt, now]))
+      sched.step(116)
+      expect(calls).toEqual([
+        ['before', 16, 116],
+        ['a', 16, 116],
+        ['after', 16, 116],
+      ])
+    })
+
+    it('both queues are one-shot and FIFO', () => {
+      const sched = testScheduler()
+      const loop = createRafLoop(sched.scheduler)
+      const calls: string[] = []
+      loop.add(() => {}, { id: 'keepalive' })
+      loop.before(() => calls.push('b1'))
+      loop.before(() => calls.push('b2'))
+      loop.after(() => calls.push('a1'))
+      loop.after(() => calls.push('a2'))
+      sched.step(0)
+      expect(calls).toEqual(['b1', 'b2', 'a1', 'a2'])
+      sched.step(16)
+      expect(calls).toEqual(['b1', 'b2', 'a1', 'a2']) // nothing runs twice
+    })
+
+    it('a before posted during the before-flush spills to the next frame', () => {
+      const sched = testScheduler()
+      const loop = createRafLoop(sched.scheduler)
+      const calls: string[] = []
+      loop.add(() => calls.push('frame'), { id: 'frame' })
+      loop.before(() => {
+        calls.push('outer')
+        loop.before(() => calls.push('inner'))
+      })
+      sched.step(0)
+      expect(calls).toEqual(['outer', 'frame'])
+      sched.step(16)
+      expect(calls).toEqual(['outer', 'frame', 'inner', 'frame'])
+    })
+
+    it('an after posted during the after-flush spills to the next frame', () => {
+      const sched = testScheduler()
+      const loop = createRafLoop(sched.scheduler)
+      const calls: string[] = []
+      loop.add(() => calls.push('frame'), { id: 'frame' })
+      loop.after(() => {
+        calls.push('outer')
+        loop.after(() => calls.push('inner'))
+      })
+      sched.step(0)
+      expect(calls).toEqual(['frame', 'outer'])
+      sched.step(16)
+      expect(calls).toEqual(['frame', 'outer', 'frame', 'inner'])
+    })
+
+    it('an after posted BY a registered callback runs at the end of that same frame', () => {
+      const sched = testScheduler()
+      const loop = createRafLoop(sched.scheduler)
+      const calls: string[] = []
+      loop.add(() => {
+        calls.push('frame')
+        loop.after(() => calls.push('after'))
+      }, { id: 'frame' })
+      loop.add(() => calls.push('later-registration'), { id: 'z' })
+      sched.step(0)
+      // The after runs AFTER every registered callback, not right after its poster.
+      expect(calls).toEqual(['frame', 'later-registration', 'after'])
+    })
+
+    it('a before posted BY a registered callback runs on the NEXT frame', () => {
+      const sched = testScheduler()
+      const loop = createRafLoop(sched.scheduler)
+      const calls: string[] = []
+      let posted = false
+      loop.add(() => {
+        calls.push('frame')
+        if (!posted) {
+          posted = true
+          loop.before(() => calls.push('before'))
+        }
+      }, { id: 'frame' })
+      sched.step(0)
+      expect(calls).toEqual(['frame'])
+      sched.step(16)
+      expect(calls).toEqual(['frame', 'before', 'frame'])
+    })
+
+    it('a before posted while parked wakes the loop, runs once, and the loop stops again', () => {
+      const sched = testScheduler()
+      const loop = createRafLoop(sched.scheduler)
+      const calls: string[] = []
+      expect(loop.running).toBe(false)
+      loop.before(() => calls.push('before'))
+      expect(loop.running).toBe(true)
+      sched.step(0)
+      expect(calls).toEqual(['before'])
+      expect(loop.running).toBe(false)
+      expect(sched.pendingFrames()).toBe(0)
+    })
+
+    it('an after posted outside a frame (parked) wakes the loop and runs at the end of the next frame', () => {
+      const sched = testScheduler()
+      const loop = createRafLoop(sched.scheduler)
+      const calls: string[] = []
+      loop.after(() => calls.push('after'))
+      expect(loop.running).toBe(true)
+      sched.step(0)
+      expect(calls).toEqual(['after'])
+      expect(loop.running).toBe(false)
+      expect(sched.pendingFrames()).toBe(0)
+    })
+
+    it('self-stop is deferred while a queue is pending (a lone animation finishing with a posted after)', () => {
+      const sched = testScheduler()
+      const loop = createRafLoop(sched.scheduler)
+      const calls: string[] = []
+      loop.animate(t => {
+        calls.push(`anim:${t}`)
+        if (t === 1) loop.after(() => calls.push('after'))
+      }, { duration: 10, id: 'anim' })
+      // The final tick deregisters the animation (size drops to 0 mid-tick), but the pending
+      // after still runs at the end of this same frame before the loop stops.
+      sched.step(10)
+      expect(calls).toEqual(['anim:1', 'after'])
+      expect(loop.running).toBe(false)
+      expect(sched.pendingFrames()).toBe(0)
+    })
+
+    it('interleaves with animate and tweenTo: before precedes their ticks, after follows them', () => {
+      const sched = testScheduler()
+      const loop = createRafLoop(sched.scheduler)
+      const calls: string[] = []
+      const subject = { x: 0 }
+      loop.animate(t => calls.push(`anim:${t}`), { duration: 100, id: 'anim' })
+      loop.tweenTo(subject, { x: 100 }, { duration: 100, id: 'tween' })
+      loop.before(() => calls.push(`before:x=${subject.x}`))
+      loop.after(() => calls.push(`after:x=${subject.x}`))
+      sched.step(50)
+      // before saw the tween's PREVIOUS value (nothing had ticked yet); after saw this tick's.
+      expect(calls).toEqual(['before:x=0', 'anim:0.5', 'after:x=50'])
+      expect(subject.x).toBe(50)
+      loop.cancel('anim')
+      loop.cancel('tween')
+    })
+
+    it('a parked wake through before() hands dt 0 (no parked gap leaks into the queues)', () => {
+      const sched = testScheduler()
+      const loop = createRafLoop(sched.scheduler)
+      loop.add(() => {}, { id: 'a' })
+      sched.step(0)
+      sched.step(10)
+      loop.remove('a')
+      const dts: number[] = []
+      loop.before(dt => dts.push(dt))
+      sched.step(5000)
+      expect(dts).toEqual([0])
+    })
+  })
+
   describe('tweenTo', () => {
     it('eases nested numeric leaves in place at known timestamps', () => {
       const sched = testScheduler()

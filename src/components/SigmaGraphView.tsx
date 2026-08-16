@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react'
 import { IcebugSigmaGraph, Sigma } from '../vendor/sigma-runtime.js'
-import type { AnimateOptions, CameraState, Extent } from '../vendor/sigma-runtime.js'
+import type { AnimateOptions, CameraState, Extent, MouseCoords } from '../vendor/sigma-runtime.js'
 import type { GraphNode, NormalizedGraphData, NormalizedGraphLink } from '../types/graph.ts'
 import { isExpanderNode, parseClusterNodeId } from '../graph/clusters.ts'
 import { graphCsrArrays } from '../graph/csr.ts'
@@ -29,6 +29,8 @@ import { buildIndex } from '../lib/sage/force/core/graph.ts'
 import { beginBboxEase, bboxesEqual, stepBboxEase } from '../lib/bboxEase.ts'
 import { CAMERA_ANIMATE_DEFAULTS, createCameraTween, resolveCameraEasing } from '../lib/cameraTween.ts'
 import type { BBoxEase } from '../lib/bboxEase.ts'
+import { pickEdgeAt, pickNodeAt } from '../lib/cpuPicking.ts'
+import type { PickEdgeSpec } from '../lib/cpuPicking.ts'
 import { createDragMapping, sameCameraState } from '../lib/dragMapping.ts'
 import type { CameraStateLike, DimensionsLike, DragMapping, Point } from '../lib/dragMapping.ts'
 import { createFrameInbox } from '../lib/frameInbox.ts'
@@ -387,6 +389,27 @@ interface CameraReading {
   animating: boolean
 }
 
+// The EFFECTIVE DRAWN SIZE of a displayed node — the one authority both the nodeReducer and the
+// CPU picking path resolve through, extracted so they can never disagree. Ownership order is the
+// reducer's: the transition's tween channel while a drill runs (departures shrink away, arrivals
+// grow in), then the band's p-scaled channel, then the plateau answer. `graphNode` is the caller's
+// already-resolved lookup (the union's during a transition, the plain graph's otherwise) — passed
+// in rather than re-derived because the reducer needs the same lookup for name and colour too.
+// A value <= TRANSITION_HIDE_BELOW is drawn hidden (and is unhittable — sigma's node program
+// zeroes a hidden node's slots, so it never reached the picking buffer either).
+function effectiveNodeSize(
+  id: string,
+  graphNode: GraphNode | undefined,
+  transition: ActiveTransition | null,
+  band: ActiveBand | null,
+  getNodeSize: (node: GraphNode) => number,
+): number {
+  const tweenSize = transition ? transition.sizeById.get(id) : undefined
+  return tweenSize
+    ?? band?.channels.sizeById.get(id)
+    ?? (graphNode ? getNodeSize(graphNode) : 1)
+}
+
 // What the flex competition runs over: the CURRENTLY DISPLAYED node set in dense index order.
 interface FlexSurface {
   ids: string[]
@@ -444,6 +467,36 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   // pin. Lives in a ref because the mapping machinery (dragMappingFor) is a closure over the
   // renderer, built by the construction effect; null while no renderer exists.
   const applyDragMoveRef = useRef<((pointer: Point) => void) | null>(null)
+
+  // THE PICKING CACHE (see the instance patch in the construction effect). The fork resolved
+  // "what is under the pointer?" by reading one pixel back from a GPU picking framebuffer on
+  // EVERY wheel tick and EVERY mousemove — a synchronous readPixels, i.e. a full pipeline stall
+  // (measured 1.05ms of visible flame-chart time, understating the stall). Replaced by CPU
+  // hit-testing (lib/cpuPicking.ts) over the same data the reducer draws from, answered through
+  // a once-per-frame cache:
+  //   - pointerRef: the latest captor pointer position, an O(1) write per mousemove.
+  //   - pickCacheRef: {gen, px, py, node, edge} — the answer for one position, stamped with the
+  //     frame generation it was computed under. Fresh = this generation or the previous one
+  //     (the codebase-wide ≤1-frame record-and-wake contract); a query off-position or stale
+  //     recomputes on demand (a linear CPU scan, microseconds) and re-fills the cache.
+  //   - pickGenRef: bumped once at the top of every frame(). While parked it is frozen — which
+  //     keeps the cache valid indefinitely, exactly as long as the picture cannot change.
+  //   - pickPostedRef: the one-pending guard for the `raf.before` precompute hook. The hook
+  //     NEVER re-posts itself — posts come only from the pointer-move handler (while the loop
+  //     runs) and from the frame's camera-reading branch — so a stationary pointer can never
+  //     hold the loop awake.
+  const pointerRef = useRef<Point | null>(null)
+  const pickCacheRef = useRef<{
+    gen: number
+    px: number
+    py: number
+    node: string | null
+    edge: string | null
+  } | null>(null)
+  const pickGenRef = useRef(0)
+  const pickPostedRef = useRef(false)
+  // The construction effect's poster (a closure over the renderer); the frame reaches it here.
+  const postPickBeforeRef = useRef<(() => void) | null>(null)
 
   // THE one rAF slot this view owns. rafLoop keys callbacks by id and REPLACES on re-add, so
   // registering repeatedly is idempotent and a settled view costs nothing (the loop cancels its
@@ -741,6 +794,9 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     flexSurfaceRef.current = { ids, attrsById: surfaceAttrs, pos: new Float32Array(ids.length * 2), basisMul }
     getFlexSet().resize(ids.length)
     labelIdsRef.current = new Set()
+    // The picking cache answered for the OLD surface's picture; a cached id may not even exist
+    // in the graph about to land on the renderer. Every surface re-aim invalidates it.
+    pickCacheRef.current = null
   }, [getFlexSet])
 
   // Fit = the camera's own home, because the pinned bbox is the graph's extent by then. See
@@ -828,6 +884,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
 
   // THE FRAME — the app's single per-frame work site. SHAPE IS LOAD-BEARING:
   //
+  //   0. bump the picking generation  (any pick cached two frames back is stale)
   //   1. consume inboxes  (camera -> band targetP + the zoom publisher; drag -> mapping + pin)
   //   2. layout.tick()
   //   3. positions -> attrs  (writePositions | applyBandFrame + applyBandEdgeFrame)
@@ -861,6 +918,14 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // hand back a gap of seconds, which would jump the ease. Zero (the loop's first tick of a
     // running span — a parked gap is never handed out as a delta) gets the nominal frame.
     const dtMs = dt > 0 ? Math.min(64, dt) : 16
+    // The picking generation: everything this frame is about to do (tick, band, transition,
+    // repaint) can move the picture, so any pick cached two generations back is stale. Bumped
+    // unconditionally — a run of frames with an unchanged picture merely re-computes a queried
+    // pick once, while a frozen (parked) generation is what lets a parked picture's cache serve
+    // forever. (The `raf.before` precompute runs BEFORE this bump, so its cache entry reads as
+    // one generation old for the queries that arrive between this frame and the next — inside
+    // the freshness window by construction.)
+    pickGenRef.current += 1
     // Consume the highlight flag up front; a re-set during this frame (sigma emits synchronously
     // from inside a render) is caught by the park veto below, like a late inbox post.
     const highlightsDirty = highlightsDirtyRef.current
@@ -886,6 +951,12 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
         )
       }
       latest.onCameraRatio?.(cameraReading.ratio, cameraReading.animating)
+      // A camera move changes what sits under a STATIONARY pointer (sizes and positions on
+      // screen both shift), so re-arm the pick precompute for the next tick — the frame-dirty
+      // post. Guarded one-pending, and the hook never re-posts itself: when the readings stop,
+      // the posts stop, and the loop parks. (The last post can outlive the park by one store
+      // tick — the before queue holds the store open to flush it — which is one CPU scan, once.)
+      if (pointerRef.current) postPickBeforeRef.current?.()
     }
     // DRAG. One mapping + pin per frame from the LATEST pointer, instead of one per mousemove —
     // the pin is idempotent on position, so kernel semantics are unchanged. (endDrag flushes this
@@ -1040,6 +1111,11 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   //   - the DRAG INBOX post (moveBody), and endDrag's cool-down after a released drag
   //   - the SEED effect (mount and every graph swap) and the layoutParams reheat effect
   //   - the STYLE effect (label competition re-run after a prop repaint)
+  //
+  // NOT a wake source: the picking machinery. The pointer-move recorder is a bare ref write, and
+  // the pick precompute rides `raf.before` only while the loop is ALREADY running (or a camera
+  // reading was just consumed) — a stationary pointer, or one moving over a parked picture,
+  // wakes nothing (parked queries answer on demand from the CPU scan).
   const wakeLoop = useCallback(() => {
     if (!loopRunningRef.current) startLoop()
   }, [startLoop])
@@ -1435,14 +1511,10 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
         // union's (it is a superset of the incoming graph's).
         const graphNode = transition ? transition.nodesById.get(node) : latest.nodesById.get(node)
         const displayName = graphNode ? latest.getNodeDisplayName(graphNode) : ''
-        // SIZE, in ownership order: the tween while a transition runs (departures shrink away,
-        // arrivals grow in), then the band's p-scaled channel (base·p / base·(1−p)), then the
-        // plateau answer. The hidden threshold is what takes a stratum at presence ~0 off the
+        // SIZE: the shared resolution (effectiveNodeSize above — also the CPU picking path's
+        // authority). The hidden threshold is what takes a stratum at presence ~0 off the
         // GPU entirely — sigma would otherwise draw size 0 as a 2px dot.
-        const tweenSize = transition ? transition.sizeById.get(node) : undefined
-        const size = tweenSize
-          ?? band?.channels.sizeById.get(node)
-          ?? (graphNode ? latest.getNodeSize(graphNode) : 1)
+        const size = effectiveNodeSize(node, graphNode, transition, band, latest.getNodeSize)
         const hidden = size <= TRANSITION_HIDE_BELOW
         const labelled = Boolean(graphNode) && !hidden && (
           (graphNode !== undefined && isExpanderNode(graphNode))
@@ -1554,6 +1626,177 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       highlightsDirtyRef.current = true
       wakeLoopRef.current()
     }
+
+    // THE PICKING REDIRECT — sigma's GPU pixel-readback hit-testing, replaced with CPU math over
+    // data we already own. The fork's getNodeAtPosition (sigma.ts:380) / getEdgeAtPoint (:702)
+    // run getPixelColor -> gl.readPixels (utils/colors.ts:292-309) — a SYNCHRONOUS GPU readback
+    // that stalls the pipeline — and their callers are the hottest input paths there are: every
+    // captor event dispatch (createInteractionListener, sigma.ts:517/:526 — wheel, click, down,
+    // up, doubleClick, rightClick) and the hover pass on every mousemove (handleMove,
+    // :421/:434/:445). Measured 1.05ms of getNodeAtPosition inside a single wheel tick, and the
+    // visible slice understates it (the stall serializes CPU against GPU).
+    //
+    // Both methods are private on the class — plain runtime methods the instance patch shadows,
+    // exactly like scheduleRender above. All their callers go through `this.`, so the two
+    // patches cover every reader; NOTHING calls the originals any more, so no readPixels path
+    // remains reachable from this instance.
+    //
+    // Parity contract (verified against the fork; full derivation in lib/cpuPicking.ts):
+    //   - node hit = screen distance <= drawn radius (size / sqrt(ratio)); hidden unhittable
+    //   - edge hit = distance-to-segment <= max(size / sqrt(ratio), minEdgeThickness 1.7);
+    //     hidden endpoint removes the edge
+    //   - precedence (node beats edge beats stage) stays in sigma's dispatch, which asks for a
+    //     node first — the patched methods keep the fork's synchronous single-purpose contract
+    //   - tie-break = last drawn wins (paint order), matching the picking buffer's overdraw
+    //   - answers may be one frame stale (the cache below) — the same ≤1-frame contract every
+    //     record-and-wake input in this file already lives under; stock had its own version
+    //     (the picking buffer held the LAST RENDERED frame, quantized to ~2 CSS px by the
+    //     downsized buffer, sigma.ts:169)
+    //   - sizes resolve through effectiveNodeSize — the reducer's own authority — so a mid-band
+    //     half-dissolved disc or a mid-drill half-grown newborn picks at the size it is drawn
+    //
+    // CACHE-SERVE SEMANTICS: a query within PICK_EPSILON_PX of the cached position whose
+    // generation is current-or-previous answers from the cache (O(1)); anything else computes
+    // on demand — a linear scan over the displayed surface, microseconds at this app's scale —
+    // and refills the cache. A `raf.before` hook precomputes at the latest pointer position
+    // once per frame while the pointer or the camera is moving, so the steady-state cost of a
+    // wheel or hover burst is one scan per FRAME instead of one readback per EVENT.
+    const PICK_EPSILON_PX = 1
+    // Scratch: world positions of the displayed surface, refilled per compute; grown, never
+    // shrunk. Plus the per-picture edge list (paint order, endpoint indices), rebuilt only when
+    // the renderer's graph changes identity.
+    let pickPositions = new Float32Array(0)
+    let pickEdges: { graph: unknown; edges: PickEdgeSpec[] } | null = null
+
+    // Effective drawn size with the reducer's exact resolution; <= hidden floor reads as 0
+    // (unhittable) — sigma's programs zero a hidden item's slots, so it was never in the
+    // picking buffer either.
+    const pickSizeOf = (id: string): number => {
+      const latest = latestPropsRef.current
+      const transition = transitionRef.current
+      const graphNode = transition ? transition.nodesById.get(id) : latest.nodesById.get(id)
+      const size = effectiveNodeSize(id, graphNode, transition, bandRef.current, latest.getNodeSize)
+      return size <= TRANSITION_HIDE_BELOW ? 0 : size
+    }
+
+    // ONE full answer for one position, stored as the cache. The surface is the flex surface —
+    // the displayed node set in paint order (the union's during a transition, ghosts included:
+    // ghosts are drawn, so ghosts are pickable, exactly as they were in the picking buffer).
+    const computePickAt = (px: number, py: number) => {
+      const cache = { gen: pickGenRef.current, px, py, node: null as string | null, edge: null as string | null }
+      pickCacheRef.current = cache
+      const surface = flexSurfaceRef.current
+      if (!surface || surface.ids.length === 0) return cache
+      // The affine is probed from sigma's own conversion with the LIVE camera state — the
+      // labelFlex pattern (see runLabelPass) — so a pick during a pan is not a frame behind.
+      const cameraState = camera.getState()
+      const affine = affineFromProbes(
+        renderer.graphToViewport({ x: 0, y: 0 }, { cameraState }),
+        renderer.graphToViewport({ x: 1, y: 0 }, { cameraState }),
+        renderer.graphToViewport({ x: 0, y: 1 }, { cameraState }),
+      )
+      if (!affine) return cache
+      const ids = surface.ids
+      if (pickPositions.length < ids.length * 2) pickPositions = new Float32Array(ids.length * 2)
+      for (let i = 0; i < ids.length; i++) {
+        const attrs = surface.attrsById.get(ids[i])
+        // No attrs (a swap racing a query): parked far off-screen, like the label pass — it
+        // loses every hit instead of winning them all from the origin.
+        pickPositions[2 * i] = attrs ? attrs.x : Number.MAX_SAFE_INTEGER
+        pickPositions[2 * i + 1] = attrs ? attrs.y : Number.MAX_SAFE_INTEGER
+      }
+      const ratio = cameraState.ratio
+      cache.node = pickNodeAt({ px, py, positions: pickPositions, ids, sizeOf: pickSizeOf, affine, ratio })
+      const graphOnRenderer = renderer.getGraph()
+      if (!pickEdges || pickEdges.graph !== graphOnRenderer) {
+        const indexOf = new Map(ids.map((id, index) => [id, index] as const))
+        const edges: PickEdgeSpec[] = []
+        // forEachEdge iterates the CSR edge order — exactly the order the edge program draws in,
+        // which is the order last-hit-wins has to run in.
+        graphOnRenderer.forEachEdge((edge, attrs, source, target) => {
+          const sourceIndex = indexOf.get(source)
+          const targetIndex = indexOf.get(target)
+          if (sourceIndex === undefined || targetIndex === undefined) return
+          const size = attrs.size
+          edges.push({ key: edge, source: sourceIndex, target: targetIndex, size: typeof size === 'number' ? size : 1 })
+        })
+        pickEdges = { graph: graphOnRenderer, edges }
+      }
+      cache.edge = pickEdgeAt({ px, py, positions: pickPositions, ids, edges: pickEdges.edges, sizeOf: pickSizeOf, affine, ratio })
+      // The commit-window guard: between the swap effects, the surface can briefly describe the
+      // INCOMING picture while the renderer still holds the outgoing graph. An id the current
+      // graph does not contain would crash sigma's handleMove (nodeDataCache[id].hidden), so a
+      // non-member answer is dropped — stock could never name one, its buffer held only drawn
+      // items. Sub-frame window; the next compute answers from consistent state.
+      if (cache.node && !graphOnRenderer.hasNode(cache.node)) cache.node = null
+      return cache
+    }
+
+    const cachedPickAt = (px: number, py: number) => {
+      const cache = pickCacheRef.current
+      if (
+        cache
+        && pickGenRef.current - cache.gen <= 1
+        && Math.abs(px - cache.px) <= PICK_EPSILON_PX
+        && Math.abs(py - cache.py) <= PICK_EPSILON_PX
+      ) return cache
+      return computePickAt(px, py)
+    }
+
+    const pickPriv = renderer as unknown as {
+      getNodeAtPosition(position: { x: number; y: number }): string | null
+      getEdgeAtPoint(x: number, y: number): string | null
+    }
+    pickPriv.getNodeAtPosition = position => cachedPickAt(position.x, position.y).node
+    pickPriv.getEdgeAtPoint = (x, y) => cachedPickAt(x, y).edge
+
+    // THE PICKING DRAW, RETIRED. The buffer those methods read was drawn EAGERLY: every
+    // Program.render() drew the whole scene a SECOND time into the picking framebuffer
+    // (program.ts:334-347 — the "On ignore list" anonymous frames inside render), and every
+    // render() re-allocated the picking textures first (sigma.ts:1281 -> resetWebGLTexture,
+    // :334-350). Nothing reads that buffer any more, so this instance stops paying for it:
+    //   - each program's pickProgram is released (mirroring rendering/utils killProgram) and
+    //     nulled — Program.render() skips the picking pass entirely on a null pickProgram
+    //     (program.ts:337), halving its draw calls;
+    //   - pickingLayers is cleared, so render() (:1281) and resize() (:2032) stop recreating
+    //     the per-layer picking textures, and the current textures are deleted.
+    // Programs are registered ONLY at construction here (registerNode/EdgeProgram, sigma.ts
+    // :219-229; re-registration happens only through setSettings with new program classes,
+    // which this app never calls), so the retirement holds for the renderer's whole life.
+    // kill() stays safe: killProgram is guarded on a non-null pickProgram (program.ts:144).
+    interface PickProgramInfo {
+      gl: WebGLRenderingContext
+      program: WebGLProgram
+      vertexShader: WebGLShader
+      fragmentShader: WebGLShader
+      buffer: WebGLBuffer
+    }
+    const glPriv = renderer as unknown as {
+      nodePrograms: Record<string, { pickProgram: PickProgramInfo | null }>
+      edgePrograms: Record<string, { pickProgram: PickProgramInfo | null }>
+      pickingLayers: Set<string>
+      textures: Record<string, WebGLTexture>
+      webGLContexts: Record<string, WebGLRenderingContext>
+    }
+    const dropPickProgram = (holder: { pickProgram: PickProgramInfo | null }) => {
+      const info = holder.pickProgram
+      if (!info) return
+      info.gl.deleteShader(info.vertexShader)
+      info.gl.deleteShader(info.fragmentShader)
+      info.gl.deleteProgram(info.program)
+      info.gl.deleteBuffer(info.buffer)
+      holder.pickProgram = null
+    }
+    for (const type of Object.keys(glPriv.nodePrograms)) dropPickProgram(glPriv.nodePrograms[type])
+    for (const type of Object.keys(glPriv.edgePrograms)) dropPickProgram(glPriv.edgePrograms[type])
+    for (const layer of glPriv.pickingLayers) {
+      const texture = glPriv.textures[layer]
+      if (texture) {
+        glPriv.webGLContexts[layer]?.deleteTexture(texture)
+        delete glPriv.textures[layer]
+      }
+    }
+    glPriv.pickingLayers.clear()
 
     // The seed effect ran first and already computed the frame for this graph; apply it before
     // anything can paint an auto-rescaled view.
@@ -1689,6 +1932,35 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     captor.on('wheel', disarmFit)
     captor.on('doubleClick', disarmFit)
     captor.on('mousemovebody', disarmOnPan)
+
+    // --- Pointer tracking for the picking cache --------------------------------------------
+    // Record-and-wake shape, minus the wake: the handler body is a ref write (the O(1) rule for
+    // event-rate handlers), plus — only while OUR loop is running — arming the once-per-frame
+    // pick precompute. Sigma's own handleMove (bound at construction, so it runs first on this
+    // same 'mousemove') has already queried the patched methods by the time this records; a
+    // moved pointer therefore resolves on demand at event time and this recording serves the
+    // NEXT frame's precompute. While parked the picture cannot change, so the on-demand cache
+    // is already exactly right and posting would only spin the store awake for nothing — the
+    // pointer alone never wakes anything.
+    const pickBefore = () => {
+      pickPostedRef.current = false
+      const pointer = pointerRef.current
+      if (pointer) computePickAt(pointer.x, pointer.y)
+    }
+    const postPickBefore = () => {
+      if (pickPostedRef.current) return
+      pickPostedRef.current = true
+      raf.before(pickBefore)
+    }
+    postPickBeforeRef.current = postPickBefore
+    const pointerSlot: Point = { x: 0, y: 0 }
+    const onPointerMove = (coords: MouseCoords) => {
+      pointerSlot.x = coords.x
+      pointerSlot.y = coords.y
+      pointerRef.current = pointerSlot
+      if (loopRunningRef.current) postPickBefore()
+    }
+    captor.on('mousemove', onPointerMove)
 
     // --- Node dragging -------------------------------------------------------------------
     // The stock sigma v3 pattern (downNode -> moveBody -> upNode/upStage), except the position
@@ -1870,6 +2142,15 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       captor.removeListener('wheel', disarmFit)
       captor.removeListener('doubleClick', disarmFit)
       captor.removeListener('mousemovebody', disarmOnPan)
+      captor.removeListener('mousemove', onPointerMove)
+      // The picking machinery is a closure over this dead renderer; a StrictMode re-mount must
+      // start with no pointer, no cache, and no pending precompute aimed at the old instance.
+      // (A `raf.before` already queued holds a stale closure for one store tick; pickBefore
+      // reads pointerRef — nulled here — and computes nothing.)
+      postPickBeforeRef.current = null
+      pointerRef.current = null
+      pickCacheRef.current = null
+      pickPostedRef.current = false
       window.removeEventListener('blur', onWindowBlur)
       raf.cancel(clearMovedId)
       // Drain both inboxes: a StrictMode re-mount reuses the mount-level inbox refs, and a stale

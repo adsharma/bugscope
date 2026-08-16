@@ -1,0 +1,159 @@
+import { describe, it, expect } from 'vitest'
+import { MIN_EDGE_THICKNESS, pickEdgeAt, pickNodeAt } from './cpuPicking.ts'
+import type { PickEdgeSpec } from './cpuPicking.ts'
+import type { ViewportAffine } from './labelFlex.ts'
+
+// The identity-ish affine most tests use: world == viewport, no y flip. Sigma's real affine has
+// ySign -1; the flip tests cover that explicitly.
+const IDENTITY: ViewportAffine = { k: 1, tx: 0, ty: 0, ySign: 1 }
+
+function nodes(...positions: [number, number][]): { positions: Float32Array; ids: string[] } {
+  const out = new Float32Array(positions.length * 2)
+  const ids: string[] = []
+  positions.forEach(([x, y], i) => {
+    out[2 * i] = x
+    out[2 * i + 1] = y
+    ids.push(`n${i}`)
+  })
+  return { positions: out, ids }
+}
+
+const sizeAll = (size: number) => () => size
+
+describe('pickNodeAt', () => {
+  it('hits exactly at the drawn radius boundary and misses just outside', () => {
+    const { positions, ids } = nodes([0, 0])
+    const base = { positions, ids, sizeOf: sizeAll(10), affine: IDENTITY, ratio: 1 }
+    // ratio 1: radius = 10 / sqrt(1) = 10 px.
+    expect(pickNodeAt({ ...base, px: 10, py: 0 })).toBe('n0')       // on the boundary: hit
+    expect(pickNodeAt({ ...base, px: 10.001, py: 0 })).toBeNull()   // just outside: miss
+    expect(pickNodeAt({ ...base, px: 7.07, py: 7.07 })).toBe('n0')  // diagonal inside
+  })
+
+  it('respects per-node radii', () => {
+    const { positions, ids } = nodes([0, 0], [30, 0])
+    const sizeOf = (id: string) => (id === 'n0' ? 4 : 12)
+    const base = { positions, ids, sizeOf, affine: IDENTITY, ratio: 1 }
+    expect(pickNodeAt({ ...base, px: 5, py: 0 })).toBeNull()   // outside n0's 4px disc
+    expect(pickNodeAt({ ...base, px: 3, py: 0 })).toBe('n0')
+    expect(pickNodeAt({ ...base, px: 20, py: 0 })).toBe('n1')  // inside n1's 12px disc
+  })
+
+  it('last hit in paint order wins an overlap (the picking buffer draws it on top)', () => {
+    const { positions, ids } = nodes([0, 0], [2, 0])
+    const base = { positions, ids, sizeOf: sizeAll(10), affine: IDENTITY, ratio: 1 }
+    // Both discs cover the origin; n1 was drawn later.
+    expect(pickNodeAt({ ...base, px: 0, py: 0 })).toBe('n1')
+    // A point only n0 covers still answers n0.
+    expect(pickNodeAt({ ...base, px: -9, py: 0 })).toBe('n0')
+  })
+
+  it('hidden nodes (size <= 0) never hit, even when drawn on top', () => {
+    const { positions, ids } = nodes([0, 0], [0, 0])
+    const sizeOf = (id: string) => (id === 'n1' ? 0 : 10)
+    expect(pickNodeAt({ px: 0, py: 0, positions, ids, sizeOf, affine: IDENTITY, ratio: 1 })).toBe('n0')
+    expect(pickNodeAt({ px: 0, py: 0, positions, ids, sizeOf: sizeAll(0), affine: IDENTITY, ratio: 1 })).toBeNull()
+  })
+
+  it('applies the affine: scale, translation, and the ySign flip', () => {
+    const { positions, ids } = nodes([10, 10])
+    const affine: ViewportAffine = { k: 2, tx: 100, ty: 300, ySign: -1 }
+    // Screen position: sx = 10*2 + 100 = 120; sy = 10*(-1)*2 + 300 = 280.
+    const base = { positions, ids, sizeOf: sizeAll(5), affine, ratio: 1 }
+    expect(pickNodeAt({ ...base, px: 120, py: 280 })).toBe('n0')
+    // The UNFLIPPED position must miss — proof ySign participates.
+    expect(pickNodeAt({ ...base, px: 120, py: 320 })).toBeNull()
+  })
+
+  it('scales the hit radius with the camera ratio (size / sqrt(ratio))', () => {
+    const { positions, ids } = nodes([0, 0])
+    const base = { positions, ids, sizeOf: sizeAll(10), affine: IDENTITY }
+    // ratio 4: radius = 10 / 2 = 5 px. The same layout, different zoom.
+    expect(pickNodeAt({ ...base, ratio: 4, px: 5, py: 0 })).toBe('n0')
+    expect(pickNodeAt({ ...base, ratio: 4, px: 6, py: 0 })).toBeNull()
+    // ratio 0.25 (zoomed in): radius = 10 / 0.5 = 20 px.
+    expect(pickNodeAt({ ...base, ratio: 0.25, px: 19, py: 0 })).toBe('n0')
+  })
+
+  it('an empty surface answers null', () => {
+    expect(pickNodeAt({
+      px: 0, py: 0, positions: new Float32Array(0), ids: [], sizeOf: sizeAll(10),
+      affine: IDENTITY, ratio: 1,
+    })).toBeNull()
+  })
+})
+
+describe('pickEdgeAt', () => {
+  // One horizontal edge from (0,0) to (100,0), thickness attr 4 => half-width 4px at ratio 1
+  // (above the 1.7 floor).
+  function edgeFixture() {
+    const { positions, ids } = nodes([0, 0], [100, 0])
+    const edges: PickEdgeSpec[] = [{ key: 'e0', source: 0, target: 1, size: 4 }]
+    return { positions, ids, edges, sizeOf: sizeAll(10), affine: IDENTITY, ratio: 1 }
+  }
+
+  it('hits within the drawn half-width perpendicular to the segment, misses outside', () => {
+    const base = edgeFixture()
+    expect(pickEdgeAt({ ...base, px: 50, py: 4 })).toBe('e0')      // on the boundary
+    expect(pickEdgeAt({ ...base, px: 50, py: -4 })).toBe('e0')     // symmetric
+    expect(pickEdgeAt({ ...base, px: 50, py: 4.001 })).toBeNull()  // just outside
+  })
+
+  it('handles endpoints and beyond-segment queries via clamped parameterization', () => {
+    const base = edgeFixture()
+    expect(pickEdgeAt({ ...base, px: 0, py: 0 })).toBe('e0')        // exactly on an endpoint
+    expect(pickEdgeAt({ ...base, px: 100, py: 3 })).toBe('e0')      // at the far endpoint
+    expect(pickEdgeAt({ ...base, px: -3, py: 0 })).toBe('e0')       // 3px beyond the start: within half-width of the endpoint
+    expect(pickEdgeAt({ ...base, px: -5, py: 0 })).toBeNull()       // 5px beyond: out
+    expect(pickEdgeAt({ ...base, px: 110, py: 0 })).toBeNull()      // far beyond the end
+  })
+
+  it('a hidden endpoint takes the edge out of picking (the edge program skips it)', () => {
+    const base = edgeFixture()
+    const sizeOf = (id: string) => (id === 'n1' ? 0 : 10)
+    expect(pickEdgeAt({ ...base, sizeOf, px: 50, py: 0 })).toBeNull()
+  })
+
+  it('enforces the fork minimum-thickness floor when zoomed out', () => {
+    const base = edgeFixture()
+    // ratio 100: size/sqrt(ratio) = 0.4px, floored at MIN_EDGE_THICKNESS = 1.7px.
+    expect(pickEdgeAt({ ...base, ratio: 100, px: 50, py: 1.7 })).toBe('e0')
+    expect(pickEdgeAt({ ...base, ratio: 100, px: 50, py: 1.8 })).toBeNull()
+    expect(MIN_EDGE_THICKNESS).toBe(1.7)
+  })
+
+  it('last hit in paint order wins overlapping edges', () => {
+    const { positions, ids } = nodes([0, 0], [100, 0], [0, 1], [100, 1])
+    const edges: PickEdgeSpec[] = [
+      { key: 'under', source: 0, target: 1, size: 4 },
+      { key: 'over', source: 2, target: 3, size: 4 },
+    ]
+    const base = { positions, ids, edges, sizeOf: sizeAll(10), affine: IDENTITY, ratio: 1 }
+    expect(pickEdgeAt({ ...base, px: 50, py: 0.5 })).toBe('over')   // both cover; later wins
+    expect(pickEdgeAt({ ...base, px: 50, py: -3.5 })).toBe('under') // only the first covers
+  })
+
+  it('a zero-length edge degenerates to a disc around the coincident endpoints', () => {
+    const { positions, ids } = nodes([10, 10], [10, 10])
+    const edges: PickEdgeSpec[] = [{ key: 'loop', source: 0, target: 1, size: 4 }]
+    const base = { positions, ids, edges, sizeOf: sizeAll(10), affine: IDENTITY, ratio: 1 }
+    expect(pickEdgeAt({ ...base, px: 13, py: 10 })).toBe('loop')
+    expect(pickEdgeAt({ ...base, px: 15, py: 10 })).toBeNull()
+  })
+
+  it('applies the affine (ySign flip) to both endpoints', () => {
+    const { positions, ids } = nodes([0, 10], [100, 10])
+    const edges: PickEdgeSpec[] = [{ key: 'e0', source: 0, target: 1, size: 4 }]
+    const affine: ViewportAffine = { k: 1, tx: 0, ty: 0, ySign: -1 }
+    const base = { positions, ids, edges, sizeOf: sizeAll(10), affine, ratio: 1 }
+    expect(pickEdgeAt({ ...base, px: 50, py: -10 })).toBe('e0')  // flipped y
+    expect(pickEdgeAt({ ...base, px: 50, py: 10 })).toBeNull()   // unflipped misses
+  })
+
+  it('no edges answers null', () => {
+    const { positions, ids } = nodes([0, 0])
+    expect(pickEdgeAt({
+      px: 0, py: 0, positions, ids, edges: [], sizeOf: sizeAll(10), affine: IDENTITY, ratio: 1,
+    })).toBeNull()
+  })
+})

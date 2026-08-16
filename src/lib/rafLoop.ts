@@ -67,6 +67,26 @@ export interface RafStore {
   /** Deregister by id. Safe for an unknown id. Removing a live animation settles it 'cancelled'. */
   remove(id: string): void
   /**
+   * ONE-SHOT, FIFO: run `cb` at the very TOP of the NEXT tick, before every registered callback.
+   * Posted mid-frame — including from inside the before-flush itself — it lands on the frame
+   * after (the queue is snapshotted at flush start). Posting while the loop is parked WAKES it:
+   * a before is a promise of a frame. The loop will not self-stop while the queue is non-empty.
+   */
+  before(cb: RafCallback): void
+  /**
+   * ONE-SHOT, FIFO: run `cb` at the very END of the CURRENT frame, after every registered
+   * callback — when posted from inside a frame (a registered callback, a before, an animation
+   * tick). Posted OUTSIDE a frame it runs at the end of the NEXT one (waking a parked loop), and
+   * a post from inside the after-flush itself spills to the next frame (snapshot at flush start).
+   *
+   * NUANCE, for the app's frame: "end of the frame" is the STORE's end — after the store has
+   * iterated its registrations — not the end of any single callback's body. SigmaGraphView's park
+   * decision happens INSIDE its frame callback, so an `after` posted by that frame (or by
+   * anything it calls, labels and park logic included) still runs this same tick at store level,
+   * even on the tick that parks. The loop will not self-stop while the queue is non-empty.
+   */
+  after(cb: RafCallback): void
+  /**
    * A timed animation: fire-and-forget, awaitable, cancellable. `onTick` receives EASED progress
    * t ∈ [0, 1] plus the frame dt. The final tick fires with t exactly === 1 (bypassing the easing
    * — endpoints are exact by construction), exactly once; the id is deregistered BEFORE that final
@@ -116,6 +136,13 @@ export function createRafLoop(scheduler?: Partial<RafScheduler>): RafStore {
   // — the promise resolver — so remove()/cancel() can settle it. Entries leave on settlement, so
   // a fire-and-forget animation leaks nothing once it completes.
   const settlers = new Map<string, (outcome: AnimationOutcome) => void>()
+  // The one-shot phase queues. Splice-snapshot semantics: each flush empties the live array up
+  // front, so a post DURING a flush pushes onto the (now empty) live array and lands next tick.
+  const beforeQueue: RafCallback[] = []
+  const afterQueue: RafCallback[] = []
+  // Are we inside a tick right now? Decides whether after() means "end of THIS frame" (the queue
+  // is flushed later this tick) or "end of the next" (wake and wait).
+  let inTick = false
   let frame = 0
   let running = false
   let prevNow: number | null = null
@@ -134,11 +161,32 @@ export function createRafLoop(scheduler?: Partial<RafScheduler>): RafStore {
       if (deltas.length > FPS_WINDOW) deltas.shift()
     }
     prevNow = now
+    inTick = true
+    // TICK ORDER: before queue -> registered callbacks (insertion order) -> after queue.
+    //
+    // The BEFORE flush. splice(0) is the snapshot: a before posted from inside this flush (or by
+    // any registered callback below) pushes onto the emptied live array and runs next tick.
+    if (beforeQueue.length > 0) {
+      const befores = beforeQueue.splice(0)
+      for (const cb of befores) cb(dt, now)
+    }
     // Snapshot: a callback may add/remove during the frame, and mutating the Map mid-iteration
     // would skip its neighbour. PINNED SEMANTICS: a callback ADDED mid-tick first runs on the
     // NEXT tick (it is not in this snapshot); a callback REMOVED mid-tick that has not run yet
     // this tick STILL runs (it is).
     for (const fn of [...callbacks.values()]) fn(dt, now)
+    // The AFTER flush — the very end of this frame, after every registered callback. Snapshot at
+    // flush start: an after posted from inside the flush spills to the next tick. `inTick` drops
+    // FIRST so an after body posting another after reads as an outside-a-frame post (next tick),
+    // consistent with the spill the snapshot already enforces.
+    inTick = false
+    if (afterQueue.length > 0) {
+      const afters = afterQueue.splice(0)
+      for (const cb of afters) cb(dt, now)
+    }
+    // A queues-only span (no registrations) must not tick forever: with everything flushed and
+    // nothing registered, cancel the frame scheduled at the top.
+    stopIfEmpty()
   }
 
   function startIfIdle() {
@@ -150,7 +198,8 @@ export function createRafLoop(scheduler?: Partial<RafScheduler>): RafStore {
   }
 
   function stopIfEmpty() {
-    if (callbacks.size !== 0 || !running) return
+    // A pending before/after is owed a frame: the loop must not stop while either queue holds one.
+    if (callbacks.size !== 0 || beforeQueue.length !== 0 || afterQueue.length !== 0 || !running) return
     sched.cancel(frame)
     frame = 0
     running = false
@@ -207,6 +256,18 @@ export function createRafLoop(scheduler?: Partial<RafScheduler>): RafStore {
     },
     remove,
     cancel: remove,
+    before(cb) {
+      beforeQueue.push(cb)
+      // A before posted while parked MUST cause a frame; mid-frame the loop is already running
+      // and startIfIdle is a no-op (the splice-snapshot already deferred it to the next tick).
+      startIfIdle()
+    },
+    after(cb) {
+      afterQueue.push(cb)
+      // Inside a frame the flush later this same tick picks it up. Outside one, this schedules
+      // the frame whose end it runs at.
+      if (!inTick) startIfIdle()
+    },
     animate,
     tweenTo(ref, target, opts) {
       // Compiled at CALL time, so `from` is the ref's current — possibly mid-flight —
