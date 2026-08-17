@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import {
   DEFAULT_PARAMS, applyPlanParams, applySeedPlan, createKernelSlots, createLayoutHandle,
-  diffTunableParams, startKernelBuild,
+  diffTunableParams, foldTunableParams, startKernelBuild,
   type KernelBuildInput, type KernelSlots, type SeedPlan,
 } from './useForceLayout.ts'
 import { ANTIGRAVITY_LAYOUT_PARAMS } from '../lib/antigravity/mode.ts'
@@ -65,8 +65,13 @@ class StubKernel implements ForceKernel {
       : undefined
   }
 
+  /** Every params object `init` was handed, snapshotted — so a test can ask what the kernel STARTED
+   *  from rather than only what it was tuned to afterwards. */
+  readonly initParams: ForceParams[] = []
+
   init(_graph: GraphInput, params: ForceParams): void | Promise<void> {
     this.log.push(`init:alpha=${params.alpha}`)
+    this.initParams.push({ ...params })
     return this.initGate ? this.initGate.promise : undefined
   }
 
@@ -476,5 +481,58 @@ describe('diffTunableParams — a key that DISAPPEARS is a reset, not a silence'
     expect(apply(live, undefined)).not.toBeNull()
     expect(live.charge).toBe(DEFAULT_PARAMS.charge)
     expect(live.collideRadius).toBeUndefined()
+  })
+})
+
+// THE ORDERING FIX. A mode toggle changes `params` and `graphInput` in the SAME commit, and which of
+// the two effects runs first decides what the new kernel starts from. The hook now folds the diff into
+// the live params IMMEDIATELY BEFORE the build (foldTunableParams), which is exactly the sequence
+// asserted below — the hook itself is two effects over these two functions.
+describe('the tunable diff is folded BEFORE the build, not tuned in after it', () => {
+  /** The app's params on the commit that ENTERS antigravity mode. */
+  const inMode = () => ({ linkDistance: 40, ...ANTIGRAVITY_LAYOUT_PARAMS })
+
+  it('inits the entry kernel IN-MODE, at the plan\'s alpha, with no reheat left to do', () => {
+    const live: ForceParams = { ...DEFAULT_PARAMS, linkDistance: 40 }
+    const slots = createKernelSlots()
+    const k = new StubKernel()
+
+    // 1. the pre-build fold (the build effect's first two lines)
+    expect(foldTunableParams(live, inMode())).toBe(true)
+    // 2. the build, from the same live object, with the mode's warm-start plan
+    build(slots, k, { params: live, offeredPlan: plan([], 0.3) })
+
+    // THE KERNEL STARTED IN-MODE: charge softened, collision on, gesture-tail alpha decay…
+    expect(k.initParams[0].charge).toBe(ANTIGRAVITY_LAYOUT_PARAMS.charge)
+    expect(k.initParams[0].collideRadius).toBe(ANTIGRAVITY_LAYOUT_PARAMS.collideRadius)
+    expect(k.initParams[0].alphaDecay).toBe(ANTIGRAVITY_LAYOUT_PARAMS.alphaDecay)
+    // …AND at the plan's own alpha, calm, not reheated to a full 1.
+    expect(k.log[0]).toBe('init:alpha=0.3')
+    // 3. the live-tuning effect, which runs after: it finds NOTHING, so `setParams` — and the
+    //    reheatAlpha() inside it that used to slam the entry to alpha 1.0 — never happens.
+    expect(diffTunableParams(live, inMode())).toBeNull()
+  })
+
+  it('inits the EXIT kernel from the ladder\'s own parameters — the wasm charge leak', () => {
+    // The leak: WasmKernel implements no setParams at all, so on the wasm path a mode's parameters
+    // could only ever be un-done by the next init(). Building first and tuning after meant the exit
+    // kernel init()ed holding charge −10 and never heard about the reset.
+    const live: ForceParams = { ...DEFAULT_PARAMS, linkDistance: 40 }
+    foldTunableParams(live, inMode())
+    const slots = createKernelSlots()
+    build(slots, new StubKernel(), { params: live })
+
+    const exitKernel = new StubKernel()
+    expect(foldTunableParams(live, { linkDistance: 40 })).toBe(true)
+    build(slots, exitKernel, { params: live })
+    expect(exitKernel.initParams[0].charge).toBe(DEFAULT_PARAMS.charge)
+    expect(exitKernel.initParams[0].collideRadius).toBeUndefined()
+    expect(exitKernel.initParams[0].alphaDecay).toBe(DEFAULT_PARAMS.alphaDecay)
+  })
+
+  it('is a no-op on a rebuild that changes no parameter', () => {
+    const live: ForceParams = { ...DEFAULT_PARAMS, linkDistance: 40 }
+    expect(foldTunableParams(live, { linkDistance: 40 })).toBe(false)
+    expect(live).toEqual({ ...DEFAULT_PARAMS, linkDistance: 40 })
   })
 })

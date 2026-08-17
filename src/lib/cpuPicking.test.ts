@@ -62,6 +62,33 @@ describe('nearestNodeAt — antigravity\'s "what did that wheel mean?"', () => {
     expect(nearestNodeAt({ ...base, px: 5, py: 0 })).toBe('n1')
     expect(nearestNodeAt({ ...base, px: 5, py: 0, count: 1 })).toBe('n0')
   })
+
+  // THE CANDIDACY FILTER GOES INSIDE THE SCAN. Antigravity's wheel over a FORMING ring sits on peeking
+  // seats: drawn, pickable, and not wheel targets. Taking the nearest body and then rejecting it is the
+  // same as having no fallback — the gesture goes inert exactly when the user is aiming at the thing
+  // they just opened. Searching among candidates finds the host a few px further out instead.
+  describe('the accept predicate', () => {
+    // n0 is a 2px "seat" right under the pointer; n1 is a 10px "host" further away.
+    const { positions, ids } = nodes([0, 0], [40, 0])
+    const base = { positions, ids, sizes: sizesOf(2, 10), affine: IDENTITY, ratio: 1, slopPx: 60 }
+
+    it('finds the nearest ACCEPTED node, not the nearest node that is then rejected', () => {
+      expect(nearestNodeAt({ ...base, px: 0, py: 0 })).toBe('n0')                     // unfiltered
+      expect(nearestNodeAt({ ...base, px: 0, py: 0, accept: id => id === 'n1' })).toBe('n1')
+    })
+
+    it('answers null when nothing in reach is accepted', () => {
+      expect(nearestNodeAt({ ...base, px: 0, py: 0, accept: () => false })).toBeNull()
+    })
+
+    it('is a no-op when it accepts everything', () => {
+      expect(nearestNodeAt({ ...base, px: 0, py: 0, accept: () => true })).toBe('n0')
+    })
+
+    it('still respects the slop: an accepted node out of reach is not dragged in', () => {
+      expect(nearestNodeAt({ ...base, px: 0, py: 0, slopPx: 5, accept: id => id === 'n1' })).toBeNull()
+    })
+  })
 })
 
 describe('pickNodeAt', () => {

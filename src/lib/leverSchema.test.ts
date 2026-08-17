@@ -7,6 +7,7 @@ import {
   FORCE_LEVER_SCHEMA,
   SIM_LEVER_KEYS,
   defaultsOf,
+  isLiveLever,
   pickChannel,
 } from './leverSchema.ts'
 import type { LeverSpec, LeverValues } from './leverSchema.ts'
@@ -77,8 +78,8 @@ describe('the sections partition the schema', () => {
 describe('the defaults are the landed constants, not a second opinion', () => {
   it('mirrors DEFAULT_PARAMS for every force lever the kernel has a default for', () => {
     // `collideRadius` is the one exception BY DESIGN: the kernel spells "no collision" as the key
-    // being absent, and 0 is the slider's way of saying that (App drops the zero rather than sending
-    // it — see hooks/useLevers.ts).
+    // being absent, and 0 is the slider's way of saying that (useLevers sends an explicit `undefined`
+    // for it — see hooks/useLevers.ts).
     const kernel = DEFAULT_PARAMS as unknown as Record<string, number | undefined>
     for (const lever of FORCE_LEVER_SCHEMA) {
       if (lever.kind !== 'range') continue
@@ -147,5 +148,27 @@ describe('pickChannel', () => {
       .filter(lever => lever.channel === 'sim')
       .map(lever => lever.key)
     expect([...SIM_LEVER_KEYS]).toEqual(fromSchema)
+  })
+})
+
+// F9 — WHICH LEVERS MAY BE WRITTEN PER INPUT EVENT. A range input fires per pixel of travel, so a
+// fifty-pixel drag is fifty writes; on the physics channel that is fifty `Disclosure` rebuilds and on
+// the structural one fifty graph rebuilds. The panel reads this predicate rather than a channel name,
+// so the decision lives where a node test can hold it.
+describe('isLiveLever', () => {
+  it('is live only on the sim channel, which flows without a rebuild', () => {
+    for (const lever of ALL_LEVER_SCHEMA as readonly LeverSpec[]) {
+      expect(isLiveLever(lever), lever.key).toBe(lever.channel === 'sim')
+    }
+  })
+
+  it('holds every antigravity lever back until the drag ends', () => {
+    for (const lever of ANTIGRAVITY_LEVER_SCHEMA as readonly LeverSpec[]) {
+      expect(isLiveLever(lever), lever.key).toBe(false)
+    }
+    // …and lets the force section stay live, which is what makes the sim knobs feel direct.
+    for (const lever of FORCE_LEVER_SCHEMA as readonly LeverSpec[]) {
+      expect(isLiveLever(lever), lever.key).toBe(true)
+    }
   })
 })

@@ -87,6 +87,17 @@ describe('PickCache.nearestNodeWithin — antigravity\'s wheel-over-the-stage qu
     const at = proj(3, 1)                               // exactly on n3, which the graph lacks
     expect(cache.nearestNodeWithin(at.px, at.py, 400)).not.toBe('n3')
   })
+
+  // The candidacy filter reaches all the way down into the scan (cpuPicking nearestNodeAt `accept`):
+  // the nearest ACCEPTED node, not the nearest node subsequently rejected.
+  it('carries a candidacy predicate into the scan', () => {
+    const cache = makeCache()
+    cache.bump()
+    const at = proj(3, 1)                               // exactly on n3
+    expect(cache.nearestNodeWithin(at.px, at.py, 400)).toBe('n3')
+    expect(cache.nearestNodeWithin(at.px, at.py, 400, id => id === 'n1')).toBe('n1')
+    expect(cache.nearestNodeWithin(at.px, at.py, 400, () => false)).toBeNull()
+  })
 })
 
 describe('PickCache — the once-per-frame generation + freshness window', () => {

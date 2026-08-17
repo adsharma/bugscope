@@ -232,3 +232,68 @@ export function getWheelDelta(e: WheelEvent): number {
   if (typeof e.detail !== 'undefined') return e.detail * WHEEL_DELTA_DETAIL_FACTOR
   throw new Error('Captor: could not extract delta from event.')
 }
+
+// ---------------------------------------------------------------------------------------------
+// NOTCHES — the OTHER wheel unit, and the one a physics lever can be denominated in
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * THE ONE NOTCH. A mouse wheel detent is 120 `deltaY` px in every browser that reports
+ * `deltaMode: DOM_DELTA_PIXEL` — that number is a Windows-era convention (WHEEL_DELTA) every engine
+ * still honours, not a measurement, which is exactly why it can be a constant.
+ */
+export const WHEEL_NOTCH_PIXELS = 120
+/** …and one detent is 3 LINES when the event is reported in `deltaMode: DOM_DELTA_LINE` (Firefox). */
+export const WHEEL_NOTCH_LINES = 3
+
+/** The wheel fields the notch conversion reads. A real WheelEvent satisfies it structurally. */
+export interface WheelDeltaLike {
+  deltaY?: number
+  /** 0 = pixel, 1 = line, 2 = page (DOM_DELTA_*). Absent is treated as 0, like every engine. */
+  deltaMode?: number
+  /** Legacy Gecko `DOMMouseScroll` detail, in lines. Read only when `deltaY` is absent. */
+  detail?: number
+}
+
+/**
+ * NOTCHES PER DEVICE UNIT — the divisor that turns one wheel event into detents.
+ *
+ * WHY THIS EXISTS AT ALL. `getWheelDelta` above is a FORK PARITY PIN: it multiplies `deltaY` by a
+ * single constant and ignores `deltaMode` entirely, which is correct for its one job (feeding a
+ * camera zoom that only ever wanted a sign and a rough magnitude) and catastrophic for a physics
+ * input. Ignoring `deltaMode` spreads the drive a device hands the wells over a factor of ~40: a
+ * Firefox line-mode notch reports `deltaY: 3` where a Chrome pixel-mode notch reports 120, and a
+ * trackpad glide reports 4 px per event. The mode's levers cannot be calibrated against a unit that
+ * means forty different things, so the mode gets its own conversion and the parity pin keeps its.
+ */
+export function wheelNotchDivisor(deltaMode: number | undefined): number {
+  if (deltaMode === 1) return WHEEL_NOTCH_LINES
+  if (deltaMode === 2) return 1                       // one page ≈ one notch; nothing finer to say
+  return WHEEL_NOTCH_PIXELS
+}
+
+/**
+ * How many wheel DETENTS this event is worth, unsigned. One mouse notch is 1.0; a trackpad glide
+ * event is a small fraction of one; a Firefox line-mode notch is also 1.0.
+ *
+ * The legacy `detail`-only path (no `deltaY` at all) is read as LINES, which is what it always was —
+ * so it lands in the same unit rather than 13x off it.
+ */
+export function wheelNotches(e: WheelDeltaLike): number {
+  if (typeof e.deltaY === 'number') return Math.abs(e.deltaY) / wheelNotchDivisor(e.deltaMode)
+  if (typeof e.detail === 'number') return Math.abs(e.detail) / WHEEL_NOTCH_LINES
+  return 0
+}
+
+/**
+ * The same magnitude, SIGNED in the captor's own convention: positive is the direction
+ * `getWheelDelta` calls positive, i.e. the one that zooms IN (WHEEL_DELTA_Y_FACTOR is negative, so
+ * that is `deltaY < 0`). Keeping the two seams sign-compatible is what lets the mode's
+ * `wheelDirection` read either one and mean the same thing.
+ */
+export function wheelNotchesSigned(e: WheelDeltaLike): number {
+  const notches = wheelNotches(e)
+  if (!(notches > 0)) return 0
+  const raw = typeof e.deltaY === 'number' ? e.deltaY : (e.detail ?? 0)
+  return raw > 0 ? -notches : notches
+}

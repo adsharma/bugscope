@@ -221,8 +221,12 @@ export class PickCache {
    * wheel EVENT over the frame's already-filled mirror, which is microseconds at this app's scale.
    * The mirror is filled on demand for the same reason `computePickAt` does it: a wheel can arrive
    * inside a swap's commit window.
+   *
+   * `accept` is the caller's candidacy filter, passed INTO the scan rather than applied to its answer
+   * (see cpuPicking `NearestNodeArgs.accept`): the nearest body is routinely an ineligible one, and
+   * post-filtering turns "aim a little further out" into "the gesture does nothing".
    */
-  nearestNodeWithin(x: number, y: number, slopPx: number): string | null {
+  nearestNodeWithin(x: number, y: number, slopPx: number, accept?: (id: string) => boolean): string | null {
     if (!(slopPx > 0)) return null
     const surface = this.args.getSurface()
     if (!surface || surface.ids.length === 0) return null
@@ -243,6 +247,7 @@ export class PickCache {
       ratio: frame.camera.ratio,
       count: mirror.count,
       slopPx,
+      accept,
     })
     // The same commit-window guard `pick` applies: an id the renderer's graph does not hold is not a
     // legal answer for anything downstream.

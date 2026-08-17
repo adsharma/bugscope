@@ -22,25 +22,46 @@ import {
 // 1 − q < deadband ⇒ 1, velocity zeroed), because an exponential approach to 0 never actually
 // arrives in floating point.
 //
-// THE DRIVE. A wheel event is not a force, it is an amount of scrolling; the drive is
-//   drive = escapeGain · F*(W, qb0) · Σ|Δ|
-// where F* is the bar for the direction being pushed (F*_in opening, F*_out shutting), so ONE unit
-// of `escapeGain·Σ|Δ|` means "exactly enough to escape a NOMINAL parent". That is the whole reason
-// the escape bars are closed-form in well.ts: the input mapping can be expressed against the
-// physics instead of being re-tuned every time the physics moves.
+// THE DRIVE IS A RATE, NOT AN IMPULSE — and that is the whole control law.
 //
-// The nominal barrier `qb0` — NOT the live qb_eff — is what the drive is scaled by, and that is
-// load-bearing. Scaling by qb_eff would make the drive shrink and grow in exact lockstep with the
-// barrier it is trying to clear, so the apparent-size ease and the room veto would cancel
-// themselves out and neither lever would do anything at all. Against a FIXED reference bar, an
-// eased barrier really is easier to clear and a vetoed one really is harder, which is what the
-// levers are for.
+// A wheel event is not a force, it is an amount of scrolling, measured in NOTCHES (one mouse detent
+// = 1; see input/captorUtils.ts wheelNotches). The drive the well sees is
 //
-// FEEL CONSTANTS ARE PLACEHOLDERS. `escapeGain`, `wheelDeltaClamp`, `kickGain` and `kickMax` are
-// the raw-input half of this, and their values below are first-guess scaffolding chosen only so the
-// pinned tests describe a coherent gesture — they are NOT a sensitivity design, and nothing here
-// tries to infer gesture intent (no direction heuristics, no velocity classification, no momentum
-// detection). Retuning them is a separate, specced piece of work.
+//   rate  ← rate·(1 − 1/τ) + notchesThisFrame/τ            (a one-pole window, τ frames wide)
+//   drive  = escapeGain · F*(1, qb0) · rate
+//
+// where F* is the bar for the direction being pushed (F*_in opening, F*_out shutting).
+//
+// WHY A WINDOW. The first version handed the whole frame's notches to the well as a ONE-FRAME
+// impulse. A one-frame impulse is an integral, so what actually decided commitment was the notch
+// RATE — and with the drive gone by the next frame, the barrier only ever saw the instantaneous
+// peak. The measured consequence was a cliff no lever named: 50 notches delivered at 10/s were
+// worth about ONE notch, because no two of them ever landed in the same frame. The window makes the
+// same quantity explicit and smooth: `rate` IS notches per frame, so τ is literally the rate
+// threshold — a notch every τ frames holds the drive at `escapeGain/τ` bars, and the commit divide
+// falls exactly where that crosses 1.
+//
+// ONE UNIT OF `escapeGain·rate` MEANS "exactly enough to escape a NOMINAL parent", which is why
+// the escape bars are closed-form in well.ts: the input mapping is expressed against the physics
+// instead of being re-tuned every time the physics moves.
+//
+// TWO THINGS ABOUT THE REFERENCE BAR, both load-bearing:
+//
+//   THE NOMINAL BARRIER `qb0`, not the live qb_eff. Scaling by qb_eff would make the drive shrink
+//   and grow in exact lockstep with the barrier it is trying to clear, so the apparent-size ease
+//   and the room veto would cancel themselves out and neither lever would do anything at all.
+//
+//   W = 1, not the live W. The bar is F*(1, qb0) — the well's SHAPE at unit stiffness — so
+//   `wellDepth` scales the barrier without also scaling the push. Scaling both (the first version)
+//   made the lever worse than inert: an impulse's velocity grew linearly in W while the velocity
+//   needed to clear the crest grows as √W, so a DEEPER well was measurably EASIER to escape —
+//   sign-inverted against its own label. Against a fixed bar, W is what the label says.
+//
+// NOTHING HERE INFERS GESTURE INTENT. No direction heuristics, no velocity classification, no
+// momentum detection: the window is a first-order low-pass on a notch count, and every constant it
+// is denominated in is a lever. The defaults below are an HONEST OPERATING POINT — derived so that
+// one notch peeks, three quick notches commit and idle scrolling does nothing — and deliberately
+// not a feel design. The user's levers write the real numbers.
 
 /** Everything a lever panel is allowed to turn. Pure numbers — no callbacks, no state. */
 export interface DisclosureLevers {
@@ -56,11 +77,18 @@ export interface DisclosureLevers {
   apparentEase: number
   /** How hard a crowded neighbourhood resists further opening. 0 ⇒ no veto (the default). */
   roomVeto: number
-  /** Drive per unit of accumulated wheel delta, in multiples of the escape bar. */
+  /**
+   * How many frames of scrolling the drive window remembers (τ). THE RATE THRESHOLD: a notch every
+   * τ frames holds the drive at `escapeGain/τ` escape bars, so τ and escapeGain together are the
+   * whole sensitivity of the mode. Below ~4 the window stops being a rate estimate and the
+   * one-frame-impulse cliff comes back.
+   */
+  driveWindowFrames: number
+  /** Drive per notch-per-frame of windowed scrolling, in multiples of the escape bar. */
   escapeGain: number
-  /** Per-EVENT |Δ| cap, so one absurd event (a momentum fling, a driver spike) cannot commit. */
+  /** Per-EVENT notch cap, so one absurd event (a momentum fling, a driver spike) is worth this much. */
   wheelDeltaClamp: number
-  /** Kick added per unit of wheel delta — the expelling charge burst. */
+  /** Kick added per notch — the expelling charge burst. */
   kickGain: number
   /** Kick saturation: chargeMul[parent] never exceeds 1 + kickMax. */
   kickMax: number
@@ -70,6 +98,22 @@ export interface DisclosureLevers {
   deadband: number
 }
 
+/**
+ * THE OPERATING POINT, not a feel design (see the header). Every wheel number is denominated in
+ * NOTCHES, and the four that matter were derived rather than guessed:
+ *
+ *   driveWindowFrames 8  τ. One notch every τ frames holds the drive at escapeGain/τ = 0.9 bars —
+ *                        just under the divide, so "a notch every eighth of a frame-window" is the
+ *                        boundary gesture. The SUSTAINED divide itself is 60/escapeGain ≈ 8.3
+ *                        notches/second, between slow idle scrolling and a deliberate flick.
+ *   escapeGain     7.2   ≡ 0.9 × the escape bar for ONE notch dropped into the window at τ = 8, so
+ *                        a single notch is a visible peek that provably springs shut.
+ *   wheelDeltaClamp  3   NOTCHES per event. The previous 120 was raw deltaY — exactly one notch —
+ *                        so it clamped nothing at all. Three notches is "one deliberate flick", and
+ *                        a 40-notch momentum fling is worth that and no more.
+ *   kickGain         6   per notch, kickMax 19 ⇒ chargeMul ≤ 20. The old 0.004/notch was 12.5x too
+ *                        low to move a −10 charge at all: the expulsion was invisible.
+ */
 export const DISCLOSURE_DEFAULTS: DisclosureLevers = {
   W: WELL_STIFFNESS_DEFAULT,
   qb0: WELL_BARRIER_DEFAULT,
@@ -77,22 +121,35 @@ export const DISCLOSURE_DEFAULTS: DisclosureLevers = {
   qbMin: WELL_BARRIER_MIN,
   apparentEase: 0,
   roomVeto: 0,
-  escapeGain: 0.04,
-  wheelDeltaClamp: 120,
-  kickGain: 0.004,
-  kickMax: 1.5,
+  driveWindowFrames: 8,
+  escapeGain: 7.2,
+  wheelDeltaClamp: 3,
+  kickGain: 6,
+  kickMax: 19,
   kickDecay: 0.92,
   deadband: 0.002,
 }
 
 /** A kick this small is indistinguishable from none, and stops holding an entry live. */
 export const DISCLOSURE_KICK_EPSILON = 0.01
+/**
+ * A drive window this empty is indistinguishable from none — and the PARK GUARANTEE needs it: the
+ * window decays geometrically, so without a floor an entry would report `anyLive` forever. In notches
+ * per frame, i.e. ~7e-4 escape bars at the default gain.
+ */
+export const DISCLOSURE_RATE_EPSILON = 1e-4
 /** A frame longer than this many frame-times still only advances the well this many steps. */
 export const DISCLOSURE_MAX_SUBSTEPS = 4
 /**
- * Un-driven frames that end a gesture (~100ms at 60Hz). This is the ONLY temporal judgement in the
- * module, and it is used for exactly one thing — where `gestureOrigin` is re-anchored, an
- * affordance readout. Nothing about commitment consults it.
+ * Un-driven frames that end a GESTURE (~100ms at 60Hz) — as distinct from `driveWindowFrames`, which
+ * is how long the DRIVE is remembered. Two temporal constants doing two different jobs, and neither
+ * decides commitment:
+ *
+ *   * where `gestureOrigin` is re-anchored — an affordance readout;
+ *   * how long the wheel stays LATCHED to a host (see `gestureHost`), so a ring growing out from under
+ *     the cursor cannot silently redirect the rest of one continuous gesture.
+ *
+ * Commitment is the well's own dynamics against the drive window, and consults neither.
  */
 export const DISCLOSURE_GESTURE_IDLE_FRAMES = 6
 
@@ -113,8 +170,14 @@ export interface DisclosureEntry extends WellState {
   apparent: number
   /** D̂ — last known room budget around this parent, 0..1. */
   room: number
-  /** Signed Σ|Δ| accumulated since the last step. Consumed and zeroed by stepDisclosure. */
+  /** Signed notches accumulated since the last step. Consumed and zeroed by stepDisclosure. */
   pending: number
+  /**
+   * THE DRIVE WINDOW: signed notches per frame, one-pole-filtered over `driveWindowFrames`. This is
+   * what the well is actually pushed by (see the header), and it OUTLIVES the events that fed it —
+   * which is what makes the drive a rate rather than a per-frame impulse.
+   */
+  rate: number
   /** Consecutive steps that consumed no drive — the gesture-boundary clock. */
   idleFrames: number
 }
@@ -149,7 +212,7 @@ export interface DisclosureReader {
 function makeEntry(): DisclosureEntry {
   // A brand-new entry has been idle forever, so the first push records its origin.
   return {
-    q: 0, qDot: 0, kick: 0, gestureOrigin: 0, apparent: 0, room: 1, pending: 0,
+    q: 0, qDot: 0, kick: 0, gestureOrigin: 0, apparent: 0, room: 1, pending: 0, rate: 0,
     idleFrames: DISCLOSURE_GESTURE_IDLE_FRAMES,
   }
 }
@@ -161,14 +224,19 @@ export class Disclosure implements DisclosureReader {
   private readonly committedIdsOut: string[] = []
   private readonly collapsedIds: string[] = []
   private readonly result: { moved: string[]; committed: string[]; collapsed: string[]; anyLive: boolean }
-  /** The NOMINAL escape bars — the fixed reference the wheel drive is denominated in. */
+  /**
+   * The FIXED escape bars — the reference the wheel drive is denominated in, taken at W = 1 so that
+   * `wellDepth` scales the barrier without also scaling the push (see the header).
+   */
   private readonly barIn: number
   private readonly barOut: number
+  /** The host the wheel is still talking to — see `gestureHost`. */
+  private latchId: string | null = null
 
   constructor(levers?: Partial<DisclosureLevers>) {
     this.levers = { ...DISCLOSURE_DEFAULTS, ...levers }
-    this.barIn = escapeBarrierIn(this.levers.W, this.levers.qb0)
-    this.barOut = escapeBarrierOut(this.levers.W, this.levers.qb0)
+    this.barIn = escapeBarrierIn(1, this.levers.qb0)
+    this.barOut = escapeBarrierOut(1, this.levers.qb0)
     this.result = {
       moved: this.movedIds,
       committed: this.committedIdsOut,
@@ -180,11 +248,28 @@ export class Disclosure implements DisclosureReader {
   /** The live levers, read-only — a UI reading the escape bars needs them. */
   get tuning(): Readonly<DisclosureLevers> { return this.levers }
 
-  /** F*_in at the nominal barrier: the unit the wheel drive is denominated in. */
+  /** F*_in at the nominal barrier and W = 1: the unit the wheel drive is denominated in. */
   get nominalBarIn(): number { return this.barIn }
 
   /** F*_out at the nominal barrier — the same unit, for the re-collapse direction. */
   get nominalBarOut(): number { return this.barOut }
+
+  /**
+   * THE GESTURE LATCH — the host the wheel is still talking to, or null when nobody is mid-gesture.
+   *
+   * A ring that is FORMING is the thing the hand is aiming at and the worst thing to aim at: its
+   * seats are growing out of the host's disk, so the pointer sits over a peeking seat that is not a
+   * candidate, and a strict "resolve the target per event" rule silently swallows the rest of the
+   * gesture. Whoever received input inside the last `DISCLOSURE_GESTURE_IDLE_FRAMES` frames keeps
+   * receiving it — the same window `gestureOrigin` is anchored on, so "one gesture" means one thing
+   * in this module.
+   *
+   * Defence in depth, not the primary fix: the wheel's own resolution accepts candidates only
+   * (cpuPicking `accept`), and this catches the frames where even that lands on the wrong body.
+   */
+  gestureHost(): string | null {
+    return this.latchId
+  }
 
   get size(): number { return this.entries.size }
 
@@ -204,9 +289,11 @@ export class Disclosure implements DisclosureReader {
   }
 
   /**
-   * Wheel input for one parent. `absDelta` is a magnitude (the sign lives in `direction`), clamped
-   * per EVENT so a fling cannot commit on its own; several events in one frame still add up, which
-   * is what makes a fast scroll stronger than a slow one without any velocity estimation.
+   * Wheel input for one parent. `absDelta` is a magnitude in NOTCHES (the sign lives in
+   * `direction`), clamped per EVENT so a momentum fling is worth `wheelDeltaClamp` notches rather
+   * than the forty it reports; several events in one frame still add up, which is what makes a fast
+   * scroll stronger than a slow one without any velocity estimation. The clamp is a ceiling on ONE
+   * event, not on the gesture — three clamped events in three frames are worth three clamps.
    */
   injectWheel(id: string, absDelta: number, opts?: WheelInjectOptions): void {
     const magnitude = Math.min(Math.abs(absDelta), this.levers.wheelDeltaClamp)
@@ -218,6 +305,7 @@ export class Disclosure implements DisclosureReader {
     entry.idleFrames = 0
     entry.pending += (opts?.direction ?? 1) * magnitude
     entry.kick = Math.min(this.levers.kickMax, entry.kick + this.levers.kickGain * magnitude)
+    this.latchId = id
   }
 
   /** Update the picture-derived signals for a parent without touching its gesture. */
@@ -238,9 +326,15 @@ export class Disclosure implements DisclosureReader {
     entry.gestureOrigin = clamped
   }
 
-  forget(id: string): void { this.entries.delete(id) }
+  forget(id: string): void {
+    this.entries.delete(id)
+    if (this.latchId === id) this.latchId = null
+  }
 
-  clear(): void { this.entries.clear() }
+  clear(): void {
+    this.entries.clear()
+    this.latchId = null
+  }
 
   /** The effective barrier for a parent right now — qb_eff, for an affordance to draw against. */
   barrierOf(id: string): number {
@@ -262,14 +356,18 @@ export class Disclosure implements DisclosureReader {
    * `dtFrames` is elapsed time in FRAME-TIMES (1 = one 60Hz frame, the default). The well is
    * frame-quantized on purpose — a barrier that moved with the frame rate would be a different
    * product on a 120Hz display — so a long frame is absorbed by taking several substeps rather
-   * than by scaling the step: the pending drive is an accumulated amount of scrolling (an impulse),
-   * so it is SPLIT across the substeps, which advances the well the right number of frames without
-   * inventing input energy that never arrived.
+   * than by scaling the step: the pending notches are SPLIT across the substeps and the drive
+   * window is advanced once per substep, which advances the well the right number of frames at the
+   * right rate without inventing input energy that never arrived.
    */
   stepDisclosure(dtFrames = 1): DisclosureStep {
-    const { W, damping, kickDecay, deadband } = this.levers
+    const { W, damping, kickDecay, deadband, escapeGain } = this.levers
     const c = clampDamping(damping)
     const substeps = Math.max(1, Math.min(DISCLOSURE_MAX_SUBSTEPS, Math.round(dtFrames) || 1))
+    // τ < 1 would make the window a pure impulse again (and τ = 0 a divide by zero), so it is
+    // floored at one frame — "the window remembers this frame only".
+    const tau = Math.max(1, this.levers.driveWindowFrames)
+    const retain = 1 - 1 / tau
     this.movedIds.length = 0
     this.committedIdsOut.length = 0
     this.collapsedIds.length = 0
@@ -280,12 +378,19 @@ export class Disclosure implements DisclosureReader {
       const pending = entry.pending
       entry.pending = 0
       entry.idleFrames = pending === 0 ? entry.idleFrames + 1 : 0
+      // THE LATCH RELEASES with the gesture window — the same clock `gestureOrigin` is anchored on.
+      if (this.latchId === id && entry.idleFrames >= DISCLOSURE_GESTURE_IDLE_FRAMES) this.latchId = null
+      // Notches per frame of this step, so a long frame does not double-count its own input.
+      const injected = pending / substeps
 
-      if (pending !== 0 || entry.qDot !== 0 || (q0 > 0 && q0 < 1)) {
-        // The drive is measured against the NOMINAL bars (see the essay); only the well itself
-        // sees the levered barrier.
-        const drive = this.levers.escapeGain * (pending >= 0 ? this.barIn : this.barOut) * pending / substeps
+      if (injected !== 0 || entry.rate !== 0 || entry.qDot !== 0 || (q0 > 0 && q0 < 1)) {
         for (let s = 0; s < substeps; s++) {
+          // THE DRIVE WINDOW, advanced one frame. `rate` is notches/frame and is what the well is
+          // pushed by; the bar is the FIXED reference for the direction the window is pointing (see
+          // the header), so only the well itself ever sees the levered barrier.
+          entry.rate = entry.rate * retain + injected / tau
+          if (Math.abs(entry.rate) < DISCLOSURE_RATE_EPSILON) entry.rate = 0
+          const drive = escapeGain * (entry.rate >= 0 ? this.barIn : this.barOut) * entry.rate
           // qb_eff is re-read every substep because the room veto is a function of the live q.
           // stepWellRaw, not stepWell: the damping floor was applied once above, and re-clamping
           // per substep would be the same number computed N times.
@@ -307,11 +412,15 @@ export class Disclosure implements DisclosureReader {
         else if (entry.q === 0) this.collapsedIds.push(id)
       }
 
-      const live = entry.pending !== 0 || entry.qDot !== 0 || (entry.q > 0 && entry.q < 1) || entry.kick > 0
+      const live = entry.pending !== 0 || entry.rate !== 0 || entry.qDot !== 0
+        || (entry.q > 0 && entry.q < 1) || entry.kick > 0
       if (live) anyLive = true
       // A parked-at-zero entry IS the absence of an entry. Deleting inside a Map iteration is
       // defined behaviour (the deleted key is simply not revisited).
-      else if (entry.q === 0) this.entries.delete(id)
+      else if (entry.q === 0) {
+        this.entries.delete(id)
+        if (this.latchId === id) this.latchId = null
+      }
     }
 
     this.result.anyLive = anyLive

@@ -65,7 +65,12 @@ export interface AntigravityFrontierState {
 export interface AntigravityGraph {
   /** The whole picture: frontier + every spawned body, with the frontier's aggregate edges. */
   graph: NormalizedGraphData
-  /** Bodies present in the kernel but not displayed — q = 0, size 0, unpickable. */
+  /**
+   * Bodies present in the kernel but not displayed. At EXACTLY q = 0 the size channel writes 0, which
+   * the style resolver draws hidden and the pick mirror therefore never hits — but this set is a
+   * STRUCTURAL statement, not a picking one: the moment a host is peeked its dormant seats have a
+   * small nonzero q and are drawn, hittable bodies again (see mode.ts writeAntigravitySizes).
+   */
   dormantIds: Set<string>
   /** Displayed bodies that HAVE a ring to fan — the legal wheel targets. */
   candidateIds: Set<string>

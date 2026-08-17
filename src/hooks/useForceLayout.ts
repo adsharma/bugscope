@@ -264,6 +264,23 @@ export function diffTunableParams(
 }
 
 /**
+ * FOLD THE CALLER'S TUNABLE DIFF INTO THE LIVE PARAMS, with no kernel involved.
+ *
+ * The pre-build step, and the whole of F8's ordering fix in one function so it can be driven directly
+ * (the hook itself is two effects over this and `startKernelBuild`). `handle.setParams` cannot do this
+ * job: it also calls the kernel's own `setParams`, which REHEATS ALPHA TO 1 — and at this moment there
+ * is no kernel that matters anyway, only the params object the next `init()` is about to read.
+ *
+ * Returns whether anything moved, so a caller can say so in a log.
+ */
+export function foldTunableParams(live: ForceParams, params: Partial<ForceParams> | undefined): boolean {
+  const changed = diffTunableParams(live, params)
+  if (!changed) return false
+  Object.assign(live, changed)
+  return true
+}
+
+/**
  * APPLY THE WARM START to a freshly built kernel.
  *
  * The plan names SOME bodies (survivors and newborns); everything it does not name keeps the
@@ -604,6 +621,11 @@ export function useForceLayout({
   // rebuild the kernel. A consumer passing a fresh arrow every render must not tear down a worker.
   const onReadyRef = useLatest(onReady)
   const createKernelRef = useLatest(createKernel)
+  // The params, mirrored for the BUILD effect (see the folding step inside it). Same ordering
+  // guarantee as the two above: useLatest's write is an effect declared before the build effect, so it
+  // is current by the time a rebuild in this commit runs. It cannot be a dependency of the build
+  // effect — `params` is a fresh literal every render and would rebuild the kernel every render.
+  const paramsRef = useLatest(params)
 
   // One handle object for the component's whole lifetime: the consumer registers a rAF callback
   // that closes over it, and that callback must keep seeing the current kernel after a rebuild.
@@ -614,22 +636,42 @@ export function useForceLayout({
   // twice; the cleanup bumps the build token so the first kernel is disposed and never published.
   // The whole body lives in startKernelBuild (above) so the lifecycle it implements can be proved
   // in a node test without a React renderer.
-  useEffect(() => startKernelBuild(slots, {
-    graphInput,
-    params: liveParams,
-    seed,
-    offeredPlan: seedPlanRef?.current ?? null,
-    backendOverride,
-    createKernel: createKernelRef.current,
-    onAsyncReady: () => onReadyRef.current?.(),
-  }),
-  // The two callback mirrors are refs — stable for the component's lifetime — and are listed only
-  // to satisfy exhaustive-deps. Neither can trigger a rebuild. `backendOverride` genuinely does:
-  // entering or leaving antigravity mode changes which forces exist, which is a new kernel.
-  [graphInput, seed, seedPlanRef, backendOverride, onReadyRef, createKernelRef, slots, liveParams])
+  useEffect(() => {
+    // THE TUNABLE DIFF, FOLDED IN BEFORE THE BUILD — the ordering fix, and the reason this is not
+    // left to the live-tuning effect below.
+    //
+    // A mode toggle changes `params` and `graphInput` in the SAME commit. The build effect used to run
+    // first, so the new kernel `init()`ed from the OLD parameters and the tuning effect then noticed
+    // the difference and called `setParams` — which reheats alpha to a full 1 inside the kernel. The
+    // visible result was that entering antigravity mode, whose seed plan asks for alpha 0.3, always
+    // opened at alpha 1.0: the calm entry the plan describes was overwritten a microtask later. The
+    // same ordering leaked in the other direction on the wasm path, where `setParams` is not
+    // implemented at all — the mode's `charge: -10` simply stayed in the live object on exit.
+    //
+    // Applied by hand rather than through `handle.setParams`, because there IS no kernel yet: this is
+    // the one moment where the live params object is the only thing that matters and touching a kernel
+    // would be touching the one that is about to be disposed. The effect below still owns every change
+    // that arrives WITHOUT a rebuild.
+    foldTunableParams(liveParams, paramsRef.current)
+    return startKernelBuild(slots, {
+      graphInput,
+      params: liveParams,
+      seed,
+      offeredPlan: seedPlanRef?.current ?? null,
+      backendOverride,
+      createKernel: createKernelRef.current,
+      onAsyncReady: () => onReadyRef.current?.(),
+    })
+  },
+  // The three ref mirrors are stable for the component's lifetime and are listed only to satisfy
+  // exhaustive-deps. None can trigger a rebuild. `backendOverride` genuinely does: entering or
+  // leaving antigravity mode changes which forces exist, which is a new kernel.
+  [graphInput, seed, seedPlanRef, backendOverride, onReadyRef, createKernelRef, paramsRef, slots, liveParams])
 
-  // Live param tuning. Field-wise comparison so a fresh `params` literal each render does not
-  // reheat the sim; only a value that really moved calls setParams (which re-warms alpha to 1).
+  // Live param tuning, for every change that arrives WITHOUT a rebuild. Field-wise comparison so a
+  // fresh `params` literal each render does not reheat the sim; only a value that really moved calls
+  // setParams (which re-warms alpha to 1). On a rebuild commit the diff above has already been folded
+  // in, so this finds nothing and the plan's alpha survives.
   // The diff is `diffTunableParams` — pure, and the place the "absent key means DEFAULT, not
   // unchanged" rule is stated and tested (it is what un-does an antigravity mode exit).
   useEffect(() => {

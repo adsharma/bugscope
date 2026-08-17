@@ -29,7 +29,6 @@ import {
   apparentOf,
   assertModeExclusive,
   createWheelInbox,
-  rawWheelUnits,
   ringDisplacement,
   roomOf,
   shouldPreventDoubleClick,
@@ -100,7 +99,9 @@ import { TouchCaptor } from '../input/touchCaptor.ts'
 import { InteractionDispatcher } from '../input/interactionDispatcher.ts'
 import type { SigmaBaseEventPayload } from '../input/interactionDispatcher.ts'
 import { PickCache } from '../input/pickCache.ts'
-import type { ContainerLike } from '../input/captorUtils.ts'
+import { wheelNotches, wheelNotchesSigned } from '../input/captorUtils.ts'
+import type { ContainerLike, WheelDeltaLike } from '../input/captorUtils.ts'
+import { DISCLOSURE_DEFAULTS } from '../lib/antigravity/disclosure.ts'
 
 // What lives in the graph itself: structure and position. Node styling is resolved per frame by
 // the StyleResolver (src/render/styleResolver.ts) instead, so label/color/size/highlight changes
@@ -1112,7 +1113,13 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
             ag.rooms.set(id, snapshot)
           }
           const moved = ringDisplacement(snapshot, positions, indexOf)
-          room = roomOf(moved.sum, moved.count, view.collideRadius * orbit.hostS)
+          // THE SNAPSHOT'S AGE IS AN INPUT (mode.ts roomOf). On the frame the snapshot is taken the
+          // ring has provably not moved, and reporting that as "no room" pinned the barrier at its max
+          // clamp from frame zero of every gesture — a veto that could only ever be hostile. The age is
+          // counted in DRIVEN frames, which is what makes it "how long has this gesture had to make
+          // room", and it is bumped after the read so the first frame reads 0.
+          room = roomOf(moved.sum, moved.count, view.collideRadius * orbit.hostS, snapshot.frames)
+          snapshot.frames += 1
         }
         ag.disclosure.setSignals(id, { apparent, room })
       }
@@ -1685,6 +1692,23 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // the swap after it.
     prevBundleRef.current = { graph, nodesById, attrsById, getNodeSize, links: graphData.links }
     prevPictureKeyRef.current = pictureKey
+    // ENTERING THE MODE — including the mount that lands straight in it (`prevKey` null), which is
+    // reachable by leaving the mode for the schema view and coming back: GraphView is keyed on the view
+    // mode, so that is a fresh mount whose very first picture is an in-mode one.
+    //
+    // ABOVE THE EARLY RETURN, and that is the fix rather than an accident of layout. StrictMode
+    // re-invokes this effect on the same commit, and a REMOUNT that lands in the mode arrives with
+    // `prev.graph === graph` — so the entry flags were never set and the seed effect took its ordinary
+    // branch instead: INITIAL_BBOX_PADDING (2x the extent) and no entry zoom, i.e. a remount into the
+    // mode opened at a different frame and a different camera from a toggle into it. Both writes are
+    // idempotent, which is what makes hoisting them safe on the paths that do continue.
+    const enteringAntigravity = !!antigravity && (!prevKey || prevKey.regime !== 'antigravity')
+    if (enteringAntigravity) {
+      antigravityEntryRef.current = true
+      // A fit armed by whatever swap happened before the toggle would otherwise be consumed by the
+      // mode's own first settle — the exact camera move directive 1 forbids, arriving late.
+      fitPendingRef.current = false
+    }
     // `prev.graph === graph` means nothing structural happened and there is nothing to transition
     // between.
     if (prev && prev.graph === graph) return
@@ -1754,23 +1778,10 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       antigravityRef.current, antigravity ?? null, kernelIds, wheelInboxRef.current,
     )
     antigravityRef.current = nextAntigravity
-    // ENTERING THE MODE — including the mount that lands straight in it (`prevKey` null), which is
-    // reachable by leaving the mode for the schema view and coming back: GraphView is keyed on the view
-    // mode, so that is a fresh mount whose very first picture is an in-mode one.
-    const enteringAntigravity = !!antigravity && (!prevKey || prevKey.regime !== 'antigravity')
-    if (enteringAntigravity) {
-      antigravityEntryRef.current = true
-      // A fit armed by whatever swap happened before the toggle would otherwise be consumed by the
-      // mode's own first settle — the exact camera move directive 1 forbids, arriving late.
-      fitPendingRef.current = false
-    }
+    // `published` is armed by syncAntigravityState itself now (mode.ts ActiveAntigravity.published):
+    // the same call produces the state and the arrays these params carry, so re-stating it here was one
+    // more line a second call site could forget.
     const antigravityPlanParams = antigravityParams(nextAntigravity)
-    if (nextAntigravity) {
-      nextAntigravity.published = {
-        collideMul: nextAntigravity.field.collideMul,
-        chargeMul: nextAntigravity.field.chargeMul,
-      }
-    }
 
     // The first picture of this mount: nothing to inherit from, so the kernel keeps its own cold
     // Halton start and the frame is seeded outright.
@@ -2091,10 +2102,17 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       // The camera, set (not animated — directive 2). See mode.ts ANTIGRAVITY_DEFAULT_ZOOM for what
       // the number means; the renderer does not exist yet on a mount, so the construction effect
       // finishes the job in that one case.
+      //
+      // THE WHOLE STATE, NOT JUST THE RATIO — because a ratio-only write leaves the camera's x/y/angle
+      // wherever the ladder was panned to, and the frame that was just pinned is centred on the mode's
+      // own extent. The two disagree, so the mode opened looking at empty stage as often as not. (0.5,
+      // 0.5) is the camera's own neutral centre (render/camera.ts) and 0 the neutral angle: RECENTRE IS
+      // THE DEFAULT. Keeping the pan across the toggle is a defensible other answer and would be a
+      // lever ("keepPan") — not built, deliberately, until someone asks for it.
       const zoom = antigravityRef.current?.view.zoom
       if (zoom !== undefined) {
         const camera = rendererRef.current?.getCamera()
-        if (camera) camera.setState({ ratio: zoom })
+        if (camera) camera.setState({ x: 0.5, y: 0.5, angle: 0, ratio: zoom })
         else pendingEntryZoomRef.current = zoom
       }
     } else if (!preserveFrame) {
@@ -2309,10 +2327,11 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // The seed effect ran first and already computed the frame for this graph; pin it now.
     // REQUIRED, not an optimisation: `render()` with no pinned frame draws nothing at all.
     if (customBBoxRef.current) renderer.setViewFrame(customBBoxRef.current)
-    // …and the entry zoom the seed effect could not apply, for the same reason: on a mount that lands
-    // straight in antigravity mode there was no camera yet. Set, not animated (directive 2).
+    // …and the entry camera the seed effect could not apply, for the same reason: on a mount that lands
+    // straight in antigravity mode there was no camera yet. Set, not animated (directive 2), and the
+    // WHOLE state — the same recentre the seed effect's own site makes, for the same reason.
     if (pendingEntryZoomRef.current !== null) {
-      camera.setState({ ratio: pendingEntryZoomRef.current })
+      camera.setState({ x: 0.5, y: 0.5, angle: 0, ratio: pendingEntryZoomRef.current })
       pendingEntryZoomRef.current = null
     }
 
@@ -2359,20 +2378,42 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // the loop. It resolves nothing, steps nothing and reads no positions (that is the frame's job,
     // see stepAntigravity).
     const onAntigravityWheel = (node: string | null, payload: SigmaBaseEventPayload): void => {
-      const view = latestPropsRef.current.antigravity
-      const original = payload.event.original as { ctrlKey?: boolean; metaKey?: boolean }
+      // THE LIVE STATE'S OWN VIEW, not the props mirror. `latestPropsRef` is written from an effect, so
+      // for one commit it can name a view the physics has not been rebuilt for — and this handler reads
+      // `candidateIds` (whose picture the wheel is aimed at) and the physics' clamp in the same breath.
+      // `antigravityRef` is written from the swap's LAYOUT effect, i.e. it and the disclosure it points
+      // at are always the same generation.
+      const ag = antigravityRef.current
+      const view = ag?.view ?? null
+      const original = payload.event.original as WheelDeltaLike & { ctrlKey?: boolean; metaKey?: boolean }
       const cameraModifier = Boolean(original.ctrlKey || original.metaKey)
-      const delta = (payload.event as { delta?: number }).delta ?? 0
-      // A wheel that missed every disk still means something: the nearest node within
-      // `wheelStageSlop` px takes it (ring seats are small and the gaps between them are not, so
-      // requiring a hit would make disclosure a marksmanship test). An EDGE is not a disclosure
-      // target either, so it resolves the same way — the frontier's aggregate edges are drawn right
-      // between the very nodes a wheel there is aimed at. Resolved ONLY when the disposition could
-      // use it: the fallback is a scan, and the camera cases must not pay for it.
+      // NOTCHES, from the ORIGINAL event — see input/captorUtils wheelNotches. The captor's own
+      // `payload.event.delta` is deltaMode-blind by design (a fork parity pin), which spread the drive
+      // one device hands the wells over a factor of ~40 against another's.
+      const notches = wheelNotches(original)
       let target: string | null = null
-      if (view && !cameraModifier && delta) {
-        const hit = node ?? pickCache.nearestNodeWithin(payload.event.x, payload.event.y, view.wheelStageSlop)
-        if (hit && view.candidateIds.has(hit)) target = hit
+      if (view && !cameraModifier && notches > 0) {
+        const accept = (id: string) => view.candidateIds.has(id)
+        // 1. THE GESTURE LATCH first (disclosure.gestureHost): a host that received input inside the
+        //    last few frames keeps the wheel, whatever is under the pointer now. A ring that is FORMING
+        //    grows seats out from under the cursor, so the pick legitimately changes mid-gesture.
+        const latched = ag?.disclosure.gestureHost() ?? null
+        if (latched !== null && accept(latched)) target = latched
+        // 2. A DIRECT HIT, if it is a candidate — and if it is NOT, fall through rather than go inert.
+        //    That fall-through is the fix: aiming at a peeking seat (drawn, pickable, not a wheel
+        //    target) used to swallow the rest of the gesture silently.
+        else if (node !== null && accept(node)) target = node
+        // 3. THE NEAREST CANDIDATE within `wheelStageSlop` px. The filter goes INTO the search, not
+        //    onto its answer: ring seats are small and the gaps between them are not, so requiring a
+        //    hit would make disclosure a marksmanship test — and picking the nearest body and then
+        //    rejecting it is the same as having no fallback at all. An EDGE is not a disclosure target
+        //    either, so it arrives here too (the frontier's aggregate edges are drawn right between
+        //    the very nodes a wheel there is aimed at).
+        else {
+          target = pickCache.nearestNodeWithin(
+            payload.event.x, payload.event.y, view.wheelStageSlop, accept,
+          )
+        }
       }
       const disposition = wheelDisposition({
         inMode: Boolean(view),
@@ -2384,10 +2425,12 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       if (target === null) return                        // 'inert' — claimed, and deliberately idle
       wheelInbox.post(
         target,
-        rawWheelUnits(delta),
-        wheelDirection(delta),
+        notches,
+        wheelDirection(wheelNotchesSigned(original)),
         // The clamp is the physics' own lever, read live so a lever change takes effect immediately.
-        antigravityRef.current?.disclosure.tuning.wheelDeltaClamp ?? Infinity,
+        // The fallback is the module's own default, never Infinity: an unclamped post is a fling that
+        // commits, which is precisely what the lever exists to prevent.
+        ag?.disclosure.tuning.wheelDeltaClamp ?? DISCLOSURE_DEFAULTS.wheelDeltaClamp,
       )
       wakeLoopRef.current()
     }

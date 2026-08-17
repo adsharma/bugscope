@@ -5,7 +5,7 @@ import { normalizeGraphData } from '../../graph/normalize.ts'
 import { buildClusteredGraphFixture } from '../../fixtures/graphFixtures.ts'
 import { buildIndex } from '../sage/force/core/graph.ts'
 import { toForceGraphInput } from '../forceSeam.ts'
-import { WHEEL_DELTA_Y_FACTOR } from '../../render/settings.ts'
+import { wheelNotches, wheelNotchesSigned } from '../../input/captorUtils.ts'
 import { buildAntigravityGraph } from './graph.ts'
 import { buildParentOrbit, minRingForOrbit, ORBIT_PAD_DEFAULT, type ParentOrbit } from './orbit.ts'
 import { buildAntigravityField, createAntigravityField } from './field.ts'
@@ -14,12 +14,12 @@ import {
   ANTIGRAVITY_DEFAULT_ZOOM,
   ANTIGRAVITY_LAYOUT_PARAMS,
   ANTIGRAVITY_LEVER_DEFAULTS,
+  ANTIGRAVITY_ROOM_WINDOW_FRAMES,
   antigravityParams,
   apparentOf,
   assertModeExclusive,
   createWheelInbox,
   effectiveRing,
-  rawWheelUnits,
   ringDisplacement,
   roomOf,
   shouldPreventDoubleClick,
@@ -69,19 +69,19 @@ describe('effectiveRing — the global ring floor', () => {
   })
 })
 
-describe('the wheel unit conversion', () => {
-  it('undoes the captor normalization, back to raw deltaY units', () => {
-    // One ordinary notch: deltaY 100 -> the captor's own delta -> back to 100.
-    expect(rawWheelUnits(100 * WHEEL_DELTA_Y_FACTOR)).toBeCloseTo(100, 9)
-    // Which is the unit disclosure.ts's clamp is denominated in: one notch is under one clamp.
-    expect(rawWheelUnits(100 * WHEEL_DELTA_Y_FACTOR)).toBeLessThan(DISCLOSURE_DEFAULTS.wheelDeltaClamp)
-  })
-
-  it('is unsigned; the direction is the captor\'s own zoom-in convention', () => {
-    expect(rawWheelUnits(-5)).toBeGreaterThan(0)
-    // delta > 0 is the captor's zoom-IN direction (mouseCaptor picks 1/zoomingRatio for it).
+describe('the wheel direction', () => {
+  it('is the captor\'s own zoom-in convention, whatever unit it is handed', () => {
+    // delta > 0 is the captor's zoom-IN direction (mouseCaptor picks 1/zoomingRatio for it), which is
+    // also the sign `wheelNotchesSigned` produces — see input/captorUtils.ts.
     expect(wheelDirection(1)).toBe(1)
     expect(wheelDirection(-1)).toBe(-1)
+    expect(wheelDirection(wheelNotchesSigned({ deltaY: -120, deltaMode: 0 }))).toBe(1)
+    expect(wheelDirection(wheelNotchesSigned({ deltaY: 120, deltaMode: 0 }))).toBe(-1)
+  })
+
+  it('measures one deliberate notch as UNDER the per-event clamp, and a fling as over it', () => {
+    expect(wheelNotches({ deltaY: -120, deltaMode: 0 })).toBeLessThan(DISCLOSURE_DEFAULTS.wheelDeltaClamp)
+    expect(wheelNotches({ deltaY: -4800, deltaMode: 0 })).toBeGreaterThan(DISCLOSURE_DEFAULTS.wheelDeltaClamp)
   })
 })
 
@@ -142,50 +142,57 @@ describe('WheelInbox — record-and-wake for the wheel', () => {
     return { inbox, log }
   }
 
+  // Magnitudes are NOTCHES now (one mouse detent = 1), and the clamp is the module's own default of 3
+  // — so these rows read as gestures rather than as raw deltaY arithmetic.
+  const CLAMP = DISCLOSURE_DEFAULTS.wheelDeltaClamp
+
   it('starts empty and empties on drain — the frame\'s park veto reads this', () => {
     const inbox = createWheelInbox()
     expect(inbox.isEmpty()).toBe(true)
-    inbox.post('a', 50, 1, 120)
+    inbox.post('a', 1, 1, CLAMP)
     expect(inbox.isEmpty()).toBe(false)
-    inbox.drain(120, () => {})
+    inbox.drain(CLAMP, () => {})
     expect(inbox.isEmpty()).toBe(true)
   })
 
   it('CLAMPS PER EVENT but lets several events in one frame add up', () => {
-    // The distinction the whole class exists for: one absurd fling cannot commit…
-    expect(drainLog(120, [['a', 5000, 1]]).log).toEqual([['a', 120, 1]])
+    // The distinction the whole class exists for: a 40-notch momentum fling is worth one clamp…
+    expect(drainLog(CLAMP, [['a', 40, 1]]).log).toEqual([['a', CLAMP, 1]])
     // …while three ordinary notches in one frame are worth three notches.
-    expect(drainLog(120, [['a', 100, 1], ['a', 100, 1], ['a', 100, 1]]).log)
-      .toEqual([['a', 120, 1], ['a', 120, 1], ['a', 60, 1]])   // 300 total, chunked at the clamp
+    expect(drainLog(CLAMP, [['a', 1, 1], ['a', 1, 1], ['a', 1, 1]]).log)
+      .toEqual([['a', CLAMP, 1]])                            // 3 total, exactly one chunk
+    // …and a coarse-wheel gesture over one clamp is chunked, reproducing the per-event sequence.
+    expect(drainLog(CLAMP, [['a', 2.5, 1], ['a', 2.5, 1], ['a', 2.5, 1]]).log)
+      .toEqual([['a', 3, 1], ['a', 3, 1], ['a', 1.5, 1]])    // 7.5 total, chunked at the clamp
   })
 
   it('nets a mid-frame reversal, and keeps hosts apart', () => {
-    expect(drainLog(120, [['a', 100, 1], ['a', 40, -1]]).log).toEqual([['a', 60, 1]])
-    const { log } = drainLog(120, [['a', 30, 1], ['b', 30, -1]])
-    expect(log).toEqual([['a', 30, 1], ['b', 30, -1]])
+    expect(drainLog(CLAMP, [['a', 2, 1], ['a', 0.5, -1]]).log).toEqual([['a', 1.5, 1]])
+    const { log } = drainLog(CLAMP, [['a', 1, 1], ['b', 1, -1]])
+    expect(log).toEqual([['a', 1, 1], ['b', 1, -1]])
   })
 
   it('drops a zero (or negative) magnitude rather than creating an entry', () => {
     const inbox = createWheelInbox()
-    inbox.post('a', 0, 1, 120)
+    inbox.post('a', 0, 1, CLAMP)
     expect(inbox.isEmpty()).toBe(true)
   })
 
   it('rejects everything at a zero clamp, and cannot spin if one reaches the drain', () => {
     // post() clamps too, so a zero clamp is "no input allowed" rather than a divide-by-zero.
-    expect(drainLog(0, [['a', 90, 1]]).log).toEqual([])
+    expect(drainLog(0, [['a', 2, 1]]).log).toEqual([])
     // …and a clamp that changed between the post and the drain still terminates, in one chunk.
     const inbox = createWheelInbox()
-    inbox.post('a', 90, 1, 120)
+    inbox.post('a', 2, 1, CLAMP)
     const log: Array<[string, number]> = []
     inbox.drain(0, (id, magnitude) => log.push([id, magnitude]))
-    expect(log).toEqual([['a', 90]])
+    expect(log).toEqual([['a', 2]])
   })
 
   it('names the hosts it holds, for the frame\'s per-host signal work', () => {
     const inbox = createWheelInbox()
-    inbox.post('a', 10, 1, 120)
-    inbox.post('b', 10, 1, 120)
+    inbox.post('a', 1, 1, CLAMP)
+    inbox.post('b', 1, 1, CLAMP)
     expect([...inbox.ids()]).toEqual(['a', 'b'])
     inbox.clear()
     expect([...inbox.ids()]).toEqual([])
@@ -211,13 +218,27 @@ describe('writeAntigravitySizes — the style resolver\'s size channel', () => {
     expect(out.get('p')).toBeCloseTo(10 * orbit.hostS, 4)  // the host, fully packed (f32 channel)
   })
 
-  it('draws a dormant seat at 0 — hidden, and therefore unpickable', () => {
+  it('draws a seat at EXACTLY q=0 at size 0 — hidden, and therefore unpickable', () => {
     const out = writeAntigravitySizes(
       { orbits: [orbit], field: fieldAt(0), indexOf, collideRadius: 10 },
       new Map(),
     )
     expect(out.get('c0')).toBe(0)
     expect(out.get('p')).toBeCloseTo(10, 9)                // …and its host is back to one unit disk
+  })
+
+  // THE CLAIM THE OLD DOC MADE AND THE CODE DOES NOT: "q = 0 ⇒ unpickable" is only true AT zero. A
+  // peeking seat — the ~8 frames a sub-threshold push lasts — is drawn at a small nonzero size and is
+  // a perfectly legal pick, which is exactly why the wheel has to filter for CANDIDACY and why the
+  // gesture latches. Pinned so the honest version cannot quietly regress to the flattering one.
+  it('draws a PEEKING seat at a small NONZERO size — pickable, and not a wheel target', () => {
+    const out = writeAntigravitySizes(
+      { orbits: [orbit], field: fieldAt(0.08), indexOf, collideRadius: 10 },
+      new Map(),
+    )
+    const seat = out.get('c0')!
+    expect(seat).toBeGreaterThan(0)
+    expect(seat).toBeLessThan(10)
   })
 
   it('leaves everything no orbit names ALONE, so the plateau answer still applies', () => {
@@ -260,6 +281,20 @@ describe('the two picture signals', () => {
     expect(roomOf(5, 3, 0)).toBe(1)
   })
 
+  // THE FIX FOR A ONE-WAY VETO. A snapshot taken this frame has measured nothing, and answering 0 there
+  // pinned the effective barrier at its max clamp from frame zero of EVERY gesture — so `roomVeto`'s
+  // documented "plenty of room ⇒ no penalty" case was unreachable and the lever could only ever punish.
+  it('D̂ is "plenty" until the snapshot has aged past the gesture window', () => {
+    expect(ANTIGRAVITY_ROOM_WINDOW_FRAMES).toBeGreaterThan(0)
+    for (let age = 0; age < ANTIGRAVITY_ROOM_WINDOW_FRAMES; age++) {
+      expect(roomOf(0, 3, 10, age)).toBe(1)                     // no answer yet, NOT "no room"
+    }
+    // …and past it the real shortfall applies, in both directions.
+    expect(roomOf(0, 3, 10, ANTIGRAVITY_ROOM_WINDOW_FRAMES)).toBe(0)
+    expect(roomOf(15, 3, 10, ANTIGRAVITY_ROOM_WINDOW_FRAMES)).toBeCloseTo(0.5, 9)
+    expect(roomOf(100, 3, 10, ANTIGRAVITY_ROOM_WINDOW_FRAMES)).toBe(1)
+  })
+
   it('snapshots a ring and measures how far it travelled', () => {
     const orbit = ringOf([1, 1], 'p')
     const ids = ['c0', 'c1', 'p']
@@ -267,6 +302,7 @@ describe('the two picture signals', () => {
     const before = new Float32Array([0, 0, 10, 0, 5, 5])
     const snapshot = snapshotRing(orbit, before, indexOf)
     expect(snapshot.ids).toEqual(['c0', 'c1'])                  // seats only — never the host
+    expect(snapshot.frames).toBe(0)                             // …and it has measured nothing yet
     expect(ringDisplacement(snapshot, before, indexOf)).toEqual({ sum: 0, count: 2 })
     const after = new Float32Array([3, 4, 10, 0, 5, 5])         // c0 moved 5
     expect(ringDisplacement(snapshot, after, indexOf)).toEqual({ sum: 5, count: 2 })
@@ -315,6 +351,7 @@ describe('the levers', () => {
       wheelDeltaClamp: 200,
       kickMax: 3,
       kickDecay: 0.95,
+      driveWindowFrames: 5,
     })
     expect(turned).toEqual({
       W: 2,
@@ -323,6 +360,7 @@ describe('the levers', () => {
       qbMin: 0.1,
       apparentEase: 0.5,
       roomVeto: 0.25,
+      driveWindowFrames: 5,
       escapeGain: 0.12,
       wheelDeltaClamp: 200,
       kickGain: 0.02,
@@ -330,6 +368,26 @@ describe('the levers', () => {
       kickDecay: 0.95,
       deadband: 0.01,
     })
+  })
+
+  // THE OPERATING POINT, asserted where a future retune has to walk past it. These are not feel
+  // choices: they are the values at which one notch peeks, three quick notches commit and slow idle
+  // scrolling does nothing (pinned as trajectories in disclosure.test.ts). What is pinned here is the
+  // UNIT — everything is notches, so the numbers mean the same thing on every device.
+  it('denominate the wheel in NOTCHES, at the derived operating point', () => {
+    expect(ANTIGRAVITY_LEVER_DEFAULTS.driveWindowFrames).toBe(8)
+    expect(ANTIGRAVITY_LEVER_DEFAULTS.escapeGain).toBe(7.2)
+    // escapeGain ≡ 0.9 bars for ONE notch dropped into a τ-frame window.
+    expect(ANTIGRAVITY_LEVER_DEFAULTS.escapeGain / ANTIGRAVITY_LEVER_DEFAULTS.driveWindowFrames)
+      .toBeCloseTo(0.9, 12)
+    // The sustained commit divide, in notches per SECOND at 60Hz: ~8.3/s.
+    expect(60 / ANTIGRAVITY_LEVER_DEFAULTS.escapeGain).toBeCloseTo(8.333, 3)
+    // A clamp of a few notches actually clamps; the old 120 was raw deltaY, i.e. exactly one notch.
+    expect(ANTIGRAVITY_LEVER_DEFAULTS.wheelDeltaClamp).toBe(3)
+    expect(ANTIGRAVITY_LEVER_DEFAULTS.wheelDeltaClamp).toBeGreaterThan(1)
+    // chargeMul saturates at 1 + kickMax = 20x, and one notch alone is a visible expulsion.
+    expect(ANTIGRAVITY_LEVER_DEFAULTS.kickGain).toBe(6)
+    expect(1 + ANTIGRAVITY_LEVER_DEFAULTS.kickMax).toBe(20)
   })
 
   it('open the mode at a still frame and a slightly-out zoom (the calibration directives)', () => {
@@ -384,6 +442,20 @@ describe('syncAntigravityState — the state that outlives a swap', () => {
     expect(state!.field.count).toBe(kernelIds.length)
     expect(state!.field.collideMul.length).toBeGreaterThanOrEqual(kernelIds.length)
     expect(state!.field.radial.ring).toBeCloseTo(view.ring, 12)
+  })
+
+  // The grow guard is armed HERE, not by the caller. It used to be left null and re-armed by hand in
+  // GraphView on the one path that happened to remember; a null silently disables the guard.
+  it('arms `published` with the very arrays antigravityParams hands the kernel', () => {
+    const { view, kernelIds } = buildView(new Set())
+    const state = syncAntigravityState(null, view, kernelIds)!
+    const params = antigravityParams(state)
+    expect(state.published).not.toBeNull()
+    expect(state.published!.collideMul).toBe(params.collideMul)
+    expect(state.published!.chargeMul).toBe(params.chargeMul)
+    // …and the SECOND state (the levers path, no swap) is armed too.
+    const again = syncAntigravityState(state, buildView(new Set()).view, kernelIds)!
+    expect(again.published!.collideMul).toBe(again.field.collideMul)
   })
 
   it('carries q across a graph rebuild — a gesture survives the swap it caused', () => {

@@ -43,32 +43,58 @@ export interface LeverHandle {
 }
 
 /** Every lever's schema default, computed once: the bottom layer of the merge. */
-const LEVER_DEFAULTS: LeverValues = defaultsOf(ALL_LEVER_SCHEMA)
+export const LEVER_DEFAULTS: LeverValues = defaultsOf(ALL_LEVER_SCHEMA)
+
+/**
+ * THE COMPOSITION RULE, as a pure function: schema default → context preset → the user's moves.
+ *
+ * Exported (and tested) because it IS the "displayed == effective" guarantee, and a hook body is not
+ * something this repo can put a test on.
+ */
+export function effectiveLevers(
+  simPreset: Partial<ForceLeverValues>,
+  overrides: Partial<LeverValues>,
+): LeverValues {
+  return { ...LEVER_DEFAULTS, ...simPreset, ...overrides }
+}
+
+/**
+ * The moved sim-channel levers in `ForceParams` shape, ready to merge OVER the context preset.
+ *
+ * ONE SPECIAL CASE, and it is the whole reason this is a function rather than a loop inline: a
+ * `collideRadius` of 0 is the slider's way of saying "collision OFF", and the kernel spells that as the
+ * key being ABSENT rather than zero (useForceLayout diffTunableParams) — sending the 0 would run
+ * applyCollision at radius 0 for every picture from then on.
+ *
+ * SO IT IS SENT AS AN EXPLICIT `undefined`, NOT DROPPED. Dropping it made the lever a one-way trip: the
+ * preset underneath (10, in antigravity mode) then won the merge, so dragging the slider to 0 in-mode
+ * left the kernel colliding at 10 while the panel read 0 — the exact DISPLAYED == EFFECTIVE break the
+ * panel exists to prevent. An explicit undefined overrides the preset in the spread AND is precisely
+ * what `diffTunableParams` resets the key to.
+ */
+export function simParamsOf(overrides: Partial<LeverValues>): Partial<ForceParams> {
+  const out: Partial<ForceParams> = {}
+  for (const key of SIM_LEVER_KEYS) {
+    const value = overrides[key]
+    if (typeof value !== 'number') continue
+    if (key === 'collideRadius' && value === 0) { out[key] = undefined; continue }
+    out[key] = value
+  }
+  return out
+}
 
 export function useLevers(simPreset: Partial<ForceLeverValues>): LeverHandle {
   const [overrides, setOverrides] = useState<Partial<LeverValues>>({})
 
   const levers = useMemo<LeverValues>(() => (
-    { ...LEVER_DEFAULTS, ...simPreset, ...overrides }
+    effectiveLevers(simPreset, overrides)
   ), [simPreset, overrides])
 
   const setLever = useCallback((key: keyof LeverValues, value: LeverValue) => {
     setOverrides(prev => ({ ...prev, [key]: value }))
   }, [])
 
-  const simParams = useMemo<Partial<ForceParams>>(() => {
-    const out: Partial<ForceParams> = {}
-    for (const key of SIM_LEVER_KEYS) {
-      const value = overrides[key]
-      if (typeof value !== 'number') continue
-      // `collideRadius: 0` is the slider's way of saying "collision off", and the kernel spells that
-      // as the key being ABSENT rather than zero (hooks/useForceLayout.ts diffTunableParams). Sending
-      // the 0 would instead run applyCollision at radius 0 for every picture from then on.
-      if (key === 'collideRadius' && value === 0) continue
-      out[key] = value
-    }
-    return out
-  }, [overrides])
+  const simParams = useMemo<Partial<ForceParams>>(() => simParamsOf(overrides), [overrides])
 
   return { levers, setLever, simParams }
 }

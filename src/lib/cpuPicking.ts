@@ -131,6 +131,17 @@ export function pickNodeAt(args: PickNodeArgs): string | null {
 export interface NearestNodeArgs extends PickNodeArgs {
   /** How far OUTSIDE a node's drawn disk still counts, in viewport px. <= 0 ⇒ nothing ever does. */
   slopPx: number
+  /**
+   * OPTIONAL CANDIDACY FILTER, applied INSIDE the scan.
+   *
+   * Filtering the winner afterwards is not the same search: the nearest body is very often not an
+   * eligible one (antigravity's wheel over a forming ring sits on peeking seats, which are drawn,
+   * pickable and NOT wheel targets), and rejecting it after the fact turns the whole gesture inert
+   * instead of finding the eligible body a few px further out. The predicate is called at most once
+   * per live node, on a query that runs at most once per wheel EVENT — a Set membership test at this
+   * app's scale, not a frame cost.
+   */
+  accept?: (id: string) => boolean
 }
 
 /**
@@ -148,7 +159,7 @@ export interface NearestNodeArgs extends PickNodeArgs {
  * a second, looser answer to a question that already has exactly one.
  */
 export function nearestNodeAt(args: NearestNodeArgs): string | null {
-  const { px, py, positions, ids, sizes, affine, ratio, slopPx } = args
+  const { px, py, positions, ids, sizes, affine, ratio, slopPx, accept } = args
   if (!(slopPx > 0)) return null
   const n = args.count ?? ids.length
   const sizeRatio = sizeRatioOf(ratio)
@@ -162,7 +173,9 @@ export function nearestNodeAt(args: NearestNodeArgs): string | null {
     const dx = positions[2 * i] * k + tx - px
     const dy = positions[2 * i + 1] * ky + ty - py
     const gap = Math.sqrt(dx * dx + dy * dy) - size / sizeRatio
-    if (gap <= slopPx && gap <= bestGap) {
+    // The distance test first: it is arithmetic on arrays already in cache, and the predicate is a
+    // call out to the caller.
+    if (gap <= slopPx && gap <= bestGap && (!accept || accept(ids[i]))) {
       best = ids[i]
       bestGap = gap
     }

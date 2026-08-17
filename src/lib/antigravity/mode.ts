@@ -1,4 +1,7 @@
-import { createDisclosure, DISCLOSURE_DEFAULTS, type Disclosure, type DisclosureLevers } from './disclosure.ts'
+import {
+  createDisclosure, DISCLOSURE_DEFAULTS, DISCLOSURE_GESTURE_IDLE_FRAMES,
+  type Disclosure, type DisclosureLevers,
+} from './disclosure.ts'
 import {
   minRingForOrbit,
   ORBIT_CAPACITY_DEFAULT,
@@ -15,7 +18,6 @@ import {
   type AntigravityField,
 } from './field.ts'
 import type { ForceParams } from '../sage/force/core/types.ts'
-import { WHEEL_DELTA_Y_FACTOR } from '../../render/settings.ts'
 
 // A2 — THE WIRING LAYER. Everything antigravity mode needs that is neither physics (well/disclosure)
 // nor geometry (orbit/field/graph) nor React: the prop shape the app hands GraphView, the four
@@ -34,9 +36,12 @@ import { WHEEL_DELTA_Y_FACTOR } from '../../render/settings.ts'
  * here is now the value the physics receives, and each default IS the landed constant it replaces
  * (asserted in mode.test.ts and leverSchema.test.ts).
  *
- * The wheel-unit numbers (escapeGain, kickGain, wheelDeltaClamp) are STILL first-guess scaffolding
- * denominated in raw deltaY — going absolute changed the control, not the calibration. Their ranges
- * are deliberately wide and nothing here retunes them.
+ * THE WHEEL NUMBERS ARE NOW IN NOTCHES (driveWindowFrames, escapeGain, kickGain, wheelDeltaClamp),
+ * and they are a derived OPERATING POINT rather than feel design — see DISCLOSURE_DEFAULTS for how
+ * each was arrived at. They were raw-deltaY placeholders before, which is what made the mode feel
+ * unconfigurable: the unit meant forty different things across devices and the drive was a one-frame
+ * impulse, so no lever named what actually decided a commit. The ranges are wide on purpose; the
+ * user's levers write the real numbers.
  */
 /**
  * How far from a node's disk a stage wheel still counts as aimed at it, in viewport px.
@@ -75,12 +80,19 @@ export interface AntigravityLevers {
   apparentRef: number
   /** How hard a crowded neighbourhood resists further opening. 0 ⇒ no veto. */
   roomVeto: number
-  // --- the wheel (raw deltaY units — placeholders, see the header) ----------------------------
-  /** Drive per unit of accumulated wheel delta, in multiples of the escape bar. */
+  // --- the wheel (NOTCHES — one mouse detent is 1; see input/captorUtils wheelNotches) ---------
+  /**
+   * τ — how many frames of scrolling the drive window remembers. Together with `escapeGain` this IS
+   * the sensitivity of the mode: the sustained commit divide sits at `60/escapeGain` notches per
+   * second, and the default pair (τ 8, gain 7.2 = 0.9·τ) puts it at ~8.3/s. Turning τ alone does not
+   * move that divide — it changes how many notches a SHORT gesture needs to reach it.
+   */
+  driveWindowFrames: number
+  /** Drive per notch-per-frame of windowed scrolling, in multiples of the escape bar. */
   escapeGain: number
-  /** Per-EVENT |Δ| cap, so one absurd event cannot commit on its own. */
+  /** Per-EVENT notch cap, so a momentum fling is worth this much rather than its full forty. */
   wheelDeltaClamp: number
-  /** Kick added per unit of wheel delta — the expelling charge burst. */
+  /** Kick added per notch — the expelling charge burst. */
   kickGain: number
   /** Kick saturation: chargeMul[host] never exceeds 1 + kickMax. */
   kickMax: number
@@ -138,6 +150,7 @@ export const ANTIGRAVITY_LEVER_DEFAULTS: AntigravityLevers = {
   apparentEase: DISCLOSURE_DEFAULTS.apparentEase,
   apparentRef: ANTIGRAVITY_APPARENT_REF_FRACTION,
   roomVeto: DISCLOSURE_DEFAULTS.roomVeto,
+  driveWindowFrames: DISCLOSURE_DEFAULTS.driveWindowFrames,
   escapeGain: DISCLOSURE_DEFAULTS.escapeGain,
   wheelDeltaClamp: DISCLOSURE_DEFAULTS.wheelDeltaClamp,
   kickGain: DISCLOSURE_DEFAULTS.kickGain,
@@ -155,8 +168,21 @@ export const ANTIGRAVITY_LEVER_DEFAULTS: AntigravityLevers = {
   zoom: ANTIGRAVITY_DEFAULT_ZOOM,
 }
 
+/**
+ * JUST THE WELL/WHEEL HALF of the bag — exactly the keys `toDisclosureLevers` reads.
+ *
+ * Named as its own type so a caller can hand over the subset without the other twenty knobs: App's
+ * view memo depends on the fields it reads rather than on the whole lever object (a SIM knob must not
+ * produce a new view object and re-project the physics), and `Pick` is what makes a forgotten key a
+ * compile error there instead of a silent fall back to the default.
+ */
+export type DisclosurePhysicsLevers = Pick<AntigravityLevers,
+  'wellDepth' | 'escapeBarrier' | 'escapeDamping' | 'barrierFloor' | 'deadband'
+  | 'apparentEase' | 'roomVeto' | 'driveWindowFrames' | 'escapeGain' | 'wheelDeltaClamp'
+  | 'kickGain' | 'kickMax' | 'kickDecay'>
+
 /** The physics half of the bag, in the shape disclosure.ts's constructor takes. */
-export function toDisclosureLevers(levers: AntigravityLevers): DisclosureLevers {
+export function toDisclosureLevers(levers: DisclosurePhysicsLevers): DisclosureLevers {
   return {
     W: levers.wellDepth,
     qb0: levers.escapeBarrier,
@@ -164,6 +190,7 @@ export function toDisclosureLevers(levers: AntigravityLevers): DisclosureLevers 
     qbMin: levers.barrierFloor,
     apparentEase: levers.apparentEase,
     roomVeto: levers.roomVeto,
+    driveWindowFrames: levers.driveWindowFrames,
     escapeGain: levers.escapeGain,
     wheelDeltaClamp: levers.wheelDeltaClamp,
     kickGain: levers.kickGain,
@@ -271,18 +298,18 @@ export function effectiveRing(orbits: readonly ParentOrbit[], ringLever: number)
 }
 
 /**
- * Captor delta -> RAW deltaY units.
+ * WHERE THE WHEEL UNIT COMES FROM, now that it is not here.
  *
- * The captors normalize every wheel event to `deltaY · −3/360` before anyone sees it (captorUtils
- * getWheelDelta, a fork parity pin), and disclosure.ts's wheel constants — escapeGain,
- * wheelDeltaClamp — are denominated in RAW deltaY, where one notch is ~100 and the clamp of 120 is
- * "one absurd event". Dividing the normalization back out is what makes those two numbers describe
- * the same thing. It also keeps the mode honest about the `detail`-only path, which arrives in the
- * same normalized unit and comes back out in the same raw one.
+ * There used to be a `rawWheelUnits(captorDelta)` on this seam that divided the captor's own
+ * normalization back out to recover `deltaY`, and every wheel lever was denominated in that. It was
+ * wrong twice over: `deltaY` is device-dependent by a factor of ~40 (a Firefox line-mode notch
+ * reports 3 where a Chrome pixel-mode one reports 120), and the conversion silently multiplied the
+ * legacy `detail`-only path by 13.3 while its own doc claimed the two paths agreed.
+ *
+ * The unit is now the NOTCH and the conversion is `wheelNotches` / `wheelNotchesSigned`
+ * (input/captorUtils.ts), taken from the ORIGINAL event so `deltaMode` can be honoured. Direction
+ * still comes through `wheelDirection` below, against the same captor sign convention.
  */
-export function rawWheelUnits(captorDelta: number): number {
-  return Math.abs(captorDelta / WHEEL_DELTA_Y_FACTOR)
-}
 
 /**
  * Which way a wheel event pushes a disclosure. The captor's own sign convention is the anchor:
@@ -406,9 +433,15 @@ export function createWheelInbox(): WheelInbox {
  *
  * ONLY THE BODIES AN ORBIT NAMES are written: everything else kept `collideMul === 1` (field.ts fills
  * 1 and multiplies), i.e. it is not part of any ring, and must keep the plateau answer (App's
- * degree-derived `getNodeSize`) rather than being silently resized to `collideRadius`. A dormant seat
- * lands at 0 — hidden, and therefore unpickable, through the resolver's own TRANSITION_HIDE_BELOW
- * rule. Reuses `out`.
+ * degree-derived `getNodeSize`) rather than being silently resized to `collideRadius`. Reuses `out`.
+ *
+ * WHAT A DORMANT SEAT ACTUALLY IS, stated honestly because the old note here was not: a seat at
+ * EXACTLY q = 0 lands at size 0, which the resolver's TRANSITION_HIDE_BELOW rule draws hidden and the
+ * picking mirror therefore never hits. A PEEKING seat is a different animal — q is small but nonzero
+ * for the ~8 frames a sub-threshold push lasts, so its size is small but nonzero and it is a perfectly
+ * legal pick. That is not a bug, it is why the wheel's own target resolution has to filter for
+ * candidacy (`AntigravityView.candidateIds`) and why the gesture LATCHES (Disclosure.gestureHost):
+ * aiming at a forming ring means aiming at pickable bodies that are not wheel targets.
  */
 export function writeAntigravitySizes(
   input: {
@@ -458,6 +491,12 @@ export interface RingSnapshot {
   ids: string[]
   /** Interleaved [x0,y0,...] in `ids` order. NaN for a seat the kernel did not hold. */
   at: Float32Array
+  /**
+   * How many driven frames this snapshot has been measured over. Owned by the frame (incremented
+   * once per frame that reads it) and read by `roomOf`, which cannot answer at all until the ring has
+   * had time to move — see the essay there.
+   */
+  frames: number
 }
 
 /** Remember a ring's seat positions. Cheap by construction: a ring holds at most `capacity` seats. */
@@ -478,7 +517,7 @@ export function snapshotRing(
     at[2 * i] = positions[2 * slot]
     at[2 * i + 1] = positions[2 * slot + 1]
   }
-  return { ids, at }
+  return { ids, at, frames: 0 }
 }
 
 /** How far the snapshotted ring has travelled since — the SUM over the seats it could measure. */
@@ -504,6 +543,13 @@ export function ringDisplacement(
 }
 
 /**
+ * How long a ring snapshot must age before D̂ means anything — the same window a gesture boundary is
+ * measured with, because it is the same question ("has this gesture been going long enough to have
+ * an answer?").
+ */
+export const ANTIGRAVITY_ROOM_WINDOW_FRAMES = DISCLOSURE_GESTURE_IDLE_FRAMES
+
+/**
  * D̂ — the room the neighbourhood has actually yielded: the MEAN displacement of this host's own ring
  * neighbours since the gesture started, in units of the host's committed footprint.
  *
@@ -512,9 +558,22 @@ export function ringDisplacement(
  * answered by remembering where the neighbours were one gesture ago, and it is the honest signal
  * anyway — a neighbourhood that refuses to move IS the crowded case. 1 (the default) means "plenty",
  * which makes the veto term in effectiveBarrier vanish; 0 means nothing has budged.
+ *
+ * `ageFrames` IS THE FIX FOR A PURELY HOSTILE VETO. A snapshot is taken at the first driven frame of
+ * a gesture, so on that frame — and for a few after it — the ring has provably not moved and the
+ * honest answer to "has anything budged?" is "ask again later", NOT 0. Reporting 0 there pinned the
+ * effective barrier at WELL_BARRIER_MAX from frame zero of every gesture, which made `roomVeto` a
+ * one-way lever whose documented "plenty of room ⇒ no penalty" case was unreachable. Until the
+ * snapshot has aged past the gesture window the term is simply not engaged.
  */
-export function roomOf(displacementSum: number, neighbours: number, footprint: number): number {
+export function roomOf(
+  displacementSum: number,
+  neighbours: number,
+  footprint: number,
+  ageFrames = Infinity,
+): number {
   if (neighbours <= 0 || !(footprint > 0)) return 1
+  if (ageFrames < ANTIGRAVITY_ROOM_WINDOW_FRAMES) return 1
   return clamp01((displacementSum / neighbours) / footprint)
 }
 
@@ -550,7 +609,15 @@ export interface ActiveAntigravity {
    * making, so the commit is HELD here until everything has parked and then reported in one batch.
    */
   pendingCommits: string[]
-  /** The array identities published into ForceParams, so a growth can be DETECTED (see the frame). */
+  /**
+   * The array identities published into ForceParams, so a growth can be DETECTED (see the frame).
+   *
+   * ARMED HERE, in `syncAntigravityState`, and that is the point: this state and the plan params that
+   * carry those very arrays into the kernel are produced by the same call, so anything that builds the
+   * state has published them by construction. It used to be left null and re-armed by hand in
+   * GraphView right after the call — one more line that a second call site could forget, and a null
+   * here silently disables the grow guard rather than failing loudly.
+   */
   published: { collideMul: Float32Array; chargeMul: Float32Array } | null
 }
 
@@ -631,7 +698,8 @@ export function syncAntigravityState(
     warm: prev?.warm ?? false,
     wasLive: prev?.wasLive ?? false,
     pendingCommits: prev?.pendingCommits ?? [],
-    published: null,
+    // Armed with the arrays `antigravityParams(state)` is about to hand the kernel — see the field.
+    published: { collideMul: field.collideMul, chargeMul: field.chargeMul },
   }
   writeAntigravitySizes(
     { orbits: view.orbits, field, indexOf: id => slotOf.get(id) ?? -1, collideRadius: view.collideRadius },

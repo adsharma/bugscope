@@ -245,6 +245,28 @@ function App() {
     antigravity, normalizedGraphData, clusterLevels, disclosure.committed,
     levers.orbitCapacity, levers.orbitDepth, levers.ringPad, levers.orbitRank,
   ])
+  // THE PHYSICS HALF OF THE LEVERS, on its own memo — so its identity moves when the WELL moves and
+  // not when a sim knob does. `Pick`-typed (mode.ts DisclosurePhysicsLevers), so a physics lever added
+  // to the schema and forgotten here is a compile error rather than a slider that quietly does nothing.
+  const antigravityPhysics = useMemo(() => toDisclosureLevers({
+    wellDepth: levers.wellDepth,
+    escapeBarrier: levers.escapeBarrier,
+    escapeDamping: levers.escapeDamping,
+    barrierFloor: levers.barrierFloor,
+    deadband: levers.deadband,
+    apparentEase: levers.apparentEase,
+    roomVeto: levers.roomVeto,
+    driveWindowFrames: levers.driveWindowFrames,
+    escapeGain: levers.escapeGain,
+    wheelDeltaClamp: levers.wheelDeltaClamp,
+    kickGain: levers.kickGain,
+    kickMax: levers.kickMax,
+    kickDecay: levers.kickDecay,
+  }), [
+    levers.wellDepth, levers.escapeBarrier, levers.escapeDamping, levers.barrierFloor, levers.deadband,
+    levers.apparentEase, levers.roomVeto, levers.driveWindowFrames, levers.escapeGain,
+    levers.wheelDeltaClamp, levers.kickGain, levers.kickMax, levers.kickDecay,
+  ])
   // What GraphView needs of the mode. THE RING FLOOR is computed here, once per build: ForceParams'
   // radial ring is a single global multiple, the orbits on screen disagree about what they need, and
   // the max is the only value at which none of them draws its seats inside its own host disk (see
@@ -252,7 +274,7 @@ function App() {
   const antigravityView = useMemo<AntigravityView | null>(() => (
     antigravityBuild
       ? {
-        levers: toDisclosureLevers(levers),
+        levers: antigravityPhysics,
         orbits: antigravityBuild.orbits,
         candidateIds: antigravityBuild.candidateIds,
         // The same set the graph above was built from, so the wells can be restored to agree with it
@@ -261,7 +283,15 @@ function App() {
         committed: disclosure.committed,
         ring: effectiveRing(antigravityBuild.orbits, levers.ring),
         radialStrength: levers.radialStrength,
-        collideRadius: ANTIGRAVITY_LAYOUT_PARAMS.collideRadius,
+        // THE LEVER, NOT THE PRESET. `collideRadius` is the mode's UNIT — the sim arranges the picture
+        // by `collideRadius · collideMul`, and this same number is what the size channel draws with and
+        // what apparentOf/roomOf measure footprints against. Hard-coding the preset here meant the
+        // slider moved the physics while the picture (and both barrier signals) stayed at 10, so the
+        // drawn disks stopped being the disks the sim was arranging by. The lever already shows the
+        // preset as its default when untouched (hooks/useLevers.ts), so this reads 10 in-mode until the
+        // user moves it. At 0 collision is off and there are no exclusion disks to draw — the mode has
+        // no geometry, honestly reported rather than quietly faked.
+        collideRadius: levers.collideRadius,
         apparentRef: levers.apparentRef,
         wheelStageSlop: levers.wheelStageSlop,
         dragMode: levers.dragNodes ? 'node' : 'pan',
@@ -270,7 +300,17 @@ function App() {
         onCommitted: handleAntigravityCommitted,
       }
       : null
-  ), [antigravityBuild, levers, disclosure.committed, handleAntigravityCommitted])
+  ),
+  // EVERY FIELD THIS MEMO READS, one by one, and not the `levers` object. The object's identity changes
+  // when ANY of the ~32 knobs moves, so depending on it meant that dragging `charge` — a pure sim knob
+  // that flows to the kernel with no rebuild — produced a new view object, which re-creates the
+  // `Disclosure` and re-projects the field (dropping any peek in flight). A sim knob must not reach the
+  // physics path. `collideRadius` is the one deliberate crossing, for the reason stated above.
+  [
+    antigravityBuild, antigravityPhysics, disclosure.committed, handleAntigravityCommitted,
+    levers.ring, levers.radialStrength, levers.collideRadius, levers.apparentRef,
+    levers.wheelStageSlop, levers.dragNodes, levers.autoFrame, levers.zoom,
+  ])
   const visibleGraphData = useMemo(() => {
     // ANTIGRAVITY FIRST, and unconditionally: in mode the picture is the frontier plus every body that
     // could be disclosed beneath it (dormant ones included — they cost a kernel slot and, at q = 0,
