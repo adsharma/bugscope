@@ -1,4 +1,4 @@
-// Vendored from unstoppable@996723a — packages/force/src/core/forces.ts — verbatim
+// Vendored from unstoppable@ec3ef40 — packages/force/src/core/forces.ts — verbatim
 import {
   type ForceKernel, type ForceParams, type GraphInput,
   ALPHA_DECAY_DEFAULT, ALPHA_MIN_DEFAULT, ALPHA_TARGET_DEFAULT, ALPHA_DEFAULT,
@@ -218,6 +218,32 @@ export class ReferenceKernel implements ForceKernel {
 
   private reheatAlpha(): void { this.alphaVal = ALPHA_DEFAULT; this.settled = false; }
 
+  // The value alpha decays toward, live — the step loop above reads this.alphaTarget every step,
+  // so a change takes effect next step. Unlike setParams it does NOT reheat, which is the whole
+  // point: releasing a drag has to hand alpha back to 0 without slamming it to 1 first. It does
+  // not wake a parked sim either (neither does d3's alphaTarget — d3 pairs it with .restart());
+  // the reheat the drag's FIRST pin performs is what restarts this one. `this.params` is
+  // deliberately left alone: the host hands init() its own long-lived params object, and baking a
+  // transient drag energy into it would leak into the next kernel built from it.
+  setAlphaTarget(target: number): void { this.alphaTarget = target; }
+
+  // Bulk warm seed — see the ForceKernel contract for the full story. Positions are copied in
+  // dense index order from an interleaved buffer; every velocity is zeroed (a seeded layout has
+  // no history to carry); alpha is set ABSOLUTELY when asked and otherwise untouched; nothing
+  // reheats. `settled` is re-derived from the alpha just written rather than forced false, so
+  // seeding a cold layout at a cold alpha stays cold and the driver keeps its RAF parked.
+  // A buffer shorter than 2*count seeds the bodies it covers and leaves the rest where they are.
+  seedPositions(positions: Float32Array, opts?: { alpha?: number }): void {
+    const { count, x, y, vx, vy } = this.L;
+    const n = Math.min(count, positions.length >> 1);
+    for (let i = 0; i < n; i++) { x[i] = positions[2 * i]; y[i] = positions[2 * i + 1]; }
+    vx.fill(0); vy.fill(0);
+    const a = opts?.alpha;
+    if (a === undefined) return;
+    this.alphaVal = a;
+    this.settled = a < this.alphaMin;
+  }
+
   get alpha(): number { return this.alphaVal; }
   get isSettled(): boolean { return this.settled; }
 
@@ -228,14 +254,17 @@ export class ReferenceKernel implements ForceKernel {
     return out;
   }
 
-  pin(index: number, x: number, y: number): void {
+  // `reheat` defaults to true — the original behaviour — so the only caller that sees a
+  // difference is one that asks for it: a drag re-pinning the SAME node at a new pointer
+  // position every frame, which is a position update, not a new perturbation.
+  pin(index: number, x: number, y: number, reheat = true): void {
     this.L.fixed[index] = 1;
     this.L.x[index] = x; this.L.y[index] = y;
     this.L.vx[index] = 0; this.L.vy[index] = 0;
-    this.reheatAlpha();   // a drag/pin reheats so the layout re-settles around it
+    if (reheat) this.reheatAlpha();   // a drag/pin reheats so the layout re-settles around it
   }
 
-  unpin(index: number): void { this.L.fixed[index] = 0; this.reheatAlpha(); }
+  unpin(index: number, reheat = true): void { this.L.fixed[index] = 0; if (reheat) this.reheatAlpha(); }
 
   dispose(): void { /* SoA buffer is GC'd with the kernel — no external handles */ }
 

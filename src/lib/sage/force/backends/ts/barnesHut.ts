@@ -1,14 +1,4 @@
-// Vendored from unstoppable@996723a — packages/force/src/backends/ts/barnesHut.ts — deviations:
-// (1) `pin(index, x, y, reheat = true)` and `unpin(index, reheat = true)` take an optional trailing
-//     flag; the default is the original unconditional `reheatAlpha()`, so every existing call site
-//     and test takes the original path unchanged.
-// (2) `setAlphaTarget(target)` — set the d3 alphaTarget the step loop already reads, WITHOUT the
-//     reheat `setParams` performs. Purely additive; nothing else in the file changed.
-// WHY: a drag in the host app called pin() on every mousemove, and pin reheats unconditionally, so
-// alpha was pinned at ~0.98 (maximum energy) for the whole gesture and unpin re-slammed it to 1 on
-// release. d3's own drag behaviour is one reheat at drag start with alphaTarget(0.3), no reheat per
-// move, and alphaTarget(0) on release with alpha decaying from wherever it is. That needs exactly
-// these two seams. UPSTREAM CANDIDATE for unstoppable's packages/force.
+// Vendored from unstoppable@ec3ef40 — packages/force/src/backends/ts/barnesHut.ts — verbatim
 import {
   type ForceKernel, type ForceParams, type GraphInput,
   ALPHA_DECAY_DEFAULT, ALPHA_MIN_DEFAULT, ALPHA_TARGET_DEFAULT, ALPHA_DEFAULT,
@@ -80,14 +70,24 @@ export class BarnesHutKernel implements ForceKernel {
 
   private reheatAlpha(): void { this.alphaVal = ALPHA_DEFAULT; this.settled = false; }
 
-  // DEVIATION (2). The value alpha decays toward, live — the step loop above reads this.alphaTarget
-  // every step, so a change takes effect next step. Unlike setParams it does NOT reheat, which is
-  // the whole point: releasing a drag has to hand alpha back to 0 without slamming it to 1 first.
-  // It does not wake a parked sim either (neither does d3's alphaTarget — d3 pairs it with
-  // .restart()); the reheat the drag's FIRST pin performs is what restarts this one. `this.params`
-  // is deliberately left alone: the host hands init() its own long-lived params object, and baking
-  // a transient drag energy into it would leak into the next kernel built from it.
+  // The non-reheating alpha setter — verbatim semantics from the oracle (ReferenceKernel);
+  // see the essay there and on the ForceKernel contract. Releasing a drag has to hand alpha
+  // back to 0 without slamming it to 1 first, which is precisely what setParams cannot do.
   setAlphaTarget(target: number): void { this.alphaTarget = target; }
+
+  // Bulk warm seed — verbatim semantics from the oracle. Positions in, all velocities zeroed,
+  // alpha absolute-and-optional, never a reheat; on an unpinned kernel bit-identical to the
+  // per-node pin(i,x,y,false)+unpin(i,false) loop it replaces.
+  seedPositions(positions: Float32Array, opts?: { alpha?: number }): void {
+    const { count, x, y, vx, vy } = this.L;
+    const n = Math.min(count, positions.length >> 1);
+    for (let i = 0; i < n; i++) { x[i] = positions[2 * i]; y[i] = positions[2 * i + 1]; }
+    vx.fill(0); vy.fill(0);
+    const a = opts?.alpha;
+    if (a === undefined) return;
+    this.alphaVal = a;
+    this.settled = a < this.alphaMin;
+  }
 
   get alpha(): number { return this.alphaVal; }
   get isSettled(): boolean { return this.settled; }
@@ -99,8 +99,8 @@ export class BarnesHutKernel implements ForceKernel {
     return out;
   }
 
-  // DEVIATION (1). `reheat` defaults to true — the original behaviour — so the only caller that
-  // sees a difference is one that asks for it: a drag re-pinning the SAME node at a new pointer
+  // `reheat` defaults to true — the original behaviour — so the only caller that sees a
+  // difference is one that asks for it: a drag re-pinning the SAME node at a new pointer
   // position every frame, which is a position update, not a new perturbation.
   pin(index: number, x: number, y: number, reheat = true): void {
     this.L.fixed[index] = 1;

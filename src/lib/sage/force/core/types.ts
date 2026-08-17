@@ -1,9 +1,4 @@
-// Vendored from unstoppable@996723a — packages/force/src/core/types.ts — deviations: ForceKernel
-// gains an OPTIONAL trailing `reheat` flag on pin/unpin and an OPTIONAL `setAlphaTarget(target)`
-// member (see the comments at those members, and the matching deviation header in
-// backends/ts/barnesHut.ts, which is the only backend that implements them). Both are additive: a
-// backend with the original 3-arg pin / 1-arg unpin and no setAlphaTarget still satisfies this
-// interface, and no existing caller changes. UPSTREAM CANDIDATE for unstoppable's packages/force.
+// Vendored from unstoppable@ec3ef40 — packages/force/src/core/types.ts — verbatim
 // The core contract. Every backend (naive-TS reference, three/GPU, Rust/Wasm)
 // implements ForceKernel against these shapes; the reference below is the oracle
 // they're diffed against. Zero deps by design — this subtree lifts as-is into a
@@ -123,13 +118,26 @@ export interface ForceKernel {
   // `reheat` (OPTIONAL, default true = the historical unconditional reheat) lets a caller move an
   // already-pinned node without re-warming alpha to 1. A drag pins the same node every mousemove;
   // reheating each time holds the sim at maximum energy for the whole gesture, which is not what
-  // d3-force does (one reheat at drag start, then alphaTarget≈0.3).
+  // d3-force does (one reheat at drag start, then alphaTarget≈0.3). Both are OPTIONAL on the
+  // contract, so a backend that only implements the original 3-arg pin / 1-arg unpin (webgl,
+  // webgpu, the Q16 twin) still satisfies this interface unchanged.
   pin(index: number, x: number, y: number, reheat?: boolean): void;
   unpin(index: number, reheat?: boolean): void;
   // OPTIONAL, and the non-reheating half of the same story: set the value alpha decays TOWARD
   // (d3's simulation.alphaTarget). setParams can also carry alphaTarget, but it reheats, so it
   // cannot express "release the drag and let alpha keep cooling from where it is".
   setAlphaTarget?(target: number): void;
+  // OPTIONAL bulk WARM SEED. Writes x/y for every body from an interleaved dense-order buffer
+  // ([x0,y0,x1,y1,...], the same shape positions() returns), zeroes ALL velocities, and — only
+  // when `opts.alpha` is given — sets the live alpha to that absolute value. It NEVER reheats.
+  // On a kernel with no pins this is bit-identical to the per-node
+  // `pin(i, x, y, false); unpin(i, false)` loop a caller would otherwise write, which is the
+  // seam it replaces: that pair is a complete, exact, zero-velocity, alpha-neutral position
+  // write from outside the sim, and it is idempotent. `fixed` flags are deliberately left alone
+  // (a pin is policy, not layout), so seeding a kernel mid-drag doesn't silently release the
+  // dragged node. The contract this exists for: seed a SETTLED layout back into a same-graph
+  // kernel and the first step() moves nothing — no jump to hide, no cross-fade to fake.
+  seedPositions?(positions: Float32Array, opts?: { alpha?: number }): void;
   dispose(): void;
   readonly count: number;
   readonly indexOf: (id: string) => number;  // the adapter seam

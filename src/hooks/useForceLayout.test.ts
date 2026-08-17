@@ -1,0 +1,321 @@
+import { describe, it, expect, vi } from 'vitest'
+import {
+  applySeedPlan, createKernelSlots, createLayoutHandle, startKernelBuild,
+  type KernelBuildInput, type KernelSlots, type SeedPlan,
+} from './useForceLayout.ts'
+import type { ForceKernel, ForceParams, GraphInput } from '../lib/sage/force/core/types.ts'
+import type { MutablePosition } from '../lib/forceSeam.ts'
+
+// THE ASYNC CONTRACT, without a Worker.
+//
+// Node has no `Worker`, so `chooseKernelBackend` can never select the wasm backend here (that is
+// asserted in lib/kernelBackend.test.ts and is deliberate — no suite in this repo spawns one). What
+// CAN be proved headlessly is everything the hook does AROUND an async backend, which is where the
+// bugs would live: the build token orphaning a kernel that resolved too late, the teardown killing
+// an in-flight build so no worker leaks through a StrictMode double mount, the seed plan landing
+// after init rather than before, and `tick()` staying honest while a step is in flight.
+//
+// So the kernel is a stub whose `init`/`step` resolve when this file says so, injected through
+// `createKernel`. The build routine and the handle were extracted from the hook (they take a plain
+// `KernelSlots` object rather than React refs) precisely so this file can drive them directly; the
+// hook itself is two `useEffect`s over these two functions, and the real worker path is verified in
+// the browser.
+
+const PARAMS: ForceParams = {
+  charge: -30, linkDistance: 30, linkStrength: 1,
+  center: [0, 0], centerStrength: 0.05, velocityDecay: 0.4, dt: 1, theta: 0.9,
+  alpha: 1, alphaDecay: 0.0228, alphaMin: 0.001, alphaTarget: 0,
+}
+
+// Lexical sort is buildIndex's contract, so 'a','b','c' are dense indices 0,1,2.
+const GRAPH: GraphInput = {
+  nodes: [{ id: 'c' }, { id: 'a' }, { id: 'b' }],
+  edges: [{ source: 'a', target: 'b' }],
+}
+
+interface Deferred<T> { promise: Promise<T>; resolve: (value: T) => void }
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(r => { resolve = r })
+  return { promise, resolve }
+}
+
+/** A kernel that resolves when the test says so, and records everything done to it. */
+class StubKernel implements ForceKernel {
+  readonly ids = ['a', 'b', 'c']
+  readonly log: string[] = []
+  readonly seeds: Array<{ positions: number[]; alpha?: number }> = []
+  disposed = 0
+  settled = false
+  initGate: Deferred<void> | null = null
+  stepGate: Deferred<void> | null = null
+  private xy = new Float32Array([10, 11, 20, 21, 30, 31])
+
+  /** Omit seedPositions entirely (an OWN property, so the prototype's copy never shows through),
+   *  to exercise the documented per-node fallback. */
+  constructor(supportsSeed = true) {
+    this.seedPositions = supportsSeed
+      ? (positions: Float32Array, opts?: { alpha?: number }) => {
+        this.log.push('seedPositions')
+        this.seeds.push({ positions: Array.from(positions), alpha: opts?.alpha })
+        this.xy = positions.slice()
+      }
+      : undefined
+  }
+
+  init(_graph: GraphInput, params: ForceParams): void | Promise<void> {
+    this.log.push(`init:alpha=${params.alpha}`)
+    return this.initGate ? this.initGate.promise : undefined
+  }
+
+  step(): void | Promise<void> {
+    this.log.push('step')
+    return this.stepGate ? this.stepGate.promise : undefined
+  }
+
+  positions(): Float32Array { return this.xy }
+  pin(i: number, x: number, y: number, reheat?: boolean): void { this.log.push(`pin:${i}:${x}:${y}:${reheat}`) }
+  unpin(i: number, reheat?: boolean): void { this.log.push(`unpin:${i}:${reheat}`) }
+  seedPositions?: (positions: Float32Array, opts?: { alpha?: number }) => void
+
+  dispose(): void { this.disposed += 1 }
+  get count(): number { return 3 }
+  get indexOf(): (id: string) => number { return id => this.ids.indexOf(id) }
+  get alpha(): number { return this.settled ? 0 : 1 }
+  get isSettled(): boolean { return this.settled }
+}
+
+function build(slots: KernelSlots, kernel: ForceKernel, extra: Partial<KernelBuildInput> = {}) {
+  return startKernelBuild(slots, {
+    graphInput: GRAPH, params: PARAMS, seed: 1, offeredPlan: null,
+    createKernel: () => kernel,
+    ...extra,
+  })
+}
+
+function plan(positions: Array<[string, MutablePosition]>, alpha?: number, input: GraphInput = GRAPH): SeedPlan {
+  return { input, positions: new Map(positions), alpha }
+}
+
+describe('startKernelBuild — the synchronous path is unchanged', () => {
+  it('publishes inside the call and does NOT fire onAsyncReady', () => {
+    const slots = createKernelSlots()
+    const k = new StubKernel()
+    const onAsyncReady = vi.fn()
+    build(slots, k, { onAsyncReady })
+    expect(slots.kernel).toBe(k)
+    expect(slots.ids).toEqual(['a', 'b', 'c'])   // buildIndex's lexical order, not input order
+    expect(onAsyncReady).not.toHaveBeenCalled()  // the consumer's own effects have not run yet
+  })
+
+  it('hands the plan alpha to init, on the params COPY', () => {
+    const slots = createKernelSlots()
+    const k = new StubKernel()
+    build(slots, k, { offeredPlan: plan([], 0.3) })
+    expect(k.log[0]).toBe('init:alpha=0.3')
+    expect(PARAMS.alpha).toBe(1)                 // the live params object is untouched
+  })
+
+  it('chooses ts-bh in node, whatever the graph size', () => {
+    const slots = createKernelSlots()
+    const seen: string[] = []
+    const huge = { nodes: Array.from({ length: 50_000 }, (_, i) => ({ id: `n${i}` })), edges: [] }
+    startKernelBuild(slots, {
+      graphInput: huge, params: PARAMS, seed: 1, offeredPlan: null,
+      createKernel: backend => { seen.push(backend); return new StubKernel() },
+    })
+    expect(seen).toEqual(['ts-bh'])              // no Worker here, so wasm is unreachable
+  })
+})
+
+describe('startKernelBuild — the async path', () => {
+  it('leaves NO kernel until init resolves, then publishes and notifies', async () => {
+    const slots = createKernelSlots()
+    const k = new StubKernel()
+    k.initGate = deferred()
+    const onAsyncReady = vi.fn()
+    build(slots, k, { onAsyncReady })
+
+    // The window the frame loop has to survive: no kernel, no ids, no positions.
+    expect(slots.kernel).toBeNull()
+    expect(slots.ids).toEqual([])
+    const handle = createLayoutHandle(slots, { ...PARAMS })
+    expect(handle.readPositions()).toBeNull()
+    expect(handle.isSettled()).toBe(true)        // "nothing to step" reads as settled: the loop parks
+    expect(handle.tick()).toBe(false)
+    expect(handle.indexOf('a')).toBe(-1)
+    expect(onAsyncReady).not.toHaveBeenCalled()
+
+    k.initGate.resolve()
+    await k.initGate.promise
+    expect(slots.kernel).toBe(k)
+    expect(handle.readPositions()).not.toBeNull()
+    expect(onAsyncReady).toHaveBeenCalledTimes(1)
+  })
+
+  it('orphans a build the token has moved past — the StrictMode double mount', async () => {
+    const slots = createKernelSlots()
+    const first = new StubKernel(); first.initGate = deferred()
+    const second = new StubKernel()
+    const teardownFirst = build(slots, first)
+
+    // StrictMode: mount, unmount (teardown), mount again — with the first init still in flight.
+    teardownFirst()
+    build(slots, second)
+    expect(slots.kernel).toBe(second)
+
+    first.initGate.resolve()
+    await first.initGate.promise
+    expect(slots.kernel).toBe(second)            // the late build did NOT clobber the live one
+    expect(first.disposed).toBeGreaterThanOrEqual(1)
+  })
+
+  it('orphans a build superseded by a rebuild that did not tear it down first', async () => {
+    const slots = createKernelSlots()
+    const stale = new StubKernel(); stale.initGate = deferred()
+    const fresh = new StubKernel()
+    build(slots, stale)
+    build(slots, fresh)                          // a new graph: bumps the token, no teardown call
+    stale.initGate.resolve()
+    await stale.initGate.promise
+    expect(slots.kernel).toBe(fresh)
+    expect(stale.disposed).toBe(1)               // …and the orphan's worker is terminated
+  })
+
+  it('disposes an in-flight build on unmount — the no-leaked-worker guarantee', async () => {
+    const slots = createKernelSlots()
+    const k = new StubKernel(); k.initGate = deferred()
+    const teardown = build(slots, k)
+    expect(k.disposed).toBe(0)
+    teardown()
+    expect(k.disposed).toBe(1)                   // terminated immediately, not on resolve
+    k.initGate.resolve()
+    await k.initGate.promise
+    expect(slots.kernel).toBeNull()              // and the late publish stayed a no-op
+    expect(k.disposed).toBe(2)                   // idempotent second dispose from publish's guard
+  })
+
+  it('seeds AFTER init, never before', async () => {
+    const slots = createKernelSlots()
+    const k = new StubKernel(); k.initGate = deferred()
+    build(slots, k, { offeredPlan: plan([['a', { x: 1, y: 2 }]], 0.3) })
+    expect(k.log).toEqual(['init:alpha=0.3'])    // nothing seeded while the kernel does not exist
+    k.initGate.resolve()
+    await k.initGate.promise
+    expect(k.log).toEqual(['init:alpha=0.3', 'seedPositions'])
+  })
+
+  it('drops a build with no graph, and tears down the previous kernel', () => {
+    const slots = createKernelSlots()
+    const k = new StubKernel()
+    build(slots, k)
+    startKernelBuild(slots, { graphInput: null, params: PARAMS, seed: 1, offeredPlan: null })
+    expect(slots.kernel).toBeNull()
+    expect(slots.ids).toEqual([])
+    expect(k.disposed).toBe(1)
+  })
+})
+
+describe('applySeedPlan — ONE bulk call, with the per-node loop as the fallback', () => {
+  it('paints the plan over the kernel\'s own positions and sends a single seedPositions', () => {
+    const slots = createKernelSlots()
+    const k = new StubKernel()
+    build(slots, k, { offeredPlan: plan([['a', { x: -1, y: -2 }], ['c', { x: 7, y: 8 }]], 0.3) })
+    expect(k.log.filter(entry => entry === 'seedPositions')).toHaveLength(1)
+    // 'b' (dense index 1) is not in the plan, so it keeps the 20,21 the kernel's init gave it.
+    expect(k.seeds[0].positions).toEqual([-1, -2, 20, 21, 7, 8])
+    expect(k.seeds[0].alpha).toBe(0.3)
+    expect(k.log).not.toContain('pin:0:-1:-2:false')  // no per-node traffic at all
+  })
+
+  it('omits the alpha option entirely when the plan has none', () => {
+    const k = new StubKernel()
+    applySeedPlan(k, plan([['a', { x: 1, y: 2 }]]))
+    expect(k.seeds[0].alpha).toBeUndefined()
+  })
+
+  it('ignores ids that are not in this kernel', () => {
+    const k = new StubKernel()
+    applySeedPlan(k, plan([['ghost', { x: 99, y: 99 }], ['b', { x: 5, y: 6 }]]))
+    expect(k.seeds[0].positions).toEqual([10, 11, 5, 6, 30, 31])
+  })
+
+  it('is idempotent — StrictMode applies the same plan twice for the same layout', () => {
+    const k = new StubKernel()
+    const p = plan([['a', { x: -1, y: -2 }]], 0.3)
+    applySeedPlan(k, p)
+    const first = k.seeds[0].positions
+    applySeedPlan(k, p)
+    expect(k.seeds[1].positions).toEqual(first)
+  })
+
+  it('falls back to pin/unpin(false) pairs on a kernel without seedPositions', () => {
+    const k = new StubKernel(false)
+    expect(k.seedPositions).toBeUndefined()
+    applySeedPlan(k, plan([['a', { x: -1, y: -2 }], ['c', { x: 7, y: 8 }]], 0.3))
+    // reheat=false on both halves: a warm start is a position write, not a perturbation.
+    expect(k.log).toEqual(['pin:0:-1:-2:false', 'unpin:0:false', 'pin:2:7:8:false', 'unpin:2:false'])
+  })
+
+  it('is not applied at all when the plan belongs to a different graph', () => {
+    const slots = createKernelSlots()
+    const k = new StubKernel()
+    const other: GraphInput = { nodes: [{ id: 'a' }], edges: [] }
+    build(slots, k, { offeredPlan: plan([['a', { x: 1, y: 2 }]], 0.3, other) })
+    expect(k.log).toEqual(['init:alpha=1'])      // cold start, and NOT the foreign plan's alpha
+  })
+})
+
+describe('createLayoutHandle.tick — the async step contract', () => {
+  it('drops a re-entrant tick but keeps reporting the sim as advancing', async () => {
+    const slots = createKernelSlots()
+    const k = new StubKernel()
+    k.stepGate = deferred()
+    build(slots, k)
+    const handle = createLayoutHandle(slots, { ...PARAMS })
+
+    expect(handle.tick()).toBe(true)             // step posted; positions land next frame
+    expect(slots.busy).toBe(true)
+    expect(handle.tick()).toBe(true)             // …and this frame does NOT double-step
+    expect(k.log.filter(entry => entry === 'step')).toHaveLength(1)
+
+    k.stepGate.resolve()
+    await k.stepGate.promise
+    expect(slots.busy).toBe(false)               // the reply released the guard
+    expect(handle.tick()).toBe(true)
+    expect(k.log.filter(entry => entry === 'step')).toHaveLength(2)
+  })
+
+  it('reports a settled async kernel as not advancing, so the loop can park', () => {
+    const slots = createKernelSlots()
+    const k = new StubKernel()
+    k.stepGate = deferred()
+    build(slots, k)
+    const handle = createLayoutHandle(slots, { ...PARAMS })
+    handle.tick()
+    k.settled = true                             // the CPU-side alpha mirror cooled mid-flight
+    expect(handle.tick()).toBe(false)            // busy, but honestly settled
+    expect(handle.isSettled()).toBe(true)
+  })
+
+  it('does not let a step in flight against a DISPOSED kernel unstick the next one', async () => {
+    const slots = createKernelSlots()
+    const stale = new StubKernel()
+    stale.stepGate = deferred()
+    build(slots, stale)
+    const handle = createLayoutHandle(slots, { ...PARAMS })
+    handle.tick()
+    expect(slots.busy).toBe(true)
+
+    const next = new StubKernel()
+    next.stepGate = deferred()
+    build(slots, next)                           // rebuild resets the guard itself
+    expect(slots.busy).toBe(false)
+    handle.tick()                                // the NEW kernel's step owns the guard now
+    expect(slots.busy).toBe(true)
+
+    stale.stepGate.resolve()
+    await stale.stepGate.promise
+    expect(slots.busy).toBe(true)                // the dead kernel's reply changed nothing
+  })
+})

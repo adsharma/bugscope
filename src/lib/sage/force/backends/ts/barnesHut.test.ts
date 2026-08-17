@@ -1,9 +1,9 @@
-// Vendored from unstoppable@996723a — packages/force/src/backends/ts/barnesHut.test.ts — verbatim
+// Vendored from unstoppable@ec3ef40 — packages/force/src/backends/ts/barnesHut.test.ts — verbatim
 import { describe, it, expect } from "vitest";
 import { BarnesHutKernel } from "./barnesHut";
 import { NaiveKernel } from "./naive";
 import { makePCG } from "../../core/prng";
-import type { ForceParams, GraphInput } from "../../core/types";
+import { ALPHA_MIN_DEFAULT, type ForceParams, type GraphInput } from "../../core/types";
 
 const PARAMS: ForceParams = {
   charge: -30, linkDistance: 30, linkStrength: 1,
@@ -122,5 +122,214 @@ describe("BarnesHutKernel", () => {
     expect(k.count).toBe(30);
     expect(k.indexOf("n0")).toBeGreaterThanOrEqual(0);
     expect(k.indexOf("nope")).toBe(-1);
+  });
+});
+
+// The drag + warm-start seams. Three additions, one story: alpha is an ENERGY BUDGET, and
+// the original API spent it on every position write. A drag calls pin() on each mousemove,
+// so an unconditional reheat holds the sim at maximum energy for the whole gesture and the
+// release slams it back to 1 — where d3-force does one reheat at drag start, alphaTarget≈0.3
+// while dragging, and alphaTarget(0) on release with alpha cooling from wherever it is. And a
+// warm start — dropping a layout you already have into a fresh kernel — is a position write
+// that must cost NO energy at all, or the picture jumps before it settles.
+//
+// So: pin/unpin take a trailing `reheat` flag (default true = the historical behaviour, which
+// is why every test above is untouched); setAlphaTarget moves the target without reheating;
+// and seedPositions is the batched, whole-graph form of the pin/unpin(false) pair — the last
+// of which is asserted here directly, because that equivalence is the seam's contract.
+describe("BarnesHutKernel — drag + warm-start seams", () => {
+  const GRAPH = randomGraph(60, 1);
+
+  // A genuinely settled layout for this graph — the thing a warm start hands back.
+  function settledKernel(): BarnesHutKernel {
+    const k = new BarnesHutKernel();
+    k.init(GRAPH, PARAMS, 1);
+    k.step(600);
+    return k;
+  }
+
+  // Positions are checked bit-for-bit; velocity has no getter, so it is proved the only way
+  // it is observable — a kernel WITH step history and a kernel WITHOUT must step identically
+  // once both have been written to. That can only hold if the write zeroed velocity.
+  it("pin(…, false) writes position exactly, zeroes velocity, and spends no alpha", () => {
+    const P = settledKernel().positions();
+    const warmParams: ForceParams = { ...PARAMS, alpha: 0.2 };
+
+    const withHistory = new BarnesHutKernel();
+    withHistory.init(GRAPH, warmParams, 1);
+    withHistory.step(20);                       // real velocities, alpha cooled off 0.2
+    const alphaBefore = withHistory.alpha;
+    const settledBefore = withHistory.isSettled;
+    for (let i = 0; i < withHistory.count; i++) {
+      withHistory.pin(i, P[2 * i], P[2 * i + 1], false);
+      withHistory.unpin(i, false);
+    }
+
+    expect(Array.from(withHistory.positions())).toEqual(Array.from(P));   // exact
+    expect(withHistory.alpha).toBe(alphaBefore);                          // no reheat
+    expect(withHistory.isSettled).toBe(settledBefore);
+
+    const noHistory = new BarnesHutKernel();
+    noHistory.init(GRAPH, { ...PARAMS, alpha: alphaBefore }, 1);          // vx/vy start at 0
+    for (let i = 0; i < noHistory.count; i++) {
+      noHistory.pin(i, P[2 * i], P[2 * i + 1], false);
+      noHistory.unpin(i, false);
+    }
+    withHistory.step(5);
+    noHistory.step(5);
+    expect(Array.from(withHistory.positions())).toEqual(Array.from(noHistory.positions()));
+  });
+
+  it("pin/unpin still reheat by default — the original behaviour is the default path", () => {
+    const k = new BarnesHutKernel();
+    k.init(GRAPH, PARAMS, 1);
+    k.step(600);
+    expect(k.isSettled).toBe(true);
+    k.pin(0, 10, 10);
+    expect(k.alpha).toBe(1);
+    expect(k.isSettled).toBe(false);
+    k.step(600);
+    expect(k.isSettled).toBe(true);
+    k.unpin(0);
+    expect(k.alpha).toBe(1);
+    expect(k.isSettled).toBe(false);
+  });
+
+  it("setAlphaTarget holds alpha at the target, without a reheat and without touching params", () => {
+    const params: ForceParams = { ...PARAMS };
+    const k = new BarnesHutKernel();
+    k.init(GRAPH, params, 1);
+    k.step(50);
+    const before = k.alpha;
+
+    k.setAlphaTarget(0.3);
+    expect(k.alpha).toBe(before);                 // setting the target spends nothing
+    expect(params.alphaTarget).toBeUndefined();   // the caller's long-lived object is not written
+
+    k.step(400);
+    expect(k.alpha).toBeGreaterThan(0.299);       // converged onto the target and parked there
+    expect(k.alpha).toBeLessThan(0.301);
+    expect(k.isSettled).toBe(false);              // 0.3 ≫ alphaMin — a drag never settles
+
+    k.setAlphaTarget(0);                          // release: cool from HERE, not from 1
+    expect(k.alpha).toBeGreaterThan(0.299);
+    k.step(400);
+    expect(k.isSettled).toBe(true);
+  });
+
+  it("setAlphaTarget does not wake a parked sim (neither does d3's)", () => {
+    const k = settledKernel();
+    expect(k.isSettled).toBe(true);
+    k.setAlphaTarget(0.3);
+    expect(k.isSettled).toBe(true);
+    expect(k.alpha).toBeLessThan(ALPHA_MIN_DEFAULT);
+  });
+
+  it("seedPositions is bit-identical to the per-node pin/unpin(false) loop it replaces", () => {
+    const P = settledKernel().positions();
+    const warmParams: ForceParams = { ...PARAMS, alpha: 0.2 };
+
+    const bulk = new BarnesHutKernel(); bulk.init(GRAPH, warmParams, 1); bulk.step(20);
+    const loop = new BarnesHutKernel(); loop.init(GRAPH, warmParams, 1); loop.step(20);
+
+    bulk.seedPositions(P);
+    for (let i = 0; i < loop.count; i++) {
+      loop.pin(i, P[2 * i], P[2 * i + 1], false);
+      loop.unpin(i, false);
+    }
+
+    expect(Array.from(bulk.positions())).toEqual(Array.from(loop.positions()));
+    expect(bulk.alpha).toBe(loop.alpha);
+    expect(bulk.isSettled).toBe(loop.isSettled);
+    bulk.step(30);
+    loop.step(30);   // identical trajectories ⇒ the hidden state (velocity) matched too
+    expect(Array.from(bulk.positions())).toEqual(Array.from(loop.positions()));
+  });
+
+  it("seedPositions is deterministic — two identical seeds run to identical layouts", () => {
+    const P = settledKernel().positions();
+    const a = new BarnesHutKernel(); a.init(GRAPH, PARAMS, 1); a.step(7);
+    const b = new BarnesHutKernel(); b.init(GRAPH, PARAMS, 9); b.step(31);   // different histories
+    a.seedPositions(P, { alpha: 0.3 });
+    b.seedPositions(P, { alpha: 0.3 });
+    expect(Array.from(a.positions())).toEqual(Array.from(b.positions()));
+    a.step(120);
+    b.step(120);
+    expect(Array.from(a.positions())).toEqual(Array.from(b.positions()));
+  });
+
+  // The contract the whole seam exists for. A settled layout seeded back into a same-graph
+  // kernel is already at rest: the kernel knows it (isSettled), and step() has nothing to do.
+  it("seeding a settled layout into a same-graph kernel gives a motionless first frame", () => {
+    const settled = settledKernel();
+    const P = settled.positions();
+    const k = new BarnesHutKernel();
+    k.init(GRAPH, PARAMS, 1);                       // a COLD kernel — alpha 1, random start
+    k.seedPositions(P, { alpha: settled.alpha });   // …handed the settled picture + its energy
+    expect(k.isSettled).toBe(true);
+    k.step(1);
+    expect(Array.from(k.positions())).toEqual(Array.from(P));   // not "close" — unmoved
+  });
+
+  // The same seed with real warm-start energy still barely moves: the layout is at a minimum,
+  // so the residual force is tiny even before alpha scales it down.
+  it("a warm-alpha seed of a settled layout moves nothing visible on the first frame", () => {
+    const P = settledKernel().positions();
+    const k = new BarnesHutKernel();
+    k.init(GRAPH, PARAMS, 1);
+    k.seedPositions(P, { alpha: 0.1 });
+    k.step(1);
+    const q = k.positions();
+    let worst = 0;
+    for (let i = 0; i < k.count; i++) {
+      const d = Math.hypot(q[2 * i] - P[2 * i], q[2 * i + 1] - P[2 * i + 1]);
+      if (d > worst) worst = d;
+    }
+    expect(worst / scaleOf(P, k.count)).toBeLessThan(0.005);   // measured 0.28% of layout extent
+  });
+
+  it("seedPositions sets alpha absolutely, never to a reheat's 1", () => {
+    const P = settledKernel().positions();
+
+    const hot = new BarnesHutKernel(); hot.init(GRAPH, PARAMS, 1); hot.step(600);
+    expect(hot.isSettled).toBe(true);
+    hot.seedPositions(P, { alpha: 0.25 });
+    expect(hot.alpha).toBe(0.25);        // the value asked for — not ALPHA_DEFAULT
+    expect(hot.isSettled).toBe(false);   // re-derived from that alpha, not forced
+
+    const cold = new BarnesHutKernel(); cold.init(GRAPH, PARAMS, 1); cold.step(10);
+    const alphaBefore = cold.alpha;
+    cold.seedPositions(P);               // no alpha option ⇒ the budget is not touched at all
+    expect(cold.alpha).toBe(alphaBefore);
+    expect(cold.isSettled).toBe(false);
+
+    const dead = new BarnesHutKernel(); dead.init(GRAPH, PARAMS, 1);
+    dead.seedPositions(P, { alpha: 0 }); // seeding at zero energy parks the sim on the spot
+    expect(dead.alpha).toBe(0);
+    expect(dead.isSettled).toBe(true);
+  });
+
+  it("tracks the naive oracle through the new seams (within 3% scaled RMS after one step)", () => {
+    for (const seed of [7, 13]) {
+      const g = randomGraph(120, seed);
+      const settled = new NaiveKernel(); settled.init(g, PARAMS, seed); settled.step(400);
+      const start = settled.positions();
+
+      const a = new NaiveKernel(); a.init(g, PARAMS, seed);
+      const b = new BarnesHutKernel(); b.init(g, PARAMS, seed);
+      for (const k of [a, b]) {
+        k.seedPositions(start, { alpha: 0.4 });
+        k.setAlphaTarget(0.3);
+        k.pin(0, 0, 0, false);
+        k.unpin(0, false);
+        k.step(1);
+      }
+      const pa = a.positions(), pb = b.positions();
+      const scale = scaleOf(pa, 120);
+      let sd = 0;
+      for (let i = 0; i < 120; i++) sd += (pa[2 * i] - pb[2 * i]) ** 2 + (pa[2 * i + 1] - pb[2 * i + 1]) ** 2;
+      expect(Math.sqrt(sd / 120) / scale).toBeLessThan(0.03);
+      expect(a.alpha).toBeCloseTo(b.alpha, 10);   // the alpha budget is backend-independent
+    }
   });
 });

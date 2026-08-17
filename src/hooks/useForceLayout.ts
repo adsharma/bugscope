@@ -1,15 +1,35 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { RefObject } from 'react'
+import { useLatest } from './useLatest.ts'
 import { BarnesHutKernel } from '../lib/sage/force/backends/ts/barnesHut.ts'
+import { WasmKernel } from '../lib/sage/force/backends/wasm/index.ts'
 import { buildIndex } from '../lib/sage/force/core/graph.ts'
 import type { ForceKernel, ForceParams, GraphInput } from '../lib/sage/force/core/types.ts'
 import type { MutablePosition } from '../lib/forceSeam.ts'
+import {
+  chooseKernelBackend, detectKernelSupport, normalizeKernelBackendOverride,
+  KERNEL_BACKEND_OVERRIDE_KEY, type KernelBackend,
+} from '../lib/kernelBackend.ts'
 
 // useForceLayout — the React port of @sage/force's `useForce` (packages/force/src/useForce.ts),
-// minus Vue and minus the scheduler. It owns exactly one BarnesHutKernel and hands back an
+// minus Vue and minus the scheduler. It owns exactly one ForceKernel and hands back an
 // IMPERATIVE handle; it drives no React state and therefore never re-renders its caller.
 // The frame loop lives in the consumer (GraphView), which is what lets a later phase
 // splice a transition step between `tick()` and the position write.
+//
+// WHICH KERNEL. Two backends now (src/lib/kernelBackend.ts owns the choice): the vendored
+// main-thread BarnesHutKernel, and WasmKernel — the Rust solver in a module worker — above a node
+// threshold. The difference the rest of this file has to absorb is that the wasm kernel is ASYNC
+// on BOTH ends:
+//   * it does not EXIST for tens of milliseconds after the build effect runs (worker spawn + wasm
+//     compile). Until it does, `readPositions()` returns null and `isSettled()` reads true, which
+//     is exactly the "no kernel yet" state every consumer guard was already written for. The
+//     picture simply does not move for that beat — there is nothing to interpolate FROM, so there
+//     is nothing to hide.
+//   * its `step()` is a round-trip, so the positions a frame reads are the previous step's. One
+//     frame of latency, uniformly, on every reader (see `tick`).
+// Both were anticipated: the `busy` guard and the `buildToken` below have carried the async case
+// since this file was written against a synchronous backend, and this is where they earn it.
 //
 // The two guards are ported verbatim in spirit from useForce.ts:66-86 / 106-131:
 //   * `busy`       — an async backend's step is still in flight; a re-entrant tick is dropped
@@ -76,6 +96,31 @@ export interface UseForceLayoutOptions {
    * intermediate paint of an unseeded layout.
    */
   seedPlanRef?: RefObject<SeedPlan | null>
+  /**
+   * Called when a kernel becomes available ASYNCHRONOUSLY — i.e. only ever on the wasm path, and
+   * only after the build effect that started it has already returned.
+   *
+   * Why it exists: the consumer's own mount effects (GraphView's seed-and-start effect) run right
+   * after this hook's build effect and bail on `readPositions() === null`. On the synchronous path
+   * that never happens — the kernel is published inside the build effect, before the consumer's
+   * effect runs — so the seed effect writes the first positions and wakes the rAF loop as it always
+   * has, and this callback is DELIBERATELY not fired: nothing changed, and firing it would cost
+   * every ts-bh graph swap an extra render.
+   *
+   * On the wasm path the kernel lands after that effect has already bailed, and the loop it would
+   * have woken is parked. Something has to say "now" — this is it. Fire a state bump from it and
+   * re-run the seed effect; it costs exactly one extra render per async build.
+   */
+  onReady?: () => void
+  /**
+   * Kernel factory, for tests. Production leaves it undefined and gets the real backends.
+   *
+   * This is the seam the async-path tests drive: node has no `Worker`, so `chooseKernelBackend`
+   * can never pick wasm there, and the only way to exercise the async contract (a build that
+   * publishes on a later microtask, buildToken orphaning, dispose-on-unmount) is to hand the hook a
+   * stub kernel whose `init` returns a promise.
+   */
+  createKernel?: (backend: KernelBackend) => ForceKernel
 }
 
 export interface ForceLayoutHandle {
@@ -124,174 +169,331 @@ const TUNABLE_KEYS = [
   'velocityDecay', 'dt', 'theta', 'alphaDecay', 'alphaMin', 'alphaTarget',
 ] as const
 
-export function useForceLayout({ graphInput, params, seed = 1, seedPlanRef }: UseForceLayoutOptions): ForceLayoutHandle {
-  const kernelRef = useRef<ForceKernel | null>(null)
-  const busyRef = useRef(false)
-  const buildTokenRef = useRef(0)
+/**
+ * APPLY THE WARM START to a freshly built kernel.
+ *
+ * The plan names SOME bodies (survivors and newborns); everything it does not name keeps the
+ * deterministic Halton slot `init` gave it. So the buffer handed to the kernel starts as the
+ * kernel's OWN current positions — copied, never the live array — and the plan is painted over it
+ * by dense index.
+ *
+ * ONE CALL, and it is the seam K1 upstreamed for exactly this: `seedPositions` writes every x/y,
+ * zeroes every velocity, sets alpha absolutely when asked, and never reheats. On a just-built
+ * kernel (all velocities already zero, no pins) it is bit-identical to the per-node
+ * `pin(i,x,y,false); unpin(i,false)` pair this used to loop — including its idempotence, which is
+ * what lets the plan stay in the ref after being applied: StrictMode builds twice from the same
+ * plan and the second build produces exactly the same layout as the first.
+ *
+ * Across the worker boundary it is also the difference between one postMessage and one per node —
+ * at 50k bodies, one transferred buffer instead of 100,000 messages.
+ *
+ * The per-node loop survives as the documented FALLBACK for a backend that does not implement the
+ * optional method (the contract keeps it optional; webgl/webgpu/the Q16 twin do not have it).
+ */
+export function applySeedPlan(k: ForceKernel, plan: SeedPlan): void {
+  if (k.seedPositions) {
+    const buffer = k.positions().slice()          // a copy: never hand the kernel its own array back
+    for (const [id, position] of plan.positions) {
+      const index = k.indexOf(id)
+      if (index < 0) continue
+      buffer[2 * index] = position.x
+      buffer[2 * index + 1] = position.y
+    }
+    // `alpha` is passed even though `initParams` already carried it into init(): the two agree by
+    // construction, and stating it here is what makes the seed's energy explicit at the seam that
+    // owns it — and correct for a backend whose init ignored the field.
+    k.seedPositions(buffer, plan.alpha !== undefined ? { alpha: plan.alpha } : undefined)
+    return
+  }
+  for (const [id, position] of plan.positions) {
+    const index = k.indexOf(id)
+    if (index < 0) continue
+    k.pin(index, position.x, position.y, false)
+    k.unpin(index, false)
+  }
+}
+
+/**
+ * THE MUTABLE STATE the build routine and the handle share.
+ *
+ * These were four separate refs. They are one object because the build routine below — the part
+ * with the async contract worth proving (token orphaning, seed-after-init, dispose-on-unmount) —
+ * is then a plain function that can be driven from a node test with a stub kernel, instead of
+ * something reachable only through a React renderer this project has no test infrastructure for.
+ * Refs are just React's spelling of exactly this object.
+ */
+export interface KernelSlots {
+  /** The published kernel, or null before the first build / while an async one is still coming. */
+  kernel: ForceKernel | null
+  /** Dense kernel index -> node id, replaced wholesale on each publish. */
+  ids: string[]
+  /** An async step is in flight; a re-entrant tick is dropped rather than double-stepped. */
+  busy: boolean
+  /** Monotonic build id. A build whose token is stale has been superseded and must not publish. */
+  token: number
+}
+
+export function createKernelSlots(): KernelSlots {
+  return { kernel: null, ids: [], busy: false, token: 0 }
+}
+
+export interface KernelBuildInput {
+  graphInput: GraphInput | null
+  /** The live merged params object — read for init, never copied into the kernel wholesale. */
+  params: ForceParams
+  seed: number
+  /** The plan the consumer left behind, UNFILTERED: the graph-identity check happens here. */
+  offeredPlan: SeedPlan | null
+  /** Test seam; production omits it and gets the real backends. */
+  createKernel?: (backend: KernelBackend) => ForceKernel
+  /** Fired only when the kernel is published from a LATER microtask (see options.onReady). */
+  onAsyncReady?: () => void
+}
+
+/**
+ * Build (or rebuild) the kernel into `slots`, returning the teardown.
+ *
+ * This is the whole lifecycle in one place, and every line of it is about the same hazard: a wasm
+ * build resolves tens of milliseconds after this function returns, and in that window the graph can
+ * change, the component can unmount, or StrictMode can mount a second copy. Two independent signals
+ * cover it — the `token` (a newer build already started) and `superseded` (this build's own teardown
+ * ran) — and a kernel that trips either is DISPOSED rather than published, which for WasmKernel
+ * terminates the worker. That is the no-leak guarantee, and it is why the teardown is safe to call
+ * at any point in the build.
+ */
+export function startKernelBuild(slots: KernelSlots, input: KernelBuildInput): () => void {
+  const { graphInput, params, seed, offeredPlan, createKernel, onAsyncReady } = input
+
+  const token = ++slots.token
+  slots.busy = false                              // drop the guard from the kernel being torn down
+  slots.kernel?.dispose()
+  slots.kernel = null
+  slots.ids = []
+
+  if (!graphInput) return () => {}
+
+  // The warm start, if the consumer left one for THIS graph. The identity check is the whole
+  // safety story (see SeedPlan): a plan for any other input is not a plan for this kernel.
+  const plan = offeredPlan && offeredPlan.input === graphInput ? offeredPlan : null
+  if (import.meta.env.DEV && offeredPlan && !plan) {
+    // Not fatal — the kernel just starts cold — but it means the layout effect that writes the
+    // plan and the passive effect that consumes it have come out of step, which is exactly the
+    // ordering assumption this seam is built on.
+    console.debug('[useForceLayout] seed plan does not match the graph being built', {
+      planNodes: offeredPlan.positions.size,
+      graphNodes: graphInput.nodes.length,
+    })
+  }
+
+  // Superseded by THIS build's own teardown (unmount, or a rebuild about to start). The token
+  // covers the other direction — a newer build that already started — so between them a late
+  // publish() can never install a kernel the component has moved on from.
+  let superseded = false
+
+  // WHICH BACKEND — decided per build, from the size of the graph about to be laid out (see
+  // src/lib/kernelBackend.ts). The QA override is read HERE, at build time, so a human can set
+  // `globalThis.KERNEL_BACKEND_OVERRIDE = 'wasm'` in the console and have the very next database
+  // switch honour it, with no reload.
+  const backend = chooseKernelBackend({
+    nodeCount: graphInput.nodes.length,
+    ...detectKernelSupport(),
+    override: normalizeKernelBackendOverride(
+      (globalThis as Record<string, unknown>)[KERNEL_BACKEND_OVERRIDE_KEY]
+      ?? import.meta.env.VITE_KERNEL_BACKEND_OVERRIDE,
+    ),
+  })
+
+  const k = createKernel
+    ? createKernel(backend)
+    : backend === 'wasm' ? new WasmKernel() : new BarnesHutKernel()
+  // init() is synchronous for BarnesHutKernel and a promise for WasmKernel (worker spawn + wasm
+  // compile + the init round-trip); the token check is what makes the async case safe.
+  //
+  // The alpha override has to ride the params COPY handed to init(): the kernel reads
+  // `params.alpha` exactly once, there (barnesHut.ts init), and every other way in — setParams —
+  // reheats to a full 1, which is the opposite of what a warm start is asking for. The copy is
+  // discardable: `handle.setParams` writes through to both objects, and alpha is never read from
+  // it again.
+  const initParams = plan?.alpha !== undefined ? { ...params, alpha: plan.alpha } : params
+  const pending: unknown = k.init(graphInput, initParams, seed)
+  const publish = () => {
+    // THE STALE-ASYNC GUARD, finally load-bearing (see the essay above).
+    if (superseded || token !== slots.token) { k.dispose(); return }
+    // `ids` is derived from the SAME deterministic buildIndex the kernel used internally, which
+    // is why dense index i and ids[i] agree without the kernel exposing its own id array.
+    slots.ids = buildIndex(graphInput).ids
+    slots.kernel = k
+    // SEED AFTER INIT, always — the kernel has to exist before it can be told where to start, and
+    // on the async path that is a later microtask than the one this build began on.
+    if (plan) applySeedPlan(k, plan)
+    // Only the async path notifies (see UseForceLayoutOptions.onReady): on the synchronous path
+    // the consumer's own effects have not run yet and will find the kernel waiting for them.
+    if (pending instanceof Promise) onAsyncReady?.()
+  }
+  if (pending instanceof Promise) pending.then(publish)
+  else publish()
+
+  return () => {
+    superseded = true                             // a late publish() now no-ops
+    if (slots.kernel === k) {
+      slots.kernel = null
+      slots.ids = []
+    }
+    k.dispose()                                   // WasmKernel: terminates the worker
+    slots.busy = false
+  }
+}
+
+/**
+ * THE IMPERATIVE HANDLE, built over the slots.
+ *
+ * Extracted from the hook for the same reason the build routine was: this is where the async
+ * contract is actually consumed (the `busy` guard, the promise branch in `tick`), and a node test
+ * driving a stub kernel through it proves more than a comment does. `params` is the LIVE merged
+ * params object — mutated in place by `setParams`, never replaced — so a later rebuild inherits
+ * every accumulated tweak.
+ */
+export function createLayoutHandle(slots: KernelSlots, params: ForceParams): ForceLayoutHandle {
+  return {
+    // A getter, not a snapshot: a publish swaps `slots.ids`, and a frame callback holding this
+    // handle must see the new array rather than the one from the previous graph.
+    get ids() { return slots.ids },
+
+    indexOf(id) {
+      return slots.kernel ? slots.kernel.indexOf(id) : -1
+    },
+
+    readPositions() {
+      return slots.kernel ? slots.kernel.positions() : null
+    },
+
+    tick() {
+      const k = slots.kernel
+      if (!k) return false
+      // A step is still in flight (async backend only — a synchronous step clears `busy` before
+      // tick returns, so this branch is dead for ts-bh). Do NOT double-step; but do NOT report
+      // "nothing moved" either, or the frame loop can park on top of a reply that has not landed
+      // and freeze the picture one step short. The kernel's own alpha mirror is the honest answer
+      // to "is this sim still advancing".
+      if (slots.busy) return !k.isSettled
+      if (k.isSettled) return false
+      slots.busy = true
+      // BarnesHutKernel.step is synchronous and returns void; WasmKernel's is a worker round-trip
+      // and returns a promise. ForceKernel allows both.
+      const result: unknown = k.step(1)
+      if (result instanceof Promise) {
+        // Only the tick that still owns the CURRENT kernel clears the guard; a rebuild that
+        // disposed this kernel mid-step owns the reset instead (otherwise a never-resolving step
+        // — which is exactly what a terminated worker leaves behind — would freeze the next sim).
+        const clear = () => { if (k === slots.kernel) slots.busy = false }
+        result.then(clear, clear)
+        // ONE FRAME OF LATENCY, and it is the whole async story in one line: the positions this
+        // frame is about to read are the PREVIOUS step's, because this step's reply is still
+        // crossing the worker boundary. Every consumer already honours a <=1-frame contract — band
+        // centroids, transition ghosts and the bbox all derive from `readPositions()` — so they are
+        // uniformly one step stale rather than inconsistent with each other.
+        //
+        // `!k.isSettled` and not `false`: WasmKernel advances its CPU-side alpha mirror
+        // SYNCHRONOUSLY inside step() (before the await), so by here it already knows whether the
+        // sim is still hot. Reporting that is what lets the caller's park test work identically for
+        // both backends — and what stops the loop parking on a reply still in flight.
+        return !k.isSettled
+      }
+      if (k === slots.kernel) slots.busy = false
+      // step() flips isSettled at the TOP of its loop and breaks WITHOUT integrating, so the step
+      // that trips the threshold moved nothing — report it as "did not advance" and let the caller
+      // park on this frame instead of burning another one.
+      return !k.isSettled
+    },
+
+    isSettled() {
+      const k = slots.kernel
+      return !k || k.isSettled
+    },
+
+    reheat() {
+      // The kernel has no public reheat; setParams({}) re-warms alpha to 1 via reheatAlpha() and
+      // Object.assign of an empty partial leaves every field intact. OPTIONAL on the contract:
+      // WasmKernel omits setParams entirely (params are baked into the worker's Rust Sim at
+      // fg_init), so on that backend a reheat is a no-op until a live `fg_set_params` exists.
+      slots.kernel?.setParams?.({})
+    },
+
+    setParams(partial) {
+      Object.assign(params, partial)
+      slots.kernel?.setParams?.(partial)          // re-warms alpha inside the kernel
+    },
+
+    pin(id, x, y, reheat = true) {
+      const k = slots.kernel
+      if (!k) return false
+      const i = k.indexOf(id)
+      if (i < 0) return false
+      k.pin(i, x, y, reheat)                      // reheats unless told otherwise
+      return true
+    },
+
+    unpin(id, reheat = true) {
+      const k = slots.kernel
+      if (!k) return false
+      const i = k.indexOf(id)
+      if (i < 0) return false
+      k.unpin(i, reheat)                          // reheats unless told otherwise
+      return true
+    },
+
+    setAlphaTarget(target) {
+      // Optional on the ForceKernel contract (a backend with baked-in params cannot honour it);
+      // a backend without it simply keeps decaying toward its build-time target.
+      slots.kernel?.setAlphaTarget?.(target)
+    },
+  }
+}
+
+export function useForceLayout({
+  graphInput, params, seed = 1, seedPlanRef, onReady, createKernel,
+}: UseForceLayoutOptions): ForceLayoutHandle {
+  // CREATED ONCE, for the component's whole lifetime — `useState` with a lazy initializer rather
+  // than `useRef`, because both objects are read inside `useMemo`/`useEffect` bodies and reading a
+  // ref's `.current` from a render-phase closure is exactly what react-hooks/refs (rightly) rejects.
+  // Neither is ever set: the state slot is a stable identity, and both objects are MUTATED in place.
+  const [slots] = useState(createKernelSlots)
   // The live merged params object. Mutated in place (like useForce's `params`) so a later
   // rebuild inherits every accumulated tweak.
-  const paramsRef = useRef<ForceParams>({ ...DEFAULT_PARAMS, ...params })
+  const [liveParams] = useState<ForceParams>(() => ({ ...DEFAULT_PARAMS, ...params }))
 
-  const idsRef = useRef<string[]>([])
+  // Mirrored (useLatest writes from an effect declared BEFORE the build effect, so it is current
+  // by the time the build effect of the same commit runs) so neither callback's identity can
+  // rebuild the kernel. A consumer passing a fresh arrow every render must not tear down a worker.
+  const onReadyRef = useLatest(onReady)
+  const createKernelRef = useLatest(createKernel)
 
   // One handle object for the component's whole lifetime: the consumer registers a rAF callback
   // that closes over it, and that callback must keep seeing the current kernel after a rebuild.
-  // Every member reaches through a ref, so even if React ever discarded this memo the fresh
-  // handle would observe exactly the same state.
-  const handle = useMemo<ForceLayoutHandle>(() => {
-    return {
-      // A getter, not a snapshot: the build effect swaps idsRef, and a frame callback holding
-      // this handle must see the new array rather than the one from the previous graph.
-      get ids() { return idsRef.current },
+  // Every member reaches through the slots object, so a rebuild is invisible to the holder.
+  const handle = useMemo(() => createLayoutHandle(slots, liveParams), [slots, liveParams])
 
-      indexOf(id) {
-        return kernelRef.current ? kernelRef.current.indexOf(id) : -1
-      },
-
-      readPositions() {
-        return kernelRef.current ? kernelRef.current.positions() : null
-      },
-
-      tick() {
-        const k = kernelRef.current
-        if (!k || busyRef.current) return false
-        if (k.isSettled) return false
-        busyRef.current = true
-        // BarnesHutKernel.step is synchronous and returns void; ForceKernel allows a promise so
-        // a future wasm/gpu backend drops in unchanged. Keep both paths.
-        const result: unknown = k.step(1)
-        if (result instanceof Promise) {
-          const clear = () => { if (k === kernelRef.current) busyRef.current = false }
-          result.then(clear, clear)
-          return false                              // positions land on a later frame
-        }
-        if (k === kernelRef.current) busyRef.current = false
-        // step() flips isSettled at the TOP of its loop and breaks WITHOUT integrating, so the
-        // step that trips the threshold moved nothing — report it as "did not advance" and let
-        // the caller park on this frame instead of burning another one.
-        return !k.isSettled
-      },
-
-      isSettled() {
-        const k = kernelRef.current
-        return !k || k.isSettled
-      },
-
-      reheat() {
-        // The kernel has no public reheat; setParams({}) re-warms alpha to 1 via reheatAlpha()
-        // and Object.assign of an empty partial leaves every field intact.
-        kernelRef.current?.setParams?.({})
-      },
-
-      setParams(partial) {
-        Object.assign(paramsRef.current, partial)
-        kernelRef.current?.setParams?.(partial)     // re-warms alpha inside the kernel
-      },
-
-      pin(id, x, y, reheat = true) {
-        const k = kernelRef.current
-        if (!k) return false
-        const i = k.indexOf(id)
-        if (i < 0) return false
-        k.pin(i, x, y, reheat)                      // reheats unless told otherwise
-        return true
-      },
-
-      unpin(id, reheat = true) {
-        const k = kernelRef.current
-        if (!k) return false
-        const i = k.indexOf(id)
-        if (i < 0) return false
-        k.unpin(i, reheat)                          // reheats unless told otherwise
-        return true
-      },
-
-      setAlphaTarget(target) {
-        // Optional on the ForceKernel contract (a backend with baked-in params cannot honour it);
-        // a backend without it simply keeps decaying toward its build-time target.
-        kernelRef.current?.setAlphaTarget?.(target)
-      },
-    }
-  }, [])
-
-  // Build / rebuild. Runs on graphInput identity change and on seed change. StrictMode mounts
-  // this twice; the cleanup bumps buildToken so the first kernel is disposed and never published.
-  useEffect(() => {
-    const token = ++buildTokenRef.current
-    busyRef.current = false                         // drop the guard from the kernel being torn down
-    kernelRef.current?.dispose()
-    kernelRef.current = null
-    idsRef.current = []
-
-    if (!graphInput) return
-
-    // The warm start, if the consumer left one for THIS graph. The identity check is the whole
-    // safety story (see SeedPlan): a plan for any other input is not a plan for this kernel.
-    const offered = seedPlanRef?.current ?? null
-    const plan = offered && offered.input === graphInput ? offered : null
-    if (import.meta.env.DEV && offered && !plan) {
-      // Not fatal — the kernel just starts cold — but it means the layout effect that writes the
-      // plan and the passive effect that consumes it have come out of step, which is exactly the
-      // ordering assumption this seam is built on.
-      console.debug('[useForceLayout] seed plan does not match the graph being built', {
-        planNodes: offered.positions.size,
-        graphNodes: graphInput.nodes.length,
-      })
-    }
-
-    // Superseded by THIS effect's own cleanup (unmount, or a rebuild about to start). The token
-    // covers the other direction — a newer build that already started — so between them a late
-    // publish() can never install a kernel the component has moved on from.
-    let superseded = false
-
-    const k = new BarnesHutKernel()
-    // init() is synchronous for this backend; the ForceKernel contract allows a promise, and the
-    // token check is what makes the async case safe.
-    //
-    // The alpha override has to ride the params COPY handed to init(): the kernel reads
-    // `params.alpha` exactly once, there (barnesHut.ts init), and every other way in — setParams —
-    // reheats to a full 1, which is the opposite of what a warm start is asking for. The copy is
-    // discardable: `handle.setParams` writes through to both objects, and alpha is never read from
-    // it again.
-    const initParams = plan?.alpha !== undefined ? { ...paramsRef.current, alpha: plan.alpha } : paramsRef.current
-    const pending: unknown = k.init(graphInput, initParams, seed)
-    const publish = () => {
-      if (superseded || token !== buildTokenRef.current) { k.dispose(); return }
-      // `ids` is derived from the SAME deterministic buildIndex the kernel used internally, which
-      // is why dense index i and ids[i] agree without the kernel exposing its own id array.
-      idsRef.current = buildIndex(graphInput).ids
-      kernelRef.current = k
-      if (!plan) return
-      // pin-then-unpin is a complete, exact, zero-velocity, alpha-neutral position write from
-      // outside the sim, and it is IDEMPOTENT — which is what lets the plan stay in the ref after
-      // it has been applied. StrictMode builds this kernel twice from the same plan and the second
-      // build produces exactly the same layout as the first.
-      for (const [id, position] of plan.positions) {
-        const index = k.indexOf(id)
-        if (index < 0) continue
-        k.pin(index, position.x, position.y, false)
-        k.unpin(index, false)
-      }
-    }
-    if (pending instanceof Promise) pending.then(publish)
-    else publish()
-
-    return () => {
-      superseded = true                             // a late publish() now no-ops
-      if (kernelRef.current === k) {
-        kernelRef.current = null
-        idsRef.current = []
-      }
-      k.dispose()
-      busyRef.current = false
-    }
-  }, [graphInput, seed, seedPlanRef])
+  // Build / rebuild. Runs on graphInput identity change and on seed change. StrictMode mounts this
+  // twice; the cleanup bumps the build token so the first kernel is disposed and never published.
+  // The whole body lives in startKernelBuild (above) so the lifecycle it implements can be proved
+  // in a node test without a React renderer.
+  useEffect(() => startKernelBuild(slots, {
+    graphInput,
+    params: liveParams,
+    seed,
+    offeredPlan: seedPlanRef?.current ?? null,
+    createKernel: createKernelRef.current,
+    onAsyncReady: () => onReadyRef.current?.(),
+  }),
+  // The two callback mirrors are refs — stable for the component's lifetime — and are listed only
+  // to satisfy exhaustive-deps. Neither can trigger a rebuild.
+  [graphInput, seed, seedPlanRef, onReadyRef, createKernelRef, slots, liveParams])
 
   // Live param tuning. Field-wise comparison so a fresh `params` literal each render does not
   // reheat the sim; only a value that really moved calls setParams (which re-warms alpha to 1).
   useEffect(() => {
     if (!params) return
-    const live = paramsRef.current
+    const live = liveParams
     const changed: Partial<ForceParams> = {}
     let any = false
     for (const key of TUNABLE_KEYS) {

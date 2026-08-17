@@ -1,4 +1,4 @@
-// Vendored from unstoppable@996723a — packages/force/src/core/forces.test.ts — verbatim
+// Vendored from unstoppable@ec3ef40 — packages/force/src/core/forces.test.ts — verbatim
 import { describe, it, expect } from "vitest";
 import { ReferenceKernel } from "./forces";
 import { buildIndex } from "./graph";

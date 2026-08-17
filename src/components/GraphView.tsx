@@ -2,7 +2,7 @@
 // https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
 // `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
 // the state it was ported from and are deliberately not re-verified against upstream drift.
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { GraphNode, NormalizedGraphData, NormalizedGraphLink } from '../types/graph.ts'
 import { isExpanderNode, parseClusterNodeId } from '../graph/clusters.ts'
 import { graphCsrArrays } from '../graph/csr.ts'
@@ -522,7 +522,19 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       ? toBandForceInput(graphData, id => parseClusterNodeId(id)?.level === bandSpec.from)
       : toForceGraphInput(graphData)
   ), [graphData, bandSpec])
-  const layout = useForceLayout({ graphInput: layoutGraphInput, params: layoutParams, seed: FORCE_SEED, seedPlanRef })
+  // THE ASYNC-KERNEL WAKE-UP. Above a size threshold useForceLayout builds a WasmKernel — a module
+  // worker that takes tens of milliseconds to spawn and compile. It lands AFTER the seed-and-start
+  // effect below has already run, found `readPositions()` null, and returned without waking the rAF
+  // loop; nothing else would ever wake it, and the picture would sit on the outgoing frame forever.
+  // Bumping this counter re-runs that effect against the kernel that has just appeared. It is never
+  // fired on the main-thread path (see UseForceLayoutOptions.onReady), so a ts-bh graph swap costs
+  // exactly the renders it always did — one async build, one extra render.
+  const [kernelEpoch, setKernelEpoch] = useState(0)
+  const handleKernelReady = useCallback(() => setKernelEpoch(epoch => epoch + 1), [])
+  const layout = useForceLayout({
+    graphInput: layoutGraphInput, params: layoutParams, seed: FORCE_SEED, seedPlanRef,
+    onReady: handleKernelReady,
+  })
 
   // Only structural inputs rebuild the graph. `getEdgeColor` is listed because edge
   // styling is still baked into the graph, but the parent memoizes it with no
@@ -1410,6 +1422,10 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
   // rather than every node stacked at the origin. It also runs the first label pass, so the paint
   // the style effect is about to trigger already carries the right label set.
   useEffect(() => {
+    // `kernelEpoch` is a pure re-run trigger, not a value: an async (wasm) kernel publishes after
+    // this effect has already bailed on the null buffer below, and the bump is the only signal that
+    // it is now there to seed from. Read explicitly so the dependency is honest.
+    void kernelEpoch
     const positions = layout.readPositions()
     if (!positions) return
     // The kernel owns every position, transition or not — and because it was WARM-SEEDED from the
@@ -1440,7 +1456,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     }
     runLabelPass()
     wakeLoop()
-  }, [attrsById, layout, seedBBox, wakeLoop, displayedBBox, runLabelPass, applyBandNow])
+  }, [attrsById, layout, seedBBox, wakeLoop, displayedBBox, runLabelPass, applyBandNow, kernelEpoch])
 
   // A layoutParams change is folded into the kernel by useForceLayout's own param effect
   // (which runs first) and reheats alpha there. All that is left is to wake the loop so a
