@@ -30,8 +30,6 @@ import { buildIndex } from '../lib/sage/force/core/graph.ts'
 import { beginBboxEase, bboxesEqual, stepBboxEase } from '../lib/bboxEase.ts'
 import { CAMERA_ANIMATE_DEFAULTS, createCameraTween, resolveCameraEasing } from '../lib/cameraTween.ts'
 import type { BBoxEase } from '../lib/bboxEase.ts'
-import { pickEdgeAt, pickNodeAt } from '../lib/cpuPicking.ts'
-import type { PickEdgeSpec } from '../lib/cpuPicking.ts'
 import { createDragMapping, sameCameraState } from '../lib/dragMapping.ts'
 import type { CameraStateLike, DimensionsLike, DragMapping, Point } from '../lib/dragMapping.ts'
 import { createFrameInbox } from '../lib/frameInbox.ts'
@@ -71,6 +69,11 @@ import type { TweenTarget } from '../lib/sage/field/lod/keyedTween.ts'
 import type { ForceParams } from '../lib/sage/force/core/types.ts'
 import { viewportAffine } from '../render/viewTransform.ts'
 import { FIT_DURATION_MS, SIGMA_SETTINGS, STAGE_PADDING } from '../render/settings.ts'
+import { MouseCaptor } from '../input/mouseCaptor.ts'
+import type { CaptorPort } from '../input/mouseCaptor.ts'
+import { InteractionDispatcher } from '../input/interactionDispatcher.ts'
+import { PickCache } from '../input/pickCache.ts'
+import type { PickCacheGraph } from '../input/pickCache.ts'
 
 // What lives in the graph itself: structure and position. Node styling is applied per
 // refresh by the nodeReducer instead, so label/color/size/highlight changes no longer
@@ -491,14 +494,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   //     runs) and from the frame's camera-reading branch — so a stationary pointer can never
   //     hold the loop awake.
   const pointerRef = useRef<Point | null>(null)
-  const pickCacheRef = useRef<{
-    gen: number
-    px: number
-    py: number
-    node: string | null
-    edge: string | null
-  } | null>(null)
-  const pickGenRef = useRef(0)
+  const pickCacheRef = useRef<PickCache | null>(null)
   const pickPostedRef = useRef(false)
   // The construction effect's poster (a closure over the renderer); the frame reaches it here.
   const postPickBeforeRef = useRef<(() => void) | null>(null)
@@ -937,7 +933,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // forever. (The `raf.before` precompute runs BEFORE this bump, so its cache entry reads as
     // one generation old for the queries that arrive between this frame and the next — inside
     // the freshness window by construction.)
-    pickGenRef.current += 1
+    pickCacheRef.current?.bump()
     // Consume the highlight flag up front; a re-set during this frame (sigma emits synchronously
     // from inside a render) is caught by the park veto below, like a late inbox post.
     const highlightsDirty = highlightsDirtyRef.current
@@ -1668,16 +1664,6 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // and refills the cache. A `raf.before` hook precomputes at the latest pointer position
     // once per frame while the pointer or the camera is moving, so the steady-state cost of a
     // wheel or hover burst is one scan per FRAME instead of one readback per EVENT.
-    const PICK_EPSILON_PX = 1
-    // Scratch: world positions of the displayed surface, refilled per compute; grown, never
-    // shrunk. Plus the per-picture edge list (paint order, endpoint indices), rebuilt only when
-    // the renderer's graph changes identity.
-    let pickPositions = new Float32Array(0)
-    let pickEdges: { graph: unknown; edges: PickEdgeSpec[] } | null = null
-
-    // Effective drawn size with the reducer's exact resolution; <= hidden floor reads as 0
-    // (unhittable) — sigma's programs zero a hidden item's slots, so it was never in the
-    // picking buffer either.
     const pickSizeOf = (id: string): number => {
       const latest = latestPropsRef.current
       const transition = transitionRef.current
@@ -1686,135 +1672,64 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       return size <= TRANSITION_HIDE_BELOW ? 0 : size
     }
 
-    // ONE full answer for one position, stored as the cache. The surface is the flex surface —
-    // the displayed node set in paint order (the union's during a transition, ghosts included:
-    // ghosts are drawn, so ghosts are pickable, exactly as they were in the picking buffer).
-    const computePickAt = (px: number, py: number) => {
-      const cache = { gen: pickGenRef.current, px, py, node: null as string | null, edge: null as string | null }
-      pickCacheRef.current = cache
-      const surface = flexSurfaceRef.current
-      if (!surface || surface.ids.length === 0) return cache
-      // E1: the same closed-form affine as runLabelPass — over the LIVE camera state so a pick
-      // during a pan is not a frame behind (the pick cache's one-generation tolerance absorbs
-      // the rest). One consistent frame: the pinned bbox feeds both the normalisation and the
-      // graphDimensions, which the old probe path could not guarantee.
-      const box = customBBoxRef.current
-      if (!box) return cache
-      const cameraState = camera.getState()
-      const affine = viewportAffine({
-        bbox: box,
-        camera: cameraState,
-        dimensions: renderer.getDimensions(),
-        padding: STAGE_PADDING,
-      })
-      if (!affine) return cache
-      const ids = surface.ids
-      if (pickPositions.length < ids.length * 2) pickPositions = new Float32Array(ids.length * 2)
-      for (let i = 0; i < ids.length; i++) {
-        const attrs = surface.attrsById.get(ids[i])
-        // No attrs (a swap racing a query): parked far off-screen, like the label pass — it
-        // loses every hit instead of winning them all from the origin.
-        pickPositions[2 * i] = attrs ? attrs.x : Number.MAX_SAFE_INTEGER
-        pickPositions[2 * i + 1] = attrs ? attrs.y : Number.MAX_SAFE_INTEGER
-      }
-      const ratio = cameraState.ratio
-      cache.node = pickNodeAt({ px, py, positions: pickPositions, ids, sizeOf: pickSizeOf, affine, ratio })
-      const graphOnRenderer = renderer.getGraph()
-      if (!pickEdges || pickEdges.graph !== graphOnRenderer) {
-        const indexOf = new Map(ids.map((id, index) => [id, index] as const))
-        const edges: PickEdgeSpec[] = []
-        // forEachEdge iterates the CSR edge order — exactly the order the edge program draws in,
-        // which is the order last-hit-wins has to run in.
-        graphOnRenderer.forEachEdge((edge, attrs, source, target) => {
-          const sourceIndex = indexOf.get(source)
-          const targetIndex = indexOf.get(target)
-          if (sourceIndex === undefined || targetIndex === undefined) return
-          const size = attrs.size
-          edges.push({ key: edge, source: sourceIndex, target: targetIndex, size: typeof size === 'number' ? size : 1 })
-        })
-        pickEdges = { graph: graphOnRenderer, edges }
-      }
-      cache.edge = pickEdgeAt({ px, py, positions: pickPositions, ids, edges: pickEdges.edges, sizeOf: pickSizeOf, affine, ratio })
-      // The commit-window guard: between the swap effects, the surface can briefly describe the
-      // INCOMING picture while the renderer still holds the outgoing graph. An id the current
-      // graph does not contain would crash sigma's handleMove (nodeDataCache[id].hidden), so a
-      // non-member answer is dropped — stock could never name one, its buffer held only drawn
-      // items. Sub-frame window; the next compute answers from consistent state.
-      if (cache.node && !graphOnRenderer.hasNode(cache.node)) cache.node = null
-      return cache
+    // --- E3 session 1: own the interaction dispatch ----------------------------------------
+    // The PICKING REDIRECT is replaced outright: the fork's GPU pixel-readback hit-testing and
+    // its bindEventHandlers hover machine are gone in favour of OUR captor + dispatcher over the
+    // CPU picking cache (src/input/{mouseCaptor,pickCache,interactionDispatcher}.ts). The renderer
+    // stays sigma's for now (E4 owns it); the captors drive its camera through the narrow port.
+    const camera = renderer.getCamera()
+
+    // Kill sigma's own mouse + touch captors on the instance. The dispatcher now owns the whole
+    // interaction surface; sigma's captors would double-handle (and double-kill on kill()).
+    renderer.getMouseCaptor().kill()
+    renderer.getTouchCaptor().kill()
+
+    // THE CAPTOR PORT — the narrow surface our captors drive sigma's still-live camera through.
+    // viewportToFramedGraph / getViewportZoomedState / getDimensions delegate to the fork's OWN
+    // methods (the renderer still is sigma) so gesture feel is byte-identical; getCamera hands out
+    // the (patched) camera, so wheel/double-click zoom and pan inertia ride the owned raf tween.
+    const port: CaptorPort = {
+      getCamera: () => renderer.getCamera(),
+      viewportToFramedGraph: point => renderer.viewportToFramedGraph(point),
+      getViewportZoomedState: (pos, ratio) => renderer.getViewportZoomedState(pos, ratio),
+      getDimensions: () => renderer.getDimensions(),
     }
 
-    const cachedPickAt = (px: number, py: number) => {
-      const cache = pickCacheRef.current
-      if (
-        cache
-        && pickGenRef.current - cache.gen <= 1
-        && Math.abs(px - cache.px) <= PICK_EPSILON_PX
-        && Math.abs(py - cache.py) <= PICK_EPSILON_PX
-      ) return cache
-      return computePickAt(px, py)
-    }
+    // THE CPU PICK CACHE — the in-tree computePickAt/cachedPickAt + generation bump, extracted to
+    // src/input/pickCache.ts. Same cache/suspend/freshness discipline; the dispatcher's hover and
+    // interaction listeners plus the app's raf.before precompute all serve through it.
+    const pickCache = new PickCache({
+      getSurface: () => flexSurfaceRef.current,
+      sizeOf: pickSizeOf,
+      getFrame: () => {
+        const box = customBBoxRef.current
+        if (!box) return null
+        return {
+          bbox: box,
+          camera: camera.getState(),
+          dimensions: renderer.getDimensions(),
+          padding: STAGE_PADDING,
+        }
+      },
+      getGraph: () => renderer.getGraph() as unknown as PickCacheGraph,
+    })
+    pickCacheRef.current = pickCache
 
-    const pickPriv = renderer as unknown as {
-      getNodeAtPosition(position: { x: number; y: number }): string | null
-      getEdgeAtPoint(x: number, y: number): string | null
-    }
-    pickPriv.getNodeAtPosition = position => cachedPickAt(position.x, position.y).node
-    pickPriv.getEdgeAtPoint = (x, y) => cachedPickAt(x, y).edge
-
-    // THE PICKING DRAW, RETIRED. The buffer those methods read was drawn EAGERLY: every
-    // Program.render() drew the whole scene a SECOND time into the picking framebuffer
-    // (program.ts:334-347 — the "On ignore list" anonymous frames inside render), and every
-    // render() re-allocated the picking textures first (sigma.ts:1281 -> resetWebGLTexture,
-    // :334-350). Nothing reads that buffer any more, so this instance stops paying for it:
-    //   - each program's pickProgram is released (mirroring rendering/utils killProgram) and
-    //     nulled — Program.render() skips the picking pass entirely on a null pickProgram
-    //     (program.ts:337), halving its draw calls;
-    //   - pickingLayers is cleared, so render() (:1281) and resize() (:2032) stop recreating
-    //     the per-layer picking textures, and the current textures are deleted.
-    // Programs are registered ONLY at construction here (registerNode/EdgeProgram, sigma.ts
-    // :219-229; re-registration happens only through setSettings with new program classes,
-    // which this app never calls), so the retirement holds for the renderer's whole life.
-    // kill() stays safe: killProgram is guarded on a non-null pickProgram (program.ts:144).
-    interface PickProgramInfo {
-      gl: WebGLRenderingContext
-      program: WebGLProgram
-      vertexShader: WebGLShader
-      fragmentShader: WebGLShader
-      buffer: WebGLBuffer
-    }
-    const glPriv = renderer as unknown as {
-      nodePrograms: Record<string, { pickProgram: PickProgramInfo | null }>
-      edgePrograms: Record<string, { pickProgram: PickProgramInfo | null }>
-      pickingLayers: Set<string>
-      textures: Record<string, WebGLTexture>
-      webGLContexts: Record<string, WebGLRenderingContext>
-    }
-    const dropPickProgram = (holder: { pickProgram: PickProgramInfo | null }) => {
-      const info = holder.pickProgram
-      if (!info) return
-      info.gl.deleteShader(info.vertexShader)
-      info.gl.deleteShader(info.fragmentShader)
-      info.gl.deleteProgram(info.program)
-      info.gl.deleteBuffer(info.buffer)
-      holder.pickProgram = null
-    }
-    for (const type of Object.keys(glPriv.nodePrograms)) dropPickProgram(glPriv.nodePrograms[type])
-    for (const type of Object.keys(glPriv.edgePrograms)) dropPickProgram(glPriv.edgePrograms[type])
-    for (const layer of glPriv.pickingLayers) {
-      const texture = glPriv.textures[layer]
-      if (texture) {
-        glPriv.webGLContexts[layer]?.deleteTexture(texture)
-        delete glPriv.textures[layer]
-      }
-    }
-    glPriv.pickingLayers.clear()
+    // Mount OUR MouseCaptor on the same overlay element sigma's own captors used (its "mouse"
+    // canvas), so the fork's `e.target === this.container` rule keeps meaning what it always
+    // meant, and coordinates are measured against the same box.
+    const mouseLayer = (renderer as unknown as { elements: Record<string, HTMLElement> }).elements.mouse
+    const mouseCaptor = new MouseCaptor(mouseLayer, port)
+    const dispatcher = new InteractionDispatcher(mouseCaptor, pickCache, () => {
+      highlightsDirtyRef.current = true
+      wakeLoopRef.current()
+    })
 
     // The seed effect ran first and already computed the frame for this graph; apply it before
     // anything can paint an auto-rescaled view.
     if (customBBoxRef.current) renderer.setCustomBBox(customBBoxRef.current)
 
-    renderer.on('clickNode', ({ node }) => {
+    dispatcher.on('clickNode', ({ node }) => {
       // Swallow the click that trails a drag (see dragRef / lib/dragState.ts).
       if (dragRef.current.moved) return
       // Mid-band, the midpoint law decides what a click means (lib/bandFrame.ts bandClickTarget):
@@ -1829,16 +1744,14 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // BEFORE the flag check on :255, and the handler never consults it), so these fire on every
     // mousemove of every drag as well as on plain hover. One frame of latency on a hover highlight
     // is not perceptible; any synchronous work per mousemove is.
-    renderer.on('enterEdge', ({ edge }) => {
+    dispatcher.on('enterEdge', ({ edge }) => {
       hoveredEdgeRef.current = edge
       wakeLoopRef.current()
     })
-    renderer.on('leaveEdge', () => {
+    dispatcher.on('leaveEdge', () => {
       hoveredEdgeRef.current = null
       wakeLoopRef.current()
     })
-
-    const camera = renderer.getCamera()
 
     // THE CAMERA TWEEN REDIRECT — the second instance patch, absorbing the fork's last built-in
     // rAF chain into the singleton loop. Camera.animate() on the fork drives its own
@@ -1938,7 +1851,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // camera move. The captor's own gestures are unambiguous: wheel (zoom), double-click (zoom),
     // and a body-move while the button is down and no NODE drag is in flight (pan — a node drag
     // calls preventSigmaDefault, so the camera never moves for one).
-    const captor = renderer.getMouseCaptor()
+    const captor = mouseCaptor
     const disarmFit = () => { fitPendingRef.current = false }
     const disarmOnPan = () => { if (isCameraPan(dragRef.current, captor.isMouseDown)) disarmFit() }
     captor.on('wheel', disarmFit)
@@ -1957,7 +1870,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     const pickBefore = () => {
       pickPostedRef.current = false
       const pointer = pointerRef.current
-      if (pointer) computePickAt(pointer.x, pointer.y)
+      if (pointer) pickCache.precompute(pointer.x, pointer.y)
     }
     const postPickBefore = () => {
       if (pickPostedRef.current) return
@@ -2092,11 +2005,11 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       finishBBoxEaseRef.current()
       buildDragMapping(null)
     }
-    renderer.on('downNode', ({ node, event }) => { onPressDown(node, event.original) })
-    renderer.on('downStage', ({ event }) => { onPressDown(null, event.original) })
-    renderer.on('downEdge', ({ event }) => { onPressDown(null, event.original) })
+    dispatcher.on('downNode', ({ node, event }) => { onPressDown(node, event.original) })
+    dispatcher.on('downStage', ({ event }) => { onPressDown(null, event.original) })
+    dispatcher.on('downEdge', ({ event }) => { onPressDown(null, event.original) })
 
-    renderer.on('moveBody', ({ event }) => {
+    dispatcher.on('moveBody', ({ event }) => {
       const drag = dragRef.current
       if (!drag.nodeId) return
       // THE PHANTOM-DRAG GATE. handleDown sets isMouseDown for the LEFT button only but emits
@@ -2134,9 +2047,9 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       wakeLoopRef.current()
     })
 
-    renderer.on('upNode', endDrag)
-    renderer.on('upStage', endDrag)
-    renderer.on('upEdge', endDrag)
+    dispatcher.on('upNode', endDrag)
+    dispatcher.on('upStage', endDrag)
+    dispatcher.on('upEdge', endDrag)
     // A drag whose mouseup lands in another window never reaches the captor at all. Deliberately
     // NOT mouseleave: leaving the container mid-drag is normal (the captor listens on document for
     // exactly that reason), and ending the drag there would break dragging past the stage edge.
@@ -2176,6 +2089,10 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       transitionRef.current = null
       bandRef.current = null
       tweenLayerRef.current?.clear()
+      // The dispatcher's captor listeners and the captor's DOM listeners must both die with this
+      // mount (a StrictMode re-mount must not double-fire).
+      dispatcher.kill()
+      mouseCaptor.kill()
       renderer.kill()
       rendererRef.current = null
     }
