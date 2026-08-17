@@ -71,6 +71,7 @@ import { viewportAffine } from '../render/viewTransform.ts'
 import { FIT_DURATION_MS, SIGMA_SETTINGS, STAGE_PADDING } from '../render/settings.ts'
 import { MouseCaptor } from '../input/mouseCaptor.ts'
 import type { CaptorPort } from '../input/mouseCaptor.ts'
+import { TouchCaptor } from '../input/touchCaptor.ts'
 import { InteractionDispatcher } from '../input/interactionDispatcher.ts'
 import { PickCache } from '../input/pickCache.ts'
 import type { PickCacheGraph } from '../input/pickCache.ts'
@@ -1690,9 +1691,10 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // the (patched) camera, so wheel/double-click zoom and pan inertia ride the owned raf tween.
     const port: CaptorPort = {
       getCamera: () => renderer.getCamera(),
-      viewportToFramedGraph: point => renderer.viewportToFramedGraph(point),
+      viewportToFramedGraph: (point, override) => renderer.viewportToFramedGraph(point, override),
       getViewportZoomedState: (pos, ratio) => renderer.getViewportZoomedState(pos, ratio),
       getDimensions: () => renderer.getDimensions(),
+      getStagePadding: () => STAGE_PADDING,
     }
 
     // THE CPU PICK CACHE — the in-tree computePickAt/cachedPickAt + generation bump, extracted to
@@ -1720,10 +1722,13 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // meant, and coordinates are measured against the same box.
     const mouseLayer = (renderer as unknown as { elements: Record<string, HTMLElement> }).elements.mouse
     const mouseCaptor = new MouseCaptor(mouseLayer, port)
+    // Touch binds to the root container (as the fork did — touch.ts constructor takes the same
+    // container sigma hands both captors) so touchstart/touchcancel land on the widest surface.
+    const touchCaptor = new TouchCaptor(renderer.getContainer(), port)
     const dispatcher = new InteractionDispatcher(mouseCaptor, pickCache, () => {
       highlightsDirtyRef.current = true
       wakeLoopRef.current()
-    })
+    }, touchCaptor)
 
     // The seed effect ran first and already computed the frame for this graph; apply it before
     // anything can paint an auto-rescaled view.
@@ -2093,6 +2098,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       // mount (a StrictMode re-mount must not double-fire).
       dispatcher.kill()
       mouseCaptor.kill()
+      touchCaptor.kill()
       renderer.kill()
       rendererRef.current = null
     }

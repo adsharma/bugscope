@@ -19,6 +19,7 @@
 import { cleanMouseCoords, TypedEmitter } from './captorUtils.ts'
 import type { MouseCoordsLike, TouchCoordsLike } from './captorUtils.ts'
 import type { MouseCaptor } from './mouseCaptor.ts'
+import type { TouchCaptor } from './touchCaptor.ts'
 import type { PickCache } from './pickCache.ts'
 
 // ---------------------------------------------------------------------------------------------
@@ -72,6 +73,7 @@ export class InteractionDispatcher extends TypedEmitter<DispatcherEvents> {
   hoveredEdge: string | null = null
 
   private readonly mouseCaptor: MouseCaptor
+  private readonly touchCaptor?: TouchCaptor
   private readonly pickCache: PickCache
   private readonly onHighlightDirty: () => void
 
@@ -79,9 +81,11 @@ export class InteractionDispatcher extends TypedEmitter<DispatcherEvents> {
     mouseCaptor: MouseCaptor,
     pickCache: PickCache,
     onHighlightDirty: () => void,
+    touchCaptor?: TouchCaptor,
   ) {
     super()
     this.mouseCaptor = mouseCaptor
+    this.touchCaptor = touchCaptor
     this.pickCache = pickCache
     this.onHighlightDirty = onHighlightDirty
 
@@ -95,10 +99,21 @@ export class InteractionDispatcher extends TypedEmitter<DispatcherEvents> {
     mouseCaptor.on('mouseup', this.handleUp)
     mouseCaptor.on('mouseleave', this.handleLeave)
     mouseCaptor.on('mouseenter', this.handleEnter)
+
+    // Touch wiring — the fork's bindEventHandlers touch table (sigma.ts:545-551).
+    if (touchCaptor) {
+      touchCaptor.on('touchdown', this.handleDown)
+      touchCaptor.on('touchdown', this.handleMove)
+      touchCaptor.on('touchup', this.handleUp)
+      touchCaptor.on('touchmove', this.handleMove)
+      touchCaptor.on('tap', this.handleClick)
+      touchCaptor.on('doubletap', this.handleDoubleClick)
+      touchCaptor.on('touchmove', this.handleMoveBody)
+    }
   }
 
-  /** Remove every listener registered on the mouse captor. Call alongside the captor's own
-   *  kill() (a StrictMode re-mount must not double-fire). */
+  /** Remove every listener registered on the mouse (+ optional touch) captor. Call alongside the
+   *  captors' own kill() (a StrictMode re-mount must not double-fire). */
   kill(): void {
     const c = this.mouseCaptor
     c.removeListener('mousemove', this.handleMove)
@@ -111,6 +126,17 @@ export class InteractionDispatcher extends TypedEmitter<DispatcherEvents> {
     c.removeListener('mouseup', this.handleUp)
     c.removeListener('mouseleave', this.handleLeave)
     c.removeListener('mouseenter', this.handleEnter)
+
+    const t = this.touchCaptor
+    if (t) {
+      t.removeListener('touchdown', this.handleDown)
+      t.removeListener('touchdown', this.handleMove)
+      t.removeListener('touchup', this.handleUp)
+      t.removeListener('touchmove', this.handleMove)
+      t.removeListener('tap', this.handleClick)
+      t.removeListener('doubletap', this.handleDoubleClick)
+      t.removeListener('touchmove', this.handleMoveBody)
+    }
   }
 
   // --- handlers (aria-live) ----------------------------------------------------------------

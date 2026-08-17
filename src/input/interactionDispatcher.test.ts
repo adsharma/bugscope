@@ -7,9 +7,10 @@ import { InteractionDispatcher } from './interactionDispatcher.ts'
 import type { DispatcherEvents } from './interactionDispatcher.ts'
 import type { SigmaNodeEventPayload, SigmaEdgeEventPayload } from './interactionDispatcher.ts'
 import { MouseCaptor } from './mouseCaptor.ts'
+import { TouchCaptor } from './touchCaptor.ts'
 import { getMouseCoords } from './captorUtils.ts'
 import type { CaptorPort, CameraLike } from './mouseCaptor.ts'
-import type { MouseCoordsLike } from './captorUtils.ts'
+import type { MouseCoordsLike, TouchCoordsLike } from './captorUtils.ts'
 
 type AnyListener = (...args: unknown[]) => void
 let mouseCaptor: MouseCaptor
@@ -40,6 +41,7 @@ beforeEach(() => {
     viewportToFramedGraph: (p) => ({ x: p.x, y: p.y }),
     getViewportZoomedState: (_pos, ratio) => ({ x: 0, y: 0, ratio, angle: 0 }),
     getDimensions: () => ({ width: 800, height: 600 }),
+    getStagePadding: () => 30,
   }
   mouseCaptor = new MouseCaptor(container, port)
   spies = {} as Record<string, ReturnType<typeof vi.fn>>
@@ -171,6 +173,40 @@ describe('InteractionDispatcher — stage enter/leave + moveBody', () => {
     // even off-node positions relay
     mouseCaptor.emit('mousemovebody', coords(500, 500))
     expect(spies.moveBody).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('InteractionDispatcher — touch wiring (sigma.ts:545-551)', () => {
+  let touchCaptor: TouchCaptor
+  let tdispatcher: InteractionDispatcher
+  let tspies: Record<string, ReturnType<typeof vi.fn>>
+
+  beforeEach(() => {
+    // Earlier hover tests permanently re-mock pickCache.nodeAt; restore the canonical hit shape.
+    pickCache.nodeAt.mockImplementation((x: number, y: number) => (Math.abs(x - 10) < 5 && Math.abs(y - 10) < 5 ? 'n1' : null))
+    pickCache.edgeAt.mockImplementation((x: number, y: number) => (Math.abs(x - 10) < 5 && Math.abs(y - 20) < 5 ? 'e1' : null))
+    const port: CaptorPort = {
+      getCamera: () => camera,
+      viewportToFramedGraph: (p) => ({ x: p.x, y: p.y }),
+      getViewportZoomedState: (_pos, ratio) => ({ x: 0, y: 0, ratio, angle: 0 }),
+      getDimensions: () => ({ width: 800, height: 600 }),
+      getStagePadding: () => 30,
+    }
+    touchCaptor = new TouchCaptor(container, port)
+    tdispatcher = new InteractionDispatcher(mouseCaptor, pickCache as never, () => {}, touchCaptor)
+    tspies = {}
+    for (const name of ['clickNode', 'enterNode', 'moveBody']) tspies[name] = vi.fn()
+    for (const [name, spy] of Object.entries(tspies)) tdispatcher.on(name as keyof DispatcherEvents, spy as never)
+  })
+
+  it('a tap maps to the click interaction (tap -> clickNode over a node)', () => {
+    touchCaptor.emit('tap', getMouseCoords({ clientX: 10, clientY: 10 } as unknown as MouseEvent, container) as unknown as TouchCoordsLike)
+    expect(tspies.clickNode).toHaveBeenCalledTimes(1)
+  })
+
+  it('touchmove drives the hover machine (touchmove -> handleMove)', () => {
+    touchCaptor.emit('touchmove', getMouseCoords({ clientX: 10, clientY: 10 } as unknown as MouseEvent, container) as unknown as TouchCoordsLike)
+    expect(tspies.enterNode).toHaveBeenCalledTimes(1)
   })
 })
 

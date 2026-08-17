@@ -73,10 +73,13 @@ export interface CameraLike {
  *  over the owned GraphRenderer. */
 export interface CaptorPort {
   getCamera(): CameraLike
-  viewportToFramedGraph(point: CoordinatesLike): CoordinatesLike
+  /** The touch captor uses the override form `viewportToFramedGraph(point, { cameraState })`
+   *  (touch.ts assertion) — the second argument is optional so the mouse captor never pays for it. */
+  viewportToFramedGraph(point: CoordinatesLike, override?: { cameraState: CameraStateLike }): CoordinatesLike
   getViewportZoomedState(pos: CoordinatesLike, ratio: number): CameraStateLike
   getDimensions(): DimensionsLike
-  getStagePadding?(): number
+  /** The fork reads this as renderer.getSetting('stagePadding') (touch.ts:242). */
+  getStagePadding(): number
 }
 
 // ---------------------------------------------------------------------------------------------
