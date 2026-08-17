@@ -1,6 +1,19 @@
 import { createDisclosure, DISCLOSURE_DEFAULTS, type Disclosure, type DisclosureLevers } from './disclosure.ts'
-import { minRingForOrbit, type ParentOrbit } from './orbit.ts'
-import { buildAntigravityField, createAntigravityField, type AntigravityField } from './field.ts'
+import {
+  minRingForOrbit,
+  ORBIT_CAPACITY_DEFAULT,
+  ORBIT_DEPTH_DEFAULT,
+  ORBIT_PAD_DEFAULT,
+  type OrbitRank,
+  type ParentOrbit,
+} from './orbit.ts'
+import {
+  ANTIGRAVITY_RADIAL_STRENGTH_DEFAULT,
+  ANTIGRAVITY_RING_DEFAULT,
+  buildAntigravityField,
+  createAntigravityField,
+  type AntigravityField,
+} from './field.ts'
 import type { ForceParams } from '../sage/force/core/types.ts'
 import { WHEEL_DELTA_Y_FACTOR } from '../../render/settings.ts'
 
@@ -14,35 +27,149 @@ import { WHEEL_DELTA_Y_FACTOR } from '../../render/settings.ts'
 // thing it adds is the order they run in and the refs they read.
 
 /**
- * The levers the HeaderBar drives. Deliberately NOT DisclosureLevers: three of these are RELATIVE
- * (multipliers on the module's own default), because the wheel-unit constants in disclosure.ts are
- * first-guess scaffolding denominated in raw deltaY units and nothing here may bake an absolute feel
- * claim on top of them. `1` is always "the module's default, untouched".
+ * EVERY KNOB THE MODE HAS, in one bag — the shape lib/leverSchema.ts describes and the LeverPanel
+ * drives. ABSOLUTE, as of the first calibration session: the four header selects that preceded this
+ * were RELATIVE multipliers on the physics module's own defaults, because there was no range to show
+ * a real number against. A panel with real ranges is exactly that missing surface, so every value
+ * here is now the value the physics receives, and each default IS the landed constant it replaces
+ * (asserted in mode.test.ts and leverSchema.test.ts).
+ *
+ * The wheel-unit numbers (escapeGain, kickGain, wheelDeltaClamp) are STILL first-guess scaffolding
+ * denominated in raw deltaY — going absolute changed the control, not the calibration. Their ranges
+ * are deliberately wide and nothing here retunes them.
  */
+/**
+ * How far from a node's disk a stage wheel still counts as aimed at it, in viewport px.
+ *
+ * A ring's seats are small and the gaps between them are not, so requiring a hit would make the
+ * gesture a marksmanship test. 0 disables the fallback outright (a wheel that misses every disk is
+ * then simply inert — the mode never gives the wheel back to the camera except on ctrl/cmd).
+ */
+export const ANTIGRAVITY_WHEEL_STAGE_SLOP_PX = 24
+
+/**
+ * Â's reference length, as a fraction of the viewport's SHORT side: Â = 1 when the host's exclusion
+ * disk RADIUS reaches this many px. At 0.5 that is "the disk fills the viewport".
+ *
+ * Inert at the default lever (apparentEase 0 ⇒ the whole term drops out of effectiveBarrier), which
+ * is why a reference chosen for defensibility rather than for feel is safe to pin here: the first
+ * session that turns the lever up is the one that gets to argue with it — through `apparentRef`.
+ */
+export const ANTIGRAVITY_APPARENT_REF_FRACTION = 0.5
+
 export interface AntigravityLevers {
-  /** Multiplier on DISCLOSURE_DEFAULTS.escapeGain — how much scrolling one escape costs. */
-  escapeGain: number
-  /** Multiplier on DISCLOSURE_DEFAULTS.kickGain — how hard a shove expels the neighbourhood. */
-  kickGain: number
-  /** Seats per ring before the "+N more" remainder takes over (orbit.ts's absolute capacity). */
-  orbitCapacity: number
-  /** How much apparent size eases the barrier. ABSOLUTE (well.ts's own 0..1 blend weight). */
+  // --- the wells (well.ts / disclosure.ts) ---------------------------------------------------
+  /** Well stiffness (well.ts W). Scales both escape bars linearly. */
+  wellDepth: number
+  /** Nominal barrier qb0, before the apparent-size ease and the room veto. */
+  escapeBarrier: number
+  /** Per-frame velocity loss. The well clamps it to WELL_DAMPING_FLOOR whatever is set here. */
+  escapeDamping: number
+  /** Floor for the EFFECTIVE barrier, after the ease and the veto (disclosure's qbMin). */
+  barrierFloor: number
+  /** Snap distance to an endpoint — the park guarantee's arrival tolerance. */
+  deadband: number
+  /** How much apparent size eases the barrier. 0 ⇒ apparent size ignored. */
   apparentEase: number
+  /** Â's reference length as a fraction of the viewport SHORT side (see apparentOf). */
+  apparentRef: number
+  /** How hard a crowded neighbourhood resists further opening. 0 ⇒ no veto. */
+  roomVeto: number
+  // --- the wheel (raw deltaY units — placeholders, see the header) ----------------------------
+  /** Drive per unit of accumulated wheel delta, in multiples of the escape bar. */
+  escapeGain: number
+  /** Per-EVENT |Δ| cap, so one absurd event cannot commit on its own. */
+  wheelDeltaClamp: number
+  /** Kick added per unit of wheel delta — the expelling charge burst. */
+  kickGain: number
+  /** Kick saturation: chargeMul[host] never exceeds 1 + kickMax. */
+  kickMax: number
+  /** Per-frame kick decay. */
+  kickDecay: number
+  // --- the geometry (orbit.ts / graph.ts): a change here REBUILDS THE PICTURE -----------------
+  /** Seats per ring before the "+N more" remainder takes over. */
+  orbitCapacity: number
+  /** Levels below a node that contribute to its packed size. */
+  orbitDepth: number
+  /** Area-packing gap (orbit.ts pad). */
+  ringPad: number
+  /** What earns a seat when a parent has more children than a ring holds. */
+  orbitRank: OrbitRank
+  // --- the field (field.ts) ------------------------------------------------------------------
+  /** Ring radius multiple, before `effectiveRing`'s per-orbit floor is taken over it. */
+  ring: number
+  /** applyRadial pull strength. */
+  radialStrength: number
+  // --- the gesture surface ------------------------------------------------------------------
+  /** How far from a disk a stage wheel still counts as aimed at it, in viewport px. */
+  wheelStageSlop: number
+  /** Press-drag moves a NODE instead of panning the camera (AntigravityView.dragMode). */
+  dragNodes: boolean
+  // --- the frame and the camera (the calibration session's directives 1 and 3) ---------------
+  /**
+   * Does the pinned frame keep breathing in-mode? FALSE by default: in the lab the camera holds
+   * still, physics is the only animator, and a push that shoves content past the frame edge is
+   * supposed to leave it there (the user pans). True restores the grow-only re-pin, the settle
+   * re-aim and the bbox ease — today's behaviour — for the case where a frozen frame is worse.
+   */
+  autoFrame: boolean
+  /** Camera ratio applied ONCE at mode entry. See ANTIGRAVITY_DEFAULT_ZOOM for the semantics. */
+  zoom: number
 }
+
+/**
+ * THE ZOOM THE MODE OPENS AT, and the one thing about it to read twice.
+ *
+ * This is a sigma-convention `ratio` (src/render/camera.ts): 1 is the fit of the pinned frame,
+ * ratio > 1 is zoomed OUT, ratio < 1 is zoomed IN. So 1.1 means "the pinned frame plus ~10% margin"
+ * — deliberate headroom for the first push, since the frame no longer breathes to make room.
+ *
+ * If what was wanted was 110% zoomed IN, the lever is the answer: drop it to ~0.9. Pinning a
+ * defensible reading here and making it a live knob is cheaper than guessing right.
+ */
+export const ANTIGRAVITY_DEFAULT_ZOOM = 1.1
 
 export const ANTIGRAVITY_LEVER_DEFAULTS: AntigravityLevers = {
-  escapeGain: 1,
-  kickGain: 1,
-  orbitCapacity: 9,
-  apparentEase: 0,
+  wellDepth: DISCLOSURE_DEFAULTS.W,
+  escapeBarrier: DISCLOSURE_DEFAULTS.qb0,
+  escapeDamping: DISCLOSURE_DEFAULTS.damping,
+  barrierFloor: DISCLOSURE_DEFAULTS.qbMin,
+  deadband: DISCLOSURE_DEFAULTS.deadband,
+  apparentEase: DISCLOSURE_DEFAULTS.apparentEase,
+  apparentRef: ANTIGRAVITY_APPARENT_REF_FRACTION,
+  roomVeto: DISCLOSURE_DEFAULTS.roomVeto,
+  escapeGain: DISCLOSURE_DEFAULTS.escapeGain,
+  wheelDeltaClamp: DISCLOSURE_DEFAULTS.wheelDeltaClamp,
+  kickGain: DISCLOSURE_DEFAULTS.kickGain,
+  kickMax: DISCLOSURE_DEFAULTS.kickMax,
+  kickDecay: DISCLOSURE_DEFAULTS.kickDecay,
+  orbitCapacity: ORBIT_CAPACITY_DEFAULT,
+  orbitDepth: ORBIT_DEPTH_DEFAULT,
+  ringPad: ORBIT_PAD_DEFAULT,
+  orbitRank: 'size',
+  ring: ANTIGRAVITY_RING_DEFAULT,
+  radialStrength: ANTIGRAVITY_RADIAL_STRENGTH_DEFAULT,
+  wheelStageSlop: ANTIGRAVITY_WHEEL_STAGE_SLOP_PX,
+  dragNodes: false,
+  autoFrame: false,
+  zoom: ANTIGRAVITY_DEFAULT_ZOOM,
 }
 
-/** Turn the relative levers into the absolute DisclosureLevers the physics takes. */
-export function toDisclosureLevers(levers: AntigravityLevers): Partial<DisclosureLevers> {
+/** The physics half of the bag, in the shape disclosure.ts's constructor takes. */
+export function toDisclosureLevers(levers: AntigravityLevers): DisclosureLevers {
   return {
-    escapeGain: DISCLOSURE_DEFAULTS.escapeGain * levers.escapeGain,
-    kickGain: DISCLOSURE_DEFAULTS.kickGain * levers.kickGain,
+    W: levers.wellDepth,
+    qb0: levers.escapeBarrier,
+    damping: levers.escapeDamping,
+    qbMin: levers.barrierFloor,
     apparentEase: levers.apparentEase,
+    roomVeto: levers.roomVeto,
+    escapeGain: levers.escapeGain,
+    wheelDeltaClamp: levers.wheelDeltaClamp,
+    kickGain: levers.kickGain,
+    kickMax: levers.kickMax,
+    kickDecay: levers.kickDecay,
+    deadband: levers.deadband,
   }
 }
 
@@ -66,25 +193,6 @@ export const ANTIGRAVITY_LAYOUT_PARAMS = {
 export const ANTIGRAVITY_GESTURE_ALPHA = 0.5
 /** What alpha decays TOWARD while a gesture is live — d3's drag shape, one level up. */
 export const ANTIGRAVITY_GESTURE_ALPHA_TARGET = 0.3
-
-/**
- * How far from a node's disk a stage wheel still counts as aimed at it, in viewport px.
- *
- * A ring's seats are small and the gaps between them are not, so requiring a hit would make the
- * gesture a marksmanship test. 0 disables the fallback outright (a wheel that misses every disk zooms
- * the camera, which is the pre-mode behaviour).
- */
-export const ANTIGRAVITY_WHEEL_STAGE_SLOP_PX = 24
-
-/**
- * Â's reference length, as a fraction of the viewport's SHORT side: Â = 1 when the host's exclusion
- * disk RADIUS reaches this many px. At 0.5 that is "the disk fills the viewport".
- *
- * Inert at the default lever (apparentEase 0 ⇒ the whole term drops out of effectiveBarrier), which
- * is why a reference chosen for defensibility rather than for feel is safe to pin here: the first
- * session that turns the lever up is the one that gets to argue with it.
- */
-export const ANTIGRAVITY_APPARENT_REF_FRACTION = 0.5
 
 /**
  * WHAT THE APP HANDS GraphView. Non-null means antigravity mode; null means every path in this
@@ -112,12 +220,28 @@ export interface AntigravityView {
   committed: ReadonlySet<string>
   /** The ring multiple the field is built with — already floored (see `effectiveRing`). */
   ring: number
+  /** applyRadial's pull strength — field.ts `strength`. */
+  radialStrength: number
   /** `collideRadius` in force, so the size channel can turn a multiplier into a drawn radius. */
   collideRadius: number
+  /** Â's reference fraction of the viewport short side (apparentOf `refFraction`). */
+  apparentRef: number
   /** Nearest-node slop for a wheel that misses every disk, in px. */
   wheelStageSlop: number
   /** In-mode drag policy. 'pan' (the default) hands every press-drag to the camera. */
   dragMode: 'pan' | 'node'
+  /**
+   * DOES THE FRAME BREATHE IN-MODE? False (the default) freezes it: the frame is pinned once at mode
+   * entry and neither the grow-only re-pin, the settle re-aim nor the bbox ease runs again while the
+   * mode is live — so the only thing that moves the picture is the physics and the only thing that
+   * moves the camera is the user. True restores the ladder's own breathing frame.
+   */
+  autoFrame: boolean
+  /**
+   * The camera ratio the mode OPENS at, applied once at entry and never re-applied while in-mode
+   * (see ANTIGRAVITY_DEFAULT_ZOOM for the sigma-ratio semantics).
+   */
+  zoom: number
   /** A host reached q = 1 and its children may now spawn. Bumps App's disclosure epoch. */
   onCommitted: (ids: readonly string[]) => void
 }
@@ -492,6 +616,7 @@ export function syncAntigravityState(
     orbits: view.orbits,
     state: disclosure,
     ring: view.ring,
+    strength: view.radialStrength,
   }, prev?.field ?? createAntigravityField())
   const orbitOf = new Map<string, ParentOrbit>()
   for (const orbit of view.orbits) orbitOf.set(orbit.hostId, orbit)

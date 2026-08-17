@@ -11,6 +11,7 @@ import { buildParentOrbit, minRingForOrbit, ORBIT_PAD_DEFAULT, type ParentOrbit 
 import { buildAntigravityField, createAntigravityField } from './field.ts'
 import { DISCLOSURE_DEFAULTS } from './disclosure.ts'
 import {
+  ANTIGRAVITY_DEFAULT_ZOOM,
   ANTIGRAVITY_LAYOUT_PARAMS,
   ANTIGRAVITY_LEVER_DEFAULTS,
   antigravityParams,
@@ -292,15 +293,50 @@ describe('assertModeExclusive', () => {
 })
 
 describe('the levers', () => {
-  it('are RELATIVE to the physics module\'s placeholder defaults', () => {
-    expect(toDisclosureLevers(ANTIGRAVITY_LEVER_DEFAULTS)).toEqual({
-      escapeGain: DISCLOSURE_DEFAULTS.escapeGain,
-      kickGain: DISCLOSURE_DEFAULTS.kickGain,
-      apparentEase: 0,
+  it('are ABSOLUTE, and default to the physics module\'s own values', () => {
+    // The four header selects were relative multipliers because a header has no room for a range.
+    // The panel has ranges, so every lever is now the value the physics receives — and "untouched"
+    // has to still mean exactly DISCLOSURE_DEFAULTS or the calibration session starts from a lie.
+    expect(toDisclosureLevers(ANTIGRAVITY_LEVER_DEFAULTS)).toEqual(DISCLOSURE_DEFAULTS)
+  })
+
+  it('hand every DisclosureLevers key straight through', () => {
+    const turned = toDisclosureLevers({
+      ...ANTIGRAVITY_LEVER_DEFAULTS,
+      escapeGain: 0.12,
+      kickGain: 0.02,
+      wellDepth: 2,
+      escapeBarrier: 0.45,
+      escapeDamping: 0.4,
+      barrierFloor: 0.1,
+      deadband: 0.01,
+      apparentEase: 0.5,
+      roomVeto: 0.25,
+      wheelDeltaClamp: 200,
+      kickMax: 3,
+      kickDecay: 0.95,
     })
-    const doubled = toDisclosureLevers({ ...ANTIGRAVITY_LEVER_DEFAULTS, escapeGain: 2, kickGain: 0.5 })
-    expect(doubled.escapeGain).toBeCloseTo(DISCLOSURE_DEFAULTS.escapeGain * 2, 12)
-    expect(doubled.kickGain).toBeCloseTo(DISCLOSURE_DEFAULTS.kickGain * 0.5, 12)
+    expect(turned).toEqual({
+      W: 2,
+      qb0: 0.45,
+      damping: 0.4,
+      qbMin: 0.1,
+      apparentEase: 0.5,
+      roomVeto: 0.25,
+      escapeGain: 0.12,
+      wheelDeltaClamp: 200,
+      kickGain: 0.02,
+      kickMax: 3,
+      kickDecay: 0.95,
+      deadband: 0.01,
+    })
+  })
+
+  it('open the mode at a still frame and a slightly-out zoom (the calibration directives)', () => {
+    expect(ANTIGRAVITY_LEVER_DEFAULTS.autoFrame).toBe(false)
+    expect(ANTIGRAVITY_LEVER_DEFAULTS.zoom).toBe(ANTIGRAVITY_DEFAULT_ZOOM)
+    // Sigma convention: > 1 is zoomed OUT of the pinned frame, i.e. margin for the first push.
+    expect(ANTIGRAVITY_DEFAULT_ZOOM).toBeGreaterThan(1)
   })
 
   it('turn collision ON in mode — the unit every disk and ring radius is measured in', () => {
@@ -327,10 +363,14 @@ describe('syncAntigravityState — the state that outlives a swap', () => {
         orbits: built.orbits,
         candidateIds: built.candidateIds,
         committed,
-        ring: effectiveRing(built.orbits, 1.4),
+        ring: effectiveRing(built.orbits, levers.ring),
+        radialStrength: levers.radialStrength,
         collideRadius: ANTIGRAVITY_LAYOUT_PARAMS.collideRadius,
-        wheelStageSlop: 24,
-        dragMode: 'pan',
+        apparentRef: levers.apparentRef,
+        wheelStageSlop: levers.wheelStageSlop,
+        dragMode: levers.dragNodes ? 'node' : 'pan',
+        autoFrame: levers.autoFrame,
+        zoom: levers.zoom,
         onCommitted: () => {},
       },
       kernelIds,
@@ -365,11 +405,17 @@ describe('syncAntigravityState — the state that outlives a swap', () => {
     const first = buildView(new Set())
     const state = syncAntigravityState(null, first.view, first.kernelIds)!
     state.disclosure.setQ(L1_A, 1)
-    const hotter = buildView(new Set([L1_A]), { ...ANTIGRAVITY_LEVER_DEFAULTS, escapeGain: 3 })
+    const hotter = buildView(new Set([L1_A]), { ...ANTIGRAVITY_LEVER_DEFAULTS, escapeGain: 0.12 })
     const next = syncAntigravityState(state, hotter.view, hotter.kernelIds)!
     expect(next.disclosure).not.toBe(state.disclosure)      // levers are constructor-only
     expect(next.disclosure.isCommitted(L1_A)).toBe(true)    // …but a commit is real state
-    expect(next.disclosure.tuning.escapeGain).toBeCloseTo(DISCLOSURE_DEFAULTS.escapeGain * 3, 12)
+    expect(next.disclosure.tuning.escapeGain).toBeCloseTo(0.12, 12)
+  })
+
+  it('builds the field with the radial strength the levers name', () => {
+    const soft = buildView(new Set(), { ...ANTIGRAVITY_LEVER_DEFAULTS, radialStrength: 0.25 })
+    const state = syncAntigravityState(null, soft.view, soft.kernelIds)!
+    expect(state.field.radial.strength).toBeCloseTo(0.25, 12)
   })
 
   it('keeps the same physics when the lever bag is a fresh object with the same values', () => {
@@ -457,7 +503,11 @@ describe('antigravityParams — publishing and RETRACTING the dense channels', (
       candidateIds: built.candidateIds,
       committed: new Set<string>(),
       ring: 1.4,
+      radialStrength: 0.6,
       collideRadius: 10,
+      apparentRef: 0.5,
+      autoFrame: false,
+      zoom: ANTIGRAVITY_DEFAULT_ZOOM,
       wheelStageSlop: 24,
       dragMode: 'pan',
       onCommitted: () => {},

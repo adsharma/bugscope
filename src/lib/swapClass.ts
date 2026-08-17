@@ -121,6 +121,30 @@ export function classifySwap(prev: PictureKey | null, next: PictureKey): SwapCla
   return 'incremental'
 }
 
+/**
+ * WHICH WAY A REGIME FLIP GOES, because the two directions want different cameras.
+ *
+ * A regime swap is symmetric in everything except the fit, and the fit is exactly where the first
+ * calibration session split them:
+ *
+ *   INTO antigravity — the mode is a LAB. The camera holds still, the frame is pinned once at entry,
+ *   and physics is the only thing allowed to animate (GraphView's in-mode frame freeze + the entry
+ *   zoom). A fit here would be the app taking the camera back at the very moment the user asked for
+ *   manual control of it.
+ *
+ *   BACK to the ladder — the fit STAYS, and it is not decoration: the ladder's own rung is frozen
+ *   while the mode owns the wheel, so on exit nothing else will move the camera and it is left
+ *   wherever the mode parked it. That was a real stranded-camera bug, and the fix is still right.
+ *
+ * `none` is every other swap, where nothing about the regime moved.
+ */
+export type RegimeDirection = 'none' | 'enter-antigravity' | 'exit-antigravity'
+
+export function regimeDirection(prev: PictureKey | null, next: PictureKey): RegimeDirection {
+  if (!prev || prev.regime === next.regime) return 'none'
+  return next.regime === 'antigravity' ? 'enter-antigravity' : 'exit-antigravity'
+}
+
 /** Energy floor and ceiling for an incremental swap — see swapPolicy. */
 export const INCREMENTAL_ALPHA_MIN = 0.1
 export const INCREMENTAL_ALPHA_MAX = 0.4
@@ -143,7 +167,11 @@ export const MORPH_SURVIVOR_ALPHA = 0.1
  * reshuffles underneath them. The morph branch reads it as a boolean: births need room to fan out
  * (0.3), a pure-survivor morph must barely stir (0.1).
  */
-export function swapPolicy(kind: SwapClass, birthFraction: number): SwapPolicy {
+export function swapPolicy(
+  kind: SwapClass,
+  birthFraction: number,
+  regime: RegimeDirection = 'none',
+): SwapPolicy {
   switch (kind) {
     case 'fresh':
       return { warmSeed: false, alpha: 1, preserveFrame: false, armFit: true }
@@ -158,8 +186,17 @@ export function swapPolicy(kind: SwapClass, birthFraction: number): SwapPolicy {
     // and the mode owns the wheel on the other. It stays its own row because the two are different
     // events — the DEV swap log has to say which one happened, and a policy that should diverge
     // later (a regime flip is the one non-fresh swap where a hard re-pin is arguable) must be able to.
+    //
+    // AND IT DID DIVERGE, on the fit and only on the fit: entering antigravity mode arms NOTHING (the
+    // lab's camera is the user's), leaving it keeps the fit it always had (nothing else would move a
+    // camera the mode parked). See RegimeDirection for the full statement of both halves.
     case 'regime':
-      return { warmSeed: true, alpha: 0.3, preserveFrame: true, armFit: true }
+      return {
+        warmSeed: true,
+        alpha: 0.3,
+        preserveFrame: true,
+        armFit: regime !== 'enter-antigravity',
+      }
     case 'morph':
       return {
         warmSeed: true,

@@ -1,0 +1,329 @@
+import type { AntigravityLevers } from './antigravity/mode.ts'
+import { ANTIGRAVITY_LEVER_DEFAULTS } from './antigravity/mode.ts'
+
+// THE LEVER SCHEMA — a control surface described as DATA rather than as JSX.
+//
+// Ported (as a PATTERN, not as code) from space-client's controls/levers.ts: one flat
+// `{key, label, kind, channel, section, default}` record per knob, and a generic panel
+// (src/components/LeverPanel.tsx) that projects the list. What that buys, and why it is worth a
+// module of its own:
+//
+//   * ADDING A KNOB IS ADDING A ROW. The four antigravity selects this replaces were four hand-written
+//     `<label><select>` blocks in HeaderBar plus three module-level option arrays; the twelve-odd
+//     values the physics actually takes were simply unreachable, which is what the first calibration
+//     session ran into.
+//   * THE RANGE IS PART OF THE SPEC. A number with no min/max is a number nobody can turn safely, and
+//     it is exactly why the header's four levers had to be RELATIVE multipliers (see mode.ts
+//     AntigravityLevers). With real ranges they can be — and now are — absolute.
+//   * THE CHANNEL IS TESTABLE. `channel` names WHICH consumption path carries a lever, which used to
+//     live only in prose. It is what App's wiring reads to decide where a value goes, and what a test
+//     can assert about it.
+//
+// THE THREE CHANNELS, i.e. the three ways a value reaches the running picture:
+//
+//   'sim'         The live force-parameter channel. Merged into GraphView's `layoutParams`, diffed
+//                 field-by-field by useForceLayout (`diffTunableParams`) and pushed through
+//                 `setParams` — no kernel rebuild, no re-seed, effect on the very next frame.
+//   'physics'     The antigravity view object (mode.ts AntigravityView). A change re-creates the
+//                 `Disclosure` and re-projects the field (GraphView's levers effect →
+//                 syncAntigravityState), which re-seeds every committed host and DROPS ANY PEEK IN
+//                 FLIGHT. Pre-existing behaviour, documented at syncAntigravityState; a peek springs
+//                 shut when you stop pushing anyway.
+//   'structural'  Inputs to `buildAntigravityGraph`. A change rebuilds the PICTURE (a new node set, a
+//                 new kernel, a warm-seeded swap) — the most expensive of the three, and the reason
+//                 capacity/depth/pad/rank are tagged apart from the rest.
+//
+// THE THREE SECTIONS are the panel's own grouping, and they partition the schema: 'force' is the
+// kernel's own parameters (visible always), 'antigravity' the mode's physics and geometry, 'camera'
+// the frame/camera behaviour the first calibration session asked for. The last two only exist in-mode.
+//
+// NOT HERE, DELIBERATELY:
+//   * `alphaTarget`, though it is a TUNABLE_KEY. The gesture's own energy lifecycle owns it
+//     (mode.ts ANTIGRAVITY_GESTURE_ALPHA_TARGET, applied through `layout.setAlphaTarget`), so a lever
+//     writing the same slot through `setParams` would fight the wheel for it every frame.
+//   * PRESETS and localStorage. space-client's `presets.ts` is the obvious follow-up; v1 is a live
+//     surface, not a saved one.
+
+export type LeverValue = number | boolean | string
+export type LeverChannel = 'sim' | 'physics' | 'structural'
+export type LeverSection = 'force' | 'antigravity' | 'camera'
+
+interface LeverBase<K extends string> {
+  key: K
+  label: string
+  channel: LeverChannel
+  section: LeverSection
+  /** One line the panel shows as a tooltip. */
+  hint?: string
+}
+
+export interface RangeLever<K extends string = string> extends LeverBase<K> {
+  kind: 'range'
+  min: number
+  max: number
+  step: number
+  default: number
+}
+
+export interface ToggleLever<K extends string = string> extends LeverBase<K> {
+  kind: 'toggle'
+  default: boolean
+}
+
+export interface SelectLever<K extends string = string> extends LeverBase<K> {
+  kind: 'select'
+  options: readonly { value: string; label?: string }[]
+  default: string
+}
+
+export type LeverSpec<K extends string = string> = RangeLever<K> | ToggleLever<K> | SelectLever<K>
+export type LeverSchema<T> = readonly LeverSpec<Extract<keyof T, string>>[]
+
+/**
+ * Every lever's default, keyed by its own key — the initial value object for a panel.
+ *
+ * The cast is the sanctioned one (space-client's `defaultsOf` carries the same note): every key
+ * written is `keyof T` by construction, because the schema's own element type says so.
+ */
+export function defaultsOf<T>(schema: LeverSchema<T>): T {
+  const out: Record<string, LeverValue> = {}
+  for (const lever of schema) out[lever.key] = lever.default
+  return out as T
+}
+
+/** The values whose lever rides `channel`, read from the LIVE values object (never the defaults). */
+export function pickChannel<T>(
+  values: T,
+  schema: LeverSchema<T>,
+  channel: LeverChannel,
+): Partial<T> {
+  const out: Partial<T> = {}
+  for (const lever of schema) {
+    if (lever.channel !== channel) continue
+    out[lever.key] = values[lever.key]
+  }
+  return out
+}
+
+// ---- THE FORCE SECTION ---------------------------------------------------------------------------
+// One row per TUNABLE_KEYS member (hooks/useForceLayout.ts) except `alphaTarget` — see the header.
+// Every default is that key's DEFAULT_PARAMS value, asserted in leverSchema.test.ts so the schema
+// cannot drift from the kernel's own idea of "untouched".
+//
+// `collideRadius` is the one key with no DEFAULT_PARAMS entry, because the kernel spells "no
+// collision" as ABSENT rather than as zero (see diffTunableParams). Its 0 here means exactly that,
+// and App drops a zero rather than sending it — so the slider reads honestly out of mode, where
+// collision is off, and in-mode it reads the 10 the mode's preset turns it on with.
+
+/** The force-layout parameters this panel drives. Keys are `ForceParams` keys, verbatim. */
+export interface ForceLeverValues {
+  charge: number
+  linkDistance: number
+  linkStrength: number
+  centerStrength: number
+  velocityDecay: number
+  alphaDecay: number
+  alphaMin: number
+  collideRadius: number
+  dt: number
+  theta: number
+}
+
+export const FORCE_LEVER_SCHEMA: LeverSchema<ForceLeverValues> = [
+  {
+    kind: 'range', key: 'charge', label: 'charge', channel: 'sim', section: 'force',
+    min: -300, max: 0, step: 1, default: -30,
+    hint: 'Many-body repulsion. Softened to −10 in antigravity mode, where the rings do the arranging.',
+  },
+  {
+    kind: 'range', key: 'linkDistance', label: 'link distance', channel: 'sim', section: 'force',
+    min: 5, max: 200, step: 1, default: 30,
+    hint: 'Edge rest length. The app itself asks for 40 in the data view and 150 in the schema view.',
+  },
+  {
+    kind: 'range', key: 'linkStrength', label: 'link strength', channel: 'sim', section: 'force',
+    min: 0, max: 2, step: 0.05, default: 1,
+  },
+  {
+    kind: 'range', key: 'centerStrength', label: 'center pull', channel: 'sim', section: 'force',
+    min: 0, max: 0.5, step: 0.005, default: 0.05,
+  },
+  {
+    kind: 'range', key: 'velocityDecay', label: 'velocity decay', channel: 'sim', section: 'force',
+    min: 0, max: 0.95, step: 0.01, default: 0.4,
+  },
+  {
+    kind: 'range', key: 'alphaDecay', label: 'alpha decay', channel: 'sim', section: 'force',
+    min: 0.002, max: 0.2, step: 0.002, default: 0.0228,
+    hint: 'How fast the layout cools. 0.06 in antigravity mode — the gesture tail.',
+  },
+  {
+    kind: 'range', key: 'alphaMin', label: 'alpha min', channel: 'sim', section: 'force',
+    min: 0.0002, max: 0.05, step: 0.0002, default: 0.001,
+    hint: 'The energy the sim parks at.',
+  },
+  {
+    kind: 'range', key: 'collideRadius', label: 'collide radius', channel: 'sim', section: 'force',
+    min: 0, max: 40, step: 1, default: 0,
+    hint: '0 turns collision OFF (the kernel spells that as absent). 10 in antigravity mode, where it '
+      + 'is the unit every disk and ring radius is measured in.',
+  },
+  {
+    kind: 'range', key: 'dt', label: 'timestep', channel: 'sim', section: 'force',
+    min: 0.1, max: 2, step: 0.05, default: 1,
+  },
+  {
+    kind: 'range', key: 'theta', label: 'barnes-hut θ', channel: 'sim', section: 'force',
+    min: 0.1, max: 2, step: 0.05, default: 0.9,
+    hint: 'Approximation angle of the ts-bh backend. Larger is faster and coarser.',
+  },
+]
+
+// ---- THE ANTIGRAVITY + CAMERA SECTIONS -----------------------------------------------------------
+// Every default is read off ANTIGRAVITY_LEVER_DEFAULTS, which is itself assembled from the landed
+// constants (mode.ts) — so the schema cannot claim a default the physics does not have, and the
+// wheel-unit placeholders stay placeholders: the ranges below are wide on purpose and retune nothing.
+
+const AG = ANTIGRAVITY_LEVER_DEFAULTS
+
+export const ANTIGRAVITY_LEVER_SCHEMA: LeverSchema<AntigravityLevers> = [
+  // --- the wells ---
+  {
+    kind: 'range', key: 'escapeGain', label: 'escape gain', channel: 'physics', section: 'antigravity',
+    min: 0.005, max: 0.2, step: 0.001, default: AG.escapeGain,
+    hint: 'Drive per unit of wheel delta — how much scrolling one commit costs. Raw-deltaY placeholder.',
+  },
+  {
+    kind: 'range', key: 'escapeBarrier', label: 'escape barrier', channel: 'physics', section: 'antigravity',
+    min: 0.20, max: 0.50, step: 0.01, default: AG.escapeBarrier,
+    hint: 'qb0 — where the well flips from springing shut to falling open.',
+  },
+  {
+    kind: 'range', key: 'wellDepth', label: 'well depth', channel: 'physics', section: 'antigravity',
+    min: 0.4, max: 2.5, step: 0.05, default: AG.wellDepth,
+    hint: 'W — scales both escape bars linearly.',
+  },
+  {
+    kind: 'range', key: 'escapeDamping', label: 'escape damping', channel: 'physics', section: 'antigravity',
+    min: 0.18, max: 0.50, step: 0.01, default: AG.escapeDamping,
+    hint: 'Per-frame velocity loss. 0.18 is the floor the well clamps to — below it a sub-barrier push '
+      + 'integrates its way over the top anyway.',
+  },
+  {
+    kind: 'range', key: 'barrierFloor', label: 'barrier floor', channel: 'physics', section: 'antigravity',
+    min: 0.01, max: 0.20, step: 0.01, default: AG.barrierFloor,
+    hint: 'How low the ease and the veto may pull the effective barrier.',
+  },
+  {
+    kind: 'range', key: 'deadband', label: 'deadband', channel: 'physics', section: 'antigravity',
+    min: 0.0005, max: 0.02, step: 0.0005, default: AG.deadband,
+    hint: 'Snap distance to 0 or 1 — the park guarantee\'s arrival tolerance.',
+  },
+  // --- the wheel ---
+  {
+    kind: 'range', key: 'wheelDeltaClamp', label: 'wheel clamp', channel: 'physics', section: 'antigravity',
+    min: 20, max: 400, step: 5, default: AG.wheelDeltaClamp,
+    hint: 'Per-EVENT cap in raw deltaY, so one momentum fling cannot commit on its own.',
+  },
+  {
+    kind: 'range', key: 'kickGain', label: 'kick gain', channel: 'physics', section: 'antigravity',
+    min: 0, max: 0.05, step: 0.001, default: AG.kickGain,
+    hint: 'How hard a push expels the neighbourhood. Raw-deltaY placeholder.',
+  },
+  {
+    kind: 'range', key: 'kickMax', label: 'kick max', channel: 'physics', section: 'antigravity',
+    min: 0, max: 5, step: 0.1, default: AG.kickMax,
+    hint: 'Kick saturation: chargeMul never exceeds 1 + this.',
+  },
+  {
+    kind: 'range', key: 'kickDecay', label: 'kick decay', channel: 'physics', section: 'antigravity',
+    min: 0.85, max: 0.98, step: 0.005, default: AG.kickDecay,
+  },
+  // --- the two picture signals ---
+  {
+    kind: 'range', key: 'apparentEase', label: 'apparent ease', channel: 'physics', section: 'antigravity',
+    min: 0, max: 1, step: 0.05, default: AG.apparentEase,
+    hint: 'How much a host that already fills the screen lowers its own barrier. 0 ignores apparent size.',
+  },
+  {
+    kind: 'range', key: 'apparentRef', label: 'apparent ref', channel: 'physics', section: 'antigravity',
+    min: 0.1, max: 1.5, step: 0.05, default: AG.apparentRef,
+    hint: 'Â = 1 when a host\'s disk radius reaches this fraction of the viewport\'s short side.',
+  },
+  {
+    kind: 'range', key: 'roomVeto', label: 'room veto', channel: 'physics', section: 'antigravity',
+    min: 0, max: 1, step: 0.05, default: AG.roomVeto,
+    hint: 'How hard a neighbourhood that has not budged resists further opening. 0 = no veto.',
+  },
+  // --- the geometry (a change here rebuilds the picture) ---
+  {
+    kind: 'range', key: 'orbitCapacity', label: 'seats per ring', channel: 'structural', section: 'antigravity',
+    min: 3, max: 14, step: 1, default: AG.orbitCapacity,
+    hint: 'Before the "+N more" remainder takes over. Clamped to [2, 14] by orbit.ts whatever is set.',
+  },
+  {
+    kind: 'range', key: 'orbitDepth', label: 'pack depth', channel: 'structural', section: 'antigravity',
+    min: 1, max: 4, step: 1, default: AG.orbitDepth,
+    hint: 'Levels below a node that contribute to its packed footprint.',
+  },
+  {
+    kind: 'range', key: 'ringPad', label: 'pack gap', channel: 'structural', section: 'antigravity',
+    min: 1.0, max: 2.0, step: 0.05, default: AG.ringPad,
+    hint: 'Area-packing slack in a host\'s own footprint.',
+  },
+  {
+    kind: 'select', key: 'orbitRank', label: 'seat ranking', channel: 'structural', section: 'antigravity',
+    options: [{ value: 'size' }, { value: 'degree' }], default: AG.orbitRank,
+    hint: 'What earns a seat when a parent has more children than a ring holds.',
+  },
+  // --- the field ---
+  {
+    kind: 'range', key: 'ring', label: 'ring radius', channel: 'physics', section: 'antigravity',
+    min: 1.0, max: 2.5, step: 0.05, default: AG.ring,
+    hint: 'Ring radius as a multiple of the host disk. Raised per picture to the widest orbit\'s own '
+      + 'floor (mode.ts effectiveRing), so a low value may not move anything.',
+  },
+  {
+    kind: 'range', key: 'radialStrength', label: 'radial pull', channel: 'physics', section: 'antigravity',
+    min: 0.1, max: 1.0, step: 0.05, default: AG.radialStrength,
+    hint: 'How hard a seat is held at its slot on the ring.',
+  },
+  // --- the gesture surface ---
+  {
+    kind: 'range', key: 'wheelStageSlop', label: 'wheel slop', channel: 'physics', section: 'antigravity',
+    min: 0, max: 64, step: 1, default: AG.wheelStageSlop,
+    hint: 'How far from a disk a wheel still counts as aimed at it, in px. 0 requires a hit.',
+  },
+  {
+    kind: 'toggle', key: 'dragNodes', label: 'drag nodes', channel: 'physics', section: 'antigravity',
+    default: AG.dragNodes,
+    hint: 'Off (the default): every press-drag pans the camera. On: a press-drag moves the node.',
+  },
+  // --- the camera section ---
+  {
+    kind: 'toggle', key: 'autoFrame', label: 'auto frame', channel: 'physics', section: 'camera',
+    default: AG.autoFrame,
+    hint: 'Off (the default): the frame is pinned once at entry and never re-aimed or eased — pushes '
+      + 'may shove content off-screen and you pan to it. On: the ladder\'s breathing frame is back.',
+  },
+  {
+    kind: 'range', key: 'zoom', label: 'entry zoom', channel: 'physics', section: 'camera',
+    min: 0.5, max: 2.5, step: 0.05, default: AG.zoom,
+    hint: 'Sigma ratio applied ONCE when the mode opens: 1 = the pinned frame exactly, >1 zoomed OUT '
+      + '(1.1 = ~10% margin for pushes), <1 zoomed IN. Never re-applied while in-mode.',
+  },
+]
+
+/** Every knob the app holds as one flat object — App's `levers` state. */
+export type LeverValues = ForceLeverValues & AntigravityLevers
+
+/** Both schemas, in panel order. `defaultsOf` over this is App's initial lever state. */
+export const ALL_LEVER_SCHEMA: LeverSchema<LeverValues> = [
+  ...FORCE_LEVER_SCHEMA,
+  ...ANTIGRAVITY_LEVER_SCHEMA,
+]
+
+/** The sim-channel keys, for the layoutParams merge. Derived, so it cannot drift from the schema. */
+export const SIM_LEVER_KEYS: readonly (keyof ForceLeverValues)[] = FORCE_LEVER_SCHEMA
+  .filter(lever => lever.channel === 'sim')
+  .map(lever => lever.key)

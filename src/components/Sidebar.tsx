@@ -1,6 +1,9 @@
 import type { Dispatch, SetStateAction } from 'react'
 import type { Database, GraphNode, LlmClusterNamingConfig } from '../types/graph.ts'
 import { AUTO_DISPLAY_COLUMN } from '../graph/display.ts'
+import { LeverPanel } from './LeverPanel.tsx'
+import { ANTIGRAVITY_LEVER_SCHEMA, FORCE_LEVER_SCHEMA } from '../lib/leverSchema.ts'
+import type { LeverValue, LeverValues } from '../lib/leverSchema.ts'
 
 interface DisplayColumnOption {
   label: string
@@ -202,6 +205,11 @@ interface SidebarProps extends DisplayColumnsPanelProps, NodeSearchPanelProps, L
   selectedId: number
   onSelectDatabase: (id: number) => void
   onAddDatabase: () => void
+  /** Every knob in the app, as one flat object (lib/leverSchema.ts). */
+  levers: LeverValues
+  setLever: (key: keyof LeverValues, value: LeverValue) => void
+  /** Is antigravity mode live RIGHT NOW? Gates the mode's own two sections. */
+  antigravity: boolean
 }
 
 export function Sidebar({
@@ -227,6 +235,9 @@ export function Sidebar({
   updateLlmClusterConfig,
   onApplyClusterNaming,
   applyDisabled,
+  levers,
+  setLever,
+  antigravity,
 }: SidebarProps) {
   return (
     <div className={`sidebar ${sidebarOpen ? '' : 'collapsed'}`}>
@@ -257,6 +268,25 @@ export function Sidebar({
           exploreSearchResult={exploreSearchResult}
           getDisplayName={getDisplayName}
         />
+        {/* THE LEVERS (lib/leverSchema.ts, components/LeverPanel.tsx). The force section is always
+            live — it drives the kernel every picture runs on. The mode's own two sections exist only
+            while the mode does: half of them describe physics that is not running otherwise, and the
+            camera section describes a frame only the mode freezes. */}
+        <LeverPanel
+          title="Force"
+          schema={FORCE_LEVER_SCHEMA}
+          values={levers}
+          onChange={setLever}
+        />
+        {antigravity && (
+          <LeverPanel
+            title="Antigravity"
+            schema={ANTIGRAVITY_LEVER_SCHEMA}
+            values={levers}
+            onChange={setLever}
+            defaultOpen
+          />
+        )}
         <LlmSettingsPanel
           llmSettingsOpen={llmSettingsOpen}
           setLlmSettingsOpen={setLlmSettingsOpen}

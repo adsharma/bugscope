@@ -43,7 +43,7 @@ import type { ActiveAntigravity, AntigravityView } from '../lib/antigravity/mode
 import { buildAntigravityField } from '../lib/antigravity/field.ts'
 import type { BBox, MutablePosition } from '../lib/forceSeam.ts'
 import { bboxCovers, cloneBBox, positionsBBox, toBandForceInput, toForceGraphInput, writeBBoxFromExtent, writePositions } from '../lib/forceSeam.ts'
-import { classifySwap, swapPolicy } from '../lib/swapClass.ts'
+import { classifySwap, regimeDirection, swapPolicy } from '../lib/swapClass.ts'
 import type { PictureKey } from '../lib/swapClass.ts'
 import { BIRTH_RING_FRACTION, buildWarmSeed } from '../lib/warmSeed.ts'
 import { altitudeFromCameraRatio, bandProgress } from '../lib/zoomLadder.ts'
@@ -576,6 +576,19 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
   // Set by the swap policy (armFit), consumed by that graph's FIRST settle. A drag or a param
   // reheat re-settles without re-arming it, so the camera is never yanked out from under the user.
   const fitPendingRef = useRef(false)
+  // ENTERING ANTIGRAVITY MODE: the one moment the mode's frame and camera are set, ever.
+  //
+  // Written by the swap layout effect when the regime flips INTO the mode, consumed by the seed effect
+  // of the same commit (which is the first place the incoming kernel's positions exist). It does two
+  // things and then stops existing: it pins the frame HARD at the entry picture's own extent — no
+  // ease, because easing into the lab is exactly the animation directive 2 removes — and it sets the
+  // camera to the mode's entry zoom. From then on the frame is frozen (see the frame's bbox section)
+  // and the camera belongs to the user.
+  const antigravityEntryRef = useRef(false)
+  // The entry zoom the seed effect could not apply because no renderer existed yet (a MOUNT that lands
+  // straight in the mode: the seed effect runs before the construction effect by design). The
+  // construction effect applies it the moment the camera exists. Null = nothing pending.
+  const pendingEntryZoomRef = useRef<number | null>(null)
   // The key the CURRENT picture was committed with, and the answer the transition effect left for
   // the seed effect: "this swap preserves the frame you already have". Refs rather than derived
   // state because both are written and read inside effects of the same commit.
@@ -1082,7 +1095,14 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
         const orbit = ag.orbitOf.get(id)
         if (!orbit) continue
         const apparent = affine
-          ? apparentOf({ collideRadius: view.collideRadius, hostS: orbit.hostS, k: affine.k, width, height })
+          ? apparentOf({
+            collideRadius: view.collideRadius,
+            hostS: orbit.hostS,
+            k: affine.k,
+            width,
+            height,
+            refFraction: view.apparentRef,
+          })
           : 0
         let room = 1
         if (positions) {
@@ -1122,6 +1142,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
         orbits: view.orbits,
         state: ag.disclosure,
         ring: view.ring,
+        strength: view.radialStrength,
       }, ag.field)
       writeAntigravitySizes(
         { orbits: view.orbits, field: ag.field, indexOf, collideRadius: view.collideRadius },
@@ -1409,7 +1430,17 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // which, with the grow-only re-pin below feeding on the pin it just placed, is a runaway (10x
     // span in ~95 frames, measured). The dragged node may leave the frame meanwhile; the ordinary
     // grow/settle logic takes it back the moment the drag ends.
-    if (!dragRef.current.nodeId) {
+    //
+    // AND FROZEN FOR THE WHOLE OF ANTIGRAVITY MODE (the calibration session's directive 1, `autoFrame`
+    // off). Every one of the three things this block does is a camera the app moves by itself: the
+    // settle re-aim, the grow-only re-pin, and the ease that carries either one. In the lab all three
+    // are wrong — the frame was pinned once at entry (antigravityEntryRef) and the picture is supposed
+    // to grow past it, because a push shoving a neighbourhood off-screen is the gesture working and the
+    // user pans to follow it. `autoFrame` puts the breathing frame back for the case where a frozen
+    // one is worse. Nothing else changes: the ease REF is already null (the entry pin cleared it), so
+    // skipping the step below cannot strand one.
+    const frameFrozen = !!antigravityRef.current && !antigravityRef.current.view.autoFrame
+    if (!dragRef.current.nodeId && !frameFrozen) {
       // THE EXTENT COMES OUT OF THE ASSEMBLY, not a scan of its own: `displayedBBox`'s three branches
       // (kernel buffer / union attrs / band attrs) all answered "the box around what is drawn", which
       // is exactly the set the pass just placed — and it answered it by walking that set a second
@@ -1723,6 +1754,16 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       antigravityRef.current, antigravity ?? null, kernelIds, wheelInboxRef.current,
     )
     antigravityRef.current = nextAntigravity
+    // ENTERING THE MODE — including the mount that lands straight in it (`prevKey` null), which is
+    // reachable by leaving the mode for the schema view and coming back: GraphView is keyed on the view
+    // mode, so that is a fresh mount whose very first picture is an in-mode one.
+    const enteringAntigravity = !!antigravity && (!prevKey || prevKey.regime !== 'antigravity')
+    if (enteringAntigravity) {
+      antigravityEntryRef.current = true
+      // A fit armed by whatever swap happened before the toggle would otherwise be consumed by the
+      // mode's own first settle — the exact camera move directive 1 forbids, arriving late.
+      fitPendingRef.current = false
+    }
     const antigravityPlanParams = antigravityParams(nextAntigravity)
     if (nextAntigravity) {
       nextAntigravity.published = {
@@ -1735,7 +1776,9 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // Halton start and the frame is seeded outright.
     if (!prev) {
       preserveFrameRef.current = false
-      fitPendingRef.current = true
+      // …unless this mount lands straight in the mode, where the entry pin owns the frame and the
+      // camera and nothing else may touch either (directives 1 and 3).
+      fitPendingRef.current = !enteringAntigravity
       layer.clear()
       bandRef.current = buildBand(incomingIds.length)
       assertModeExclusive(bandRef.current, antigravityRef.current)
@@ -1795,10 +1838,21 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     for (const id of kernelIds) {
       if (!drawnById.has(id)) kernelBirths += 1
     }
-    const policy = swapPolicy(kind, kernelIds.length > 0 ? kernelBirths / kernelIds.length : 0)
+    // THE DIRECTION OF A REGIME FLIP is the policy table's third input, and the only thing it decides
+    // is the fit: entering antigravity mode arms nothing, leaving it arms the fit it always did (see
+    // lib/swapClass.ts RegimeDirection).
+    const policy = swapPolicy(
+      kind,
+      kernelIds.length > 0 ? kernelBirths / kernelIds.length : 0,
+      regimeDirection(prevKey, pictureKey),
+    )
 
     preserveFrameRef.current = policy.preserveFrame
-    if (policy.armFit) fitPendingRef.current = true
+    // NO FIT EVER FIRES IN-MODE, whatever the class. The regime-entry row above already says so, and
+    // every in-mode swap after it is a SPAWN (incremental, armFit false) — but the belt is here because
+    // the cost of a future class arming the fit is the camera jumping out from under a gesture, and the
+    // rule the session asked for is unconditional: in the lab the camera is the user's.
+    if (policy.armFit && !antigravity) fitPendingRef.current = true
 
     // THE WARM START (step 3 above): survivors at the exact coordinates they are being drawn at,
     // newborns on a small ring around their TRUE parent (or exactly on it, for an only child of a
@@ -1827,7 +1881,19 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // transition ref. Its basisMul is sized for whichever flex surface the branch below installs
     // (the plain incoming set on a hard swap, the ghost-carrying union otherwise); band nodes
     // occupy the leading indices of both, and a ghost tail keeps its zeros (no label candidacy).
-    const hardSwap = kind === 'fresh' || exitingIds.length === 0
+    // NO GHOSTS IN-MODE (the calibration session's directive 2). A swap that lands INSIDE antigravity
+    // mode is a hard cut: no union graph, no KeyedTween sprites, no clock-driven size or colour fade.
+    // The band machinery is already suspended in-mode by the isolation contract; this is the other
+    // animator — the transition's own EMA clock — and the reason to gate it is that a tween is the app
+    // animating on its own initiative, which is exactly what the mode is being asked to stop doing.
+    //
+    // What that costs: an exit from the union is a VANISH rather than a travel. In practice the mode's
+    // swaps barely have exits (disclosure growth is monotone by construction — buildAntigravityGraph's
+    // contract — so a spawn is births only), and the one that does is the regime ENTRY, where the
+    // ladder-only nodes the frontier does not carry simply disappear. A hard cut is the requested
+    // behaviour for both. The EXIT swap is not gated: `antigravity` is null by then, so mode-exit
+    // ghosts travel exactly as they always have — that half is ladder land again.
+    const hardSwap = kind === 'fresh' || exitingIds.length === 0 || !!antigravity
     const nextBand = buildBand(hardSwap ? incomingIds.length : unionNodeList.length)
     bandRef.current = nextBand
     assertModeExclusive(nextBand, antigravityRef.current)
@@ -1955,10 +2021,12 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
   }, [graph, graphData, nodesById, attrsById, edgeAttrs, pictureKey, genealogy, birthAnchor, bandSpec, antigravity, layout, layoutGraphInput, layoutParams, darkMode, getNodeSize, getNodeColor, getEdgeColor, getTweenLayer, setFlexSurface, applyBandNow])
 
   // THE LEVERS, WITHOUT A SWAP. The effect above owns every antigravity build that arrives with a new
-  // graph — which is most of them, because capacity and the committed set both change the picture. The
-  // one case it cannot see is the other kind of lever: escapeGain, kickGain and apparentEase change how
-  // the WELLS behave and nothing about what is on screen, so App's graph memo deliberately does not
-  // depend on them and there is no swap to hang the rebuild on.
+  // graph — which is every STRUCTURAL lever (lib/leverSchema.ts: seats per ring, pack depth, pack gap,
+  // seat ranking) plus the committed set, because each of those changes what the picture IS. The case
+  // it cannot see is the PHYSICS channel: the well shape, the wheel gains, the two picture signals, the
+  // field's ring and strength, the gesture surface, and the frame/camera pair — none of which change
+  // the node set, so App's graph memo deliberately does not depend on them and there is no swap to
+  // hang the rebuild on.
   //
   // Declared after the swap effect, so on a commit that does both this finds `view` already current and
   // is a single ref comparison. The physics takes its levers in the constructor, so this is where a
@@ -2006,7 +2074,30 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // rule and the settle ease carry the frame to the new extent continuously instead.
     const preserveFrame = preserveFrameRef.current
     preserveFrameRef.current = false
-    if (!preserveFrame) {
+    // ENTERING ANTIGRAVITY MODE — the one pin the mode ever takes, and the only camera write it makes.
+    // It OUTRANKS the preserve/seed decision above (the regime policy preserves the frame, which is
+    // right for every other swap and wrong for this one: the frame is about to stop moving forever, so
+    // it has to start somewhere the mode chose rather than wherever the ladder left it).
+    //
+    // SETTLED_BBOX_PADDING, i.e. the entry picture's own extent with no headroom — the margin comes
+    // from the entry zoom instead, where it is a lever the user can turn. `seedBBox` is a HARD pin: no
+    // ease into the mode (directive 2), and it clears the ease ref, which is what lets the frame's
+    // frozen branch skip the ease step without stranding one.
+    const entering = antigravityEntryRef.current
+    antigravityEntryRef.current = false
+    if (entering) {
+      const box = displayedBBox(positions, SETTLED_BBOX_PADDING)
+      if (box) seedBBox(box)
+      // The camera, set (not animated — directive 2). See mode.ts ANTIGRAVITY_DEFAULT_ZOOM for what
+      // the number means; the renderer does not exist yet on a mount, so the construction effect
+      // finishes the job in that one case.
+      const zoom = antigravityRef.current?.view.zoom
+      if (zoom !== undefined) {
+        const camera = rendererRef.current?.getCamera()
+        if (camera) camera.setState({ ratio: zoom })
+        else pendingEntryZoomRef.current = zoom
+      }
+    } else if (!preserveFrame) {
       const box = displayedBBox(positions, INITIAL_BBOX_PADDING)
       if (box) seedBBox(box)
     }
@@ -2218,6 +2309,12 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // The seed effect ran first and already computed the frame for this graph; pin it now.
     // REQUIRED, not an optimisation: `render()` with no pinned frame draws nothing at all.
     if (customBBoxRef.current) renderer.setViewFrame(customBBoxRef.current)
+    // …and the entry zoom the seed effect could not apply, for the same reason: on a mount that lands
+    // straight in antigravity mode there was no camera yet. Set, not animated (directive 2).
+    if (pendingEntryZoomRef.current !== null) {
+      camera.setState({ ratio: pendingEntryZoomRef.current })
+      pendingEntryZoomRef.current = null
+    }
 
     dispatcher.on('clickNode', ({ node }) => {
       // Swallow the click that trails a drag (see dragRef / lib/dragState.ts).

@@ -11,6 +11,8 @@ import { useLlmClusterNaming, useVisibleClusterNaming } from './hooks/useLlmClus
 import { useNodeSearch } from './hooks/useNodeSearch.ts'
 import { useViewSettings } from './hooks/useViewSettings.ts'
 import { useZoomGranularity } from './hooks/useZoomGranularity.ts'
+import { useLevers } from './hooks/useLevers.ts'
+import type { ForceLeverValues } from './lib/leverSchema.ts'
 import type { GraphNode } from './types/graph.ts'
 import {
   buildClusterBandGraph,
@@ -23,15 +25,12 @@ import {
 import { WHEEL_NOTCH, zoomViewRungKey } from './lib/zoomLadder.ts'
 import type { PictureKey } from './lib/swapClass.ts'
 import { buildAntigravityGraph } from './lib/antigravity/graph.ts'
-import { ANTIGRAVITY_RING_DEFAULT } from './lib/antigravity/field.ts'
 import {
   ANTIGRAVITY_LAYOUT_PARAMS,
-  ANTIGRAVITY_LEVER_DEFAULTS,
-  ANTIGRAVITY_WHEEL_STAGE_SLOP_PX,
   effectiveRing,
   toDisclosureLevers,
 } from './lib/antigravity/mode.ts'
-import type { AntigravityLevers, AntigravityView } from './lib/antigravity/mode.ts'
+import type { AntigravityView } from './lib/antigravity/mode.ts'
 import { getNodeDisplayName } from './graph/display.ts'
 import { buildGenealogy } from './graph/genealogy.ts'
 import { expandSchemaSelfLinks, normalizeGraphData } from './graph/normalize.ts'
@@ -157,7 +156,6 @@ function App() {
   // suspension, and nothing in zoomLadder/bandFrame/useZoomGranularity/drillTransition knows the mode
   // exists.
   const [antigravityOn, setAntigravityOn] = useState(false)
-  const [antigravityLevers, setAntigravityLevers] = useState<AntigravityLevers>(ANTIGRAVITY_LEVER_DEFAULTS)
   // WHO HAS COMMITTED, and how many times that set has moved.
   //
   // The two travel together because they are one event: a batch of hosts reached q = 1, which spawns a
@@ -202,6 +200,22 @@ function App() {
     && clusterViewEnabled
     && clusterLevels.length > 0
     && visibleClusterPath.length === 0
+  // THE FORCE PRESET FOR THIS CONTEXT, and the levers layered over it (hooks/useLevers.ts owns the
+  // composition rule: the preset is what an untouched lever shows, a moved lever wins, a context
+  // change resets the untouched ones).
+  //
+  // The kernel's own link rest length carries the schema/data split (schema tables want room for
+  // their edge labels, data nodes pack tight). In ANTIGRAVITY mode three more ride along (mode.ts
+  // ANTIGRAVITY_LAYOUT_PARAMS): collision ON — which is what makes collideMul mean anything at all,
+  // since it is the unit every disk and ring radius is measured in — a softened charge, and a faster
+  // alpha decay for the gesture's tail. All of them are in useForceLayout's TUNABLE_KEYS, so they
+  // arrive through setParams without a kernel rebuild.
+  const simPreset = useMemo<Partial<ForceLeverValues>>(() => (
+    antigravity
+      ? { linkDistance: 40, ...ANTIGRAVITY_LAYOUT_PARAMS }
+      : { linkDistance: graphViewMode === 'schema' ? 150 : 40 }
+  ), [graphViewMode, antigravity])
+  const { levers, setLever, simParams } = useLevers(simPreset)
   const { zoomView, onCameraRatio } = useZoomGranularity({
     clusterLevels,
     enabled: graphViewMode === 'data' && clusterViewEnabled && visibleClusterPath.length === 0 && !antigravity,
@@ -211,17 +225,26 @@ function App() {
   // and packing they were built with. One build, so the graph on screen and the orbits the physics
   // arranges provably describe the same thing.
   //
-  // `depth` stays at the module default (3 levels below a node contribute to its packed size): a
+  // The four levers this memo depends on are the STRUCTURAL channel (lib/leverSchema.ts): they change
+  // what the picture IS — the seats a ring holds, how much subtree a footprint accounts for, the
+  // packing slack and the ranking that decides who gets a seat — so a change here is a genuine graph
+  // swap, not a live retune. `orbitDepth`'s default is 3 for a reason worth keeping in view: a
   // parent's footprint has to know how much subtree is behind it or every host would claim a leaf's
   // disk and the frontier would never make room for anything.
   const antigravityBuild = useMemo(() => (
     antigravity
       ? buildAntigravityGraph(normalizedGraphData, clusterLevels, {
         committed: disclosure.committed,
-        capacity: { capacity: antigravityLevers.orbitCapacity },
+        capacity: { capacity: levers.orbitCapacity },
+        depth: levers.orbitDepth,
+        pad: levers.ringPad,
+        rank: levers.orbitRank,
       })
       : null
-  ), [antigravity, normalizedGraphData, clusterLevels, disclosure.committed, antigravityLevers.orbitCapacity])
+  ), [
+    antigravity, normalizedGraphData, clusterLevels, disclosure.committed,
+    levers.orbitCapacity, levers.orbitDepth, levers.ringPad, levers.orbitRank,
+  ])
   // What GraphView needs of the mode. THE RING FLOOR is computed here, once per build: ForceParams'
   // radial ring is a single global multiple, the orbits on screen disagree about what they need, and
   // the max is the only value at which none of them draws its seats inside its own host disk (see
@@ -229,21 +252,25 @@ function App() {
   const antigravityView = useMemo<AntigravityView | null>(() => (
     antigravityBuild
       ? {
-        levers: toDisclosureLevers(antigravityLevers),
+        levers: toDisclosureLevers(levers),
         orbits: antigravityBuild.orbits,
         candidateIds: antigravityBuild.candidateIds,
         // The same set the graph above was built from, so the wells can be restored to agree with it
         // on a FRESH entry — the one transition with no previous Disclosure to carry q across
         // (mode.ts syncAntigravityState).
         committed: disclosure.committed,
-        ring: effectiveRing(antigravityBuild.orbits, ANTIGRAVITY_RING_DEFAULT),
+        ring: effectiveRing(antigravityBuild.orbits, levers.ring),
+        radialStrength: levers.radialStrength,
         collideRadius: ANTIGRAVITY_LAYOUT_PARAMS.collideRadius,
-        wheelStageSlop: ANTIGRAVITY_WHEEL_STAGE_SLOP_PX,
-        dragMode: 'pan',
+        apparentRef: levers.apparentRef,
+        wheelStageSlop: levers.wheelStageSlop,
+        dragMode: levers.dragNodes ? 'node' : 'pan',
+        autoFrame: levers.autoFrame,
+        zoom: levers.zoom,
         onCommitted: handleAntigravityCommitted,
       }
       : null
-  ), [antigravityBuild, antigravityLevers, disclosure.committed, handleAntigravityCommitted])
+  ), [antigravityBuild, levers, disclosure.committed, handleAntigravityCommitted])
   const visibleGraphData = useMemo(() => {
     // ANTIGRAVITY FIRST, and unconditionally: in mode the picture is the frontier plus every body that
     // could be disclosed beneath it (dormant ones included — they cost a kernel slot and, at q = 0,
@@ -339,19 +366,14 @@ function App() {
     setGraphData,
   })
 
-  // Sigma's force layout. The kernel's link rest length (ForceParams.linkDistance, read by
-  // applyLink in core/forces.ts) carries the schema/data split: schema tables want room for their
-  // edge labels, data nodes want to pack tight. Every other parameter stays on the kernel
-  // defaults. Memoized: a fresh object each render would reheat the simulation on every render.
-  // In ANTIGRAVITY mode three more parameters ride along (mode.ts ANTIGRAVITY_LAYOUT_PARAMS): collision
-  // ON — which is what makes collideMul mean anything at all, since it is the unit every disk and ring
-  // radius is measured in — a softened charge, and a faster alpha decay for the gesture's tail. All
-  // three are in useForceLayout's TUNABLE_KEYS, so they arrive through setParams without a rebuild.
+  // Sigma's force layout: this context's preset (see `simPreset`) with the FORCE levers the user has
+  // moved merged over it. Everything else stays on the kernel defaults, which is load-bearing rather
+  // than tidy — `diffTunableParams` resets any tunable key this object omits, and that is exactly how
+  // the mode's temporary parameters stay temporary. Memoized on the two halves: a fresh object per
+  // render is harmless (the hook diffs by value) but a fresh object per render is also free to avoid.
   const layoutParams = useMemo(() => (
-    antigravity
-      ? { linkDistance: 40, ...ANTIGRAVITY_LAYOUT_PARAMS }
-      : { linkDistance: graphViewMode === 'schema' ? 150 : 40 }
-  ), [graphViewMode, antigravity])
+    { ...simPreset, ...simParams }
+  ), [simPreset, simParams])
 
   // A MAP, NOT A PLAIN OBJECT (the hot-path diet, T5). This is a 15,000-to-50,000-key dictionary
   // built by assigning string keys one at a time, which is the textbook way to force a V8 object
@@ -455,6 +477,9 @@ function App() {
           fetchGraphData()
         }}
         applyDisabled={loading || databases.length === 0}
+        levers={levers}
+        setLever={setLever}
+        antigravity={antigravity}
       />
 
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
@@ -477,8 +502,6 @@ function App() {
           wheelNotch={wheelNotch}
           onWheelNotchChange={setWheelNotch}
           antigravity={antigravity}
-          antigravityLevers={antigravityLevers}
-          onAntigravityLeversChange={setAntigravityLevers}
           onToggleAntigravity={() => {
             // THE DECISION IS MADE ON THE GATED VALUE, not on `antigravityOn`, because the gated value
             // is what the user can see: the header renders it, and the two disagree whenever the mode

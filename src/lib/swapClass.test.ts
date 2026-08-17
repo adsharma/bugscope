@@ -5,6 +5,7 @@ import {
   MORPH_BIRTH_ALPHA,
   MORPH_SURVIVOR_ALPHA,
   classifySwap,
+  regimeDirection,
   swapPolicy,
 } from './swapClass.ts'
 import type { PictureKey } from './swapClass.ts'
@@ -108,6 +109,24 @@ describe('classifySwap', () => {
   })
 })
 
+describe('regimeDirection', () => {
+  it('names which way a mechanism flip goes, and says nothing otherwise', () => {
+    expect(regimeDirection(key(), key({ regime: 'antigravity' }))).toBe('enter-antigravity')
+    expect(regimeDirection(key({ regime: 'antigravity' }), key())).toBe('exit-antigravity')
+    expect(regimeDirection(key(), key())).toBe('none')
+    expect(regimeDirection(key({ regime: 'antigravity' }), key({ regime: 'antigravity' }))).toBe('none')
+    // A rung or path change carries no regime claim, even though it IS a swap.
+    expect(regimeDirection(key({ rung: 'L1' }), key({ rung: 'L2' }))).toBe('none')
+  })
+
+  it('reads the first picture of a mount as no direction at all', () => {
+    // The mount's own entry pin is what handles a mount that lands in the mode (GraphView's
+    // `enteringAntigravity`); the POLICY table is never consulted for a `fresh` first picture's fit.
+    expect(regimeDirection(null, key({ regime: 'antigravity' }))).toBe('none')
+    expect(regimeDirection(null, key())).toBe('none')
+  })
+})
+
 describe('swapPolicy', () => {
   it('starts a fresh picture cold, at full energy, with a hard frame and a fit', () => {
     expect(swapPolicy('fresh', 0)).toEqual({ warmSeed: false, alpha: 1, preserveFrame: false, armFit: true })
@@ -122,6 +141,24 @@ describe('swapPolicy', () => {
     // mechanism change (the ladder is suspended on one side, the mode owns the wheel on the other).
     expect(swapPolicy('regime', 0)).toEqual({ warmSeed: true, alpha: 0.3, preserveFrame: true, armFit: true })
     expect(swapPolicy('regime', 1)).toEqual(swapPolicy('drill', 1))
+  })
+
+  it('DISARMS the fit when the regime flip is INTO antigravity mode, and only then', () => {
+    // Directive 1 of the first calibration session: in the lab the camera is the user's, so entering
+    // must not fit. Leaving keeps it — nothing else would move a camera the mode parked, which was a
+    // real stranded-camera bug (see RegimeDirection).
+    expect(swapPolicy('regime', 0, 'enter-antigravity').armFit).toBe(false)
+    expect(swapPolicy('regime', 0, 'exit-antigravity').armFit).toBe(true)
+    expect(swapPolicy('regime', 0, 'none').armFit).toBe(true)
+    // …and nothing else about the swap moves with the direction: same seed, same energy, same frame.
+    expect({ ...swapPolicy('regime', 0, 'enter-antigravity'), armFit: true })
+      .toEqual(swapPolicy('regime', 0, 'exit-antigravity'))
+  })
+
+  it('ignores the direction for every other kind (only the regime row reads it)', () => {
+    for (const kind of ['fresh', 'drill', 'morph', 'incremental'] as const) {
+      expect(swapPolicy(kind, 0.5, 'enter-antigravity')).toEqual(swapPolicy(kind, 0.5))
+    }
   })
 
   it('warm-starts a morph and DISARMS the fit (the camera is the input to the swap)', () => {
