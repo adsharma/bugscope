@@ -2,7 +2,9 @@ import type { Dispatch, SetStateAction } from 'react'
 import type { Database, GraphNode, LlmClusterNamingConfig } from '../types/graph.ts'
 import { AUTO_DISPLAY_COLUMN } from '../graph/display.ts'
 import { LeverPanel } from './LeverPanel.tsx'
-import { ANTIGRAVITY_LEVER_SCHEMA, FORCE_LEVER_SCHEMA } from '../lib/leverSchema.ts'
+import {
+  ANTIGRAVITY_LEVER_SCHEMA, FORCE_LEVER_SCHEMA, RENDER_LEVER_SCHEMA, STYLE_LEVER_SCHEMA,
+} from '../lib/leverSchema.ts'
 import type { LeverValue, LeverValues } from '../lib/leverSchema.ts'
 
 interface DisplayColumnOption {
@@ -268,13 +270,26 @@ export function Sidebar({
           exploreSearchResult={exploreSearchResult}
           getDisplayName={getDisplayName}
         />
-        {/* THE LEVERS (lib/leverSchema.ts, components/LeverPanel.tsx). The force section is always
-            live — it drives the kernel every picture runs on. The mode's own two sections exist only
-            while the mode does: half of them describe physics that is not running otherwise, and the
-            camera section describes a frame only the mode freezes. */}
+        {/* THE LEVERS (lib/leverSchema.ts, components/LeverPanel.tsx). The force, labels and style
+            sections are always live — one drives the kernel every picture runs on, the other two the
+            label competition and the hover ring every picture also runs. The mode's own two sections
+            exist only while the mode does: half of them describe physics that is not running
+            otherwise, and the camera section describes a frame only the mode freezes. */}
         <LeverPanel
           title="Force"
           schema={FORCE_LEVER_SCHEMA}
+          values={levers}
+          onChange={setLever}
+        />
+        <LeverPanel
+          title="Labels"
+          schema={RENDER_LEVER_SCHEMA}
+          values={levers}
+          onChange={setLever}
+        />
+        <LeverPanel
+          title="Style"
+          schema={STYLE_LEVER_SCHEMA}
           values={levers}
           onChange={setLever}
         />

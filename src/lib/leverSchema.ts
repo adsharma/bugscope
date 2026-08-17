@@ -1,5 +1,10 @@
 import type { AntigravityLevers } from './antigravity/mode.ts'
 import { ANTIGRAVITY_LEVER_DEFAULTS } from './antigravity/mode.ts'
+import {
+  LABEL_BUDGET_DATA_DEFAULT, LABEL_BUDGET_SCHEMA_DEFAULT, LABEL_FLEX_LEVER_DEFAULTS,
+} from './labelFlex.ts'
+import { DEFAULT_HIGHLIGHT_GEOMETRY } from '../graph/draw.ts'
+import { NODE_SIZE_LEVER_DEFAULTS } from '../render/nodeSizing.ts'
 
 // THE LEVER SCHEMA — a control surface described as DATA rather than as JSX.
 //
@@ -32,10 +37,22 @@ import { ANTIGRAVITY_LEVER_DEFAULTS } from './antigravity/mode.ts'
 //   'structural'  Inputs to `buildAntigravityGraph`. A change rebuilds the PICTURE (a new node set, a
 //                 new kernel, a warm-seeded swap) — the most expensive of the three, and the reason
 //                 capacity/depth/pad/rank are tagged apart from the rest.
+//   'render'      Values GraphView reads straight off its `latestPropsRef` mirror inside the per-frame
+//                 label-budget competition (lib/labelFlex.ts labelFlexParams) — no ForceParams, no
+//                 AntigravityView, no rebuild of anything: the very next frame's competition just reads
+//                 the new number. The magic-number sweep's seam, added alongside 'sim'/'physics'/
+//                 'structural' rather than folded into one of them because the plumbing genuinely
+//                 differs (a GraphViewProps field, not a ForceParams merge or an AntigravityView
+//                 rebuild) — see the wiring rule in useLevers.ts's header.
 //
-// THE THREE SECTIONS are the panel's own grouping, and they partition the schema: 'force' is the
+// THE FIVE SECTIONS are the panel's own grouping, and they partition the schema: 'force' is the
 // kernel's own parameters (visible always), 'antigravity' the mode's physics and geometry, 'camera'
-// the frame/camera behaviour the first calibration session asked for. The last two only exist in-mode.
+// the frame/camera behaviour the first calibration session asked for (the last two only exist
+// in-mode), 'labels' the screen-space label-budget competition (visible always — flex runs in every
+// picture, ladder and antigravity alike), 'style' the hover/highlight ring's own geometry
+// (graph/draw.ts drawNode — also visible always, and also on the 'render' channel: it reaches the
+// canvas the same way the label competition does, a props mirror with no rebuild, drawn at most
+// once per frame since a hovered node is one node).
 //
 // NOT HERE, DELIBERATELY:
 //   * `alphaTarget`, though it is a TUNABLE_KEY. The gesture's own energy lifecycle owns it
@@ -45,8 +62,8 @@ import { ANTIGRAVITY_LEVER_DEFAULTS } from './antigravity/mode.ts'
 //     surface, not a saved one.
 
 export type LeverValue = number | boolean | string
-export type LeverChannel = 'sim' | 'physics' | 'structural'
-export type LeverSection = 'force' | 'antigravity' | 'camera'
+export type LeverChannel = 'sim' | 'physics' | 'structural' | 'render'
+export type LeverSection = 'force' | 'antigravity' | 'camera' | 'labels' | 'style'
 
 interface LeverBase<K extends string> {
   key: K
@@ -91,9 +108,13 @@ export type LeverSchema<T> = readonly LeverSpec<Extract<keyof T, string>>[]
  *
  * So: live per input on 'sim', committed once on release everywhere else. The panel reads this rather
  * than a channel name, so the decision is stated where it can be tested.
+ *
+ * 'render' is live too, for the same reason 'sim' is: it reaches the frame through a props mirror
+ * with no rebuild anywhere on the path (see the channel's own doc above), so a drag is exactly as
+ * cheap there as it is on the kernel's own parameters.
  */
 export function isLiveLever(lever: LeverSpec): boolean {
-  return lever.channel === 'sim'
+  return lever.channel === 'sim' || lever.channel === 'render'
 }
 
 /**
@@ -346,13 +367,178 @@ export const ANTIGRAVITY_LEVER_SCHEMA: LeverSchema<AntigravityLevers> = [
   },
 ]
 
-/** Every knob the app holds as one flat object — App's `levers` state. */
-export type LeverValues = ForceLeverValues & AntigravityLevers
+// ---- THE LABELS SECTION ---------------------------------------------------------------------------
+// The screen-space label-budget competition (lib/labelFlex.ts labelFlexParams / sage/field/altitude
+// flex.ts FlexSet). Visible whatever the mode — flex runs in every picture — and on the 'render'
+// channel: nothing here touches ForceParams or AntigravityView, only GraphView's per-frame read of
+// its own props mirror. Every default is LABEL_FLEX_LEVER_DEFAULTS or the two view-mode budgets,
+// asserted in leverSchema.test.ts so this cannot drift from the landed constants labelFlex.ts owns.
 
-/** Both schemas, in panel order. `defaultsOf` over this is App's initial lever state. */
+export interface RenderLeverValues {
+  /** How many labels the data view's competition may admit. */
+  labelBudgetData: number
+  /** Same, for the schema view. */
+  labelBudgetSchema: number
+  /** basisWorld = pinned frame span / this — see labelFlex.ts labelFlexParams for why the choice
+   *  cancels the graph's own scale out of the allocation. */
+  labelBasisDivisor: number
+  /** Presence fade band, in px: labels are gone at fadeLo, fully in by fadeHi. */
+  labelFadeLo: number
+  labelFadeHi: number
+  /** Allocation ceiling, in px — a label never claims more than this. */
+  labelMaxPx: number
+  /** Live-set score discount for an incumbent (flex.ts sticky) — how much closer a challenger has
+   *  to be to steal a slot. 0 locks the set, 1 removes the hysteresis entirely. */
+  labelSticky: number
+  /** Viewport cull margin, in px, before a node cannot be a label candidate at all. */
+  labelCullMargin: number
+}
+
+export const RENDER_LEVER_SCHEMA: LeverSchema<RenderLeverValues> = [
+  {
+    kind: 'range', key: 'labelBudgetData', label: 'label budget (data)', channel: 'render', section: 'labels',
+    min: 0, max: 30, step: 1, default: LABEL_BUDGET_DATA_DEFAULT,
+    hint: 'How many labels the screen-space competition may admit in the data view. 0 turns labels off.',
+  },
+  {
+    kind: 'range', key: 'labelBudgetSchema', label: 'label budget (schema)', channel: 'render', section: 'labels',
+    min: 0, max: 40, step: 1, default: LABEL_BUDGET_SCHEMA_DEFAULT,
+    hint: 'Same, for the schema view — fewer nodes, more room per label.',
+  },
+  {
+    kind: 'range', key: 'labelBasisDivisor', label: 'label basis divisor', channel: 'render', section: 'labels',
+    min: 5, max: 200, step: 1, default: LABEL_FLEX_LEVER_DEFAULTS.basisDivisor,
+    hint: 'basisWorld = pinned frame span / this. Larger divisor -> smaller allocation -> labels fade '
+      + 'out sooner as the camera pulls back.',
+  },
+  {
+    kind: 'range', key: 'labelFadeLo', label: 'label fade lo', channel: 'render', section: 'labels',
+    min: 1, max: 100, step: 1, default: LABEL_FLEX_LEVER_DEFAULTS.fadeLo,
+    hint: 'Allocation (px) below which every label is gone.',
+  },
+  {
+    kind: 'range', key: 'labelFadeHi', label: 'label fade hi', channel: 'render', section: 'labels',
+    min: 2, max: 200, step: 1, default: LABEL_FLEX_LEVER_DEFAULTS.fadeHi,
+    hint: 'Allocation (px) at and above which every admitted label is at full presence.',
+  },
+  {
+    kind: 'range', key: 'labelMaxPx', label: 'label max px', channel: 'render', section: 'labels',
+    min: 20, max: 800, step: 10, default: LABEL_FLEX_LEVER_DEFAULTS.maxPx,
+    hint: 'Allocation ceiling — a label never claims more than this many px, however far in the '
+      + 'camera zooms.',
+  },
+  {
+    kind: 'range', key: 'labelSticky', label: 'label sticky', channel: 'render', section: 'labels',
+    min: 0, max: 1, step: 0.05, default: LABEL_FLEX_LEVER_DEFAULTS.sticky,
+    hint: 'How much closer a challenger has to be to steal an incumbent\'s label slot. 0 locks the '
+      + 'set once budget is spent; 1 removes the hysteresis and the set free-competes every frame.',
+  },
+  {
+    kind: 'range', key: 'labelCullMargin', label: 'label cull margin', channel: 'render', section: 'labels',
+    min: 0, max: 400, step: 10, default: LABEL_FLEX_LEVER_DEFAULTS.cullMargin,
+    hint: 'How far outside the viewport (px) a node may still be a label candidate.',
+  },
+]
+
+// ---- THE STYLE SECTION -----------------------------------------------------------------------
+// The hover/highlight ring (graph/draw.ts drawNode) — the app's OWN canvas overlay design, not a
+// fork parity pin. Every default is DEFAULT_HIGHLIGHT_GEOMETRY, so this cannot drift from the
+// constants draw.ts owns (asserted in leverSchema.test.ts, same relationship every other section
+// has with its own authority).
+
+export interface HighlightLeverValues {
+  /** Glow disc radius beyond the node's own, in world units at the drawn scale. */
+  highlightGlowRadius: number
+  /** Stroke ring radius beyond the node's own. */
+  highlightRingOffset: number
+  /** Stroke ring line width. */
+  highlightRingWidth: number
+}
+
+export const HIGHLIGHT_LEVER_SCHEMA: LeverSchema<HighlightLeverValues> = [
+  {
+    kind: 'range', key: 'highlightGlowRadius', label: 'highlight glow radius', channel: 'render', section: 'style',
+    min: 0, max: 30, step: 1, default: DEFAULT_HIGHLIGHT_GEOMETRY.glowRadius,
+    hint: 'How far the soft amber glow extends past a highlighted node\'s own radius. 0 turns the '
+      + 'glow off; the ring (below) still draws.',
+  },
+  {
+    kind: 'range', key: 'highlightRingOffset', label: 'highlight ring offset', channel: 'render', section: 'style',
+    min: 0, max: 20, step: 1, default: DEFAULT_HIGHLIGHT_GEOMETRY.ringOffset,
+    hint: 'How far the stroked ring sits outside a highlighted node\'s own radius.',
+  },
+  {
+    kind: 'range', key: 'highlightRingWidth', label: 'highlight ring width', channel: 'render', section: 'style',
+    min: 0.5, max: 12, step: 0.5, default: DEFAULT_HIGHLIGHT_GEOMETRY.ringWidth,
+    hint: 'The stroked ring\'s line width.',
+  },
+]
+
+// THE PLATEAU NODE-SIZE FORMULA (render/nodeSizing.ts) — same section, same channel, and the
+// same story as the highlight ring: App's own design choice (not a fork pin, not physics), read
+// live through GraphView's `getNodeSize` prop with no rebuild anywhere on the path. Every default
+// is NODE_SIZE_LEVER_DEFAULTS, the module's own authority.
+
+export interface NodeSizeLeverValues {
+  /** Floor of a real node's drawn radius — degree 0 lands exactly here. */
+  nodeSizeMin: number
+  /** How much a real node's radius grows from the floor as degree approaches the view's max. */
+  nodeSizeRange: number
+  /** Floor of a cluster node's drawn radius. */
+  clusterSizeBase: number
+  /** How hard sqrt(hiddenCount) scales a cluster's radius past its base. */
+  clusterSizeScale: number
+  /** Ceiling: a cluster's radius never exceeds this. */
+  clusterSizeCap: number
+}
+
+export const NODE_SIZE_LEVER_SCHEMA: LeverSchema<NodeSizeLeverValues> = [
+  {
+    kind: 'range', key: 'nodeSizeMin', label: 'node size min', channel: 'render', section: 'style',
+    min: 1, max: 20, step: 1, default: NODE_SIZE_LEVER_DEFAULTS.nodeSizeMin,
+    hint: 'Drawn radius of a degree-0 node.',
+  },
+  {
+    kind: 'range', key: 'nodeSizeRange', label: 'node size range', channel: 'render', section: 'style',
+    min: 0, max: 40, step: 1, default: NODE_SIZE_LEVER_DEFAULTS.nodeSizeRange,
+    hint: 'How much radius a node gains, at most, as its degree approaches the view\'s max degree.',
+  },
+  {
+    kind: 'range', key: 'clusterSizeBase', label: 'cluster size base', channel: 'render', section: 'style',
+    min: 1, max: 20, step: 1, default: NODE_SIZE_LEVER_DEFAULTS.clusterSizeBase,
+    hint: 'Drawn radius of a cluster hiding exactly one member.',
+  },
+  {
+    kind: 'range', key: 'clusterSizeScale', label: 'cluster size scale', channel: 'render', section: 'style',
+    min: 0, max: 15, step: 0.5, default: NODE_SIZE_LEVER_DEFAULTS.clusterSizeScale,
+    hint: 'How hard sqrt(member count) scales a cluster\'s radius past its base.',
+  },
+  {
+    kind: 'range', key: 'clusterSizeCap', label: 'cluster size cap', channel: 'render', section: 'style',
+    min: 10, max: 80, step: 1, default: NODE_SIZE_LEVER_DEFAULTS.clusterSizeCap,
+    hint: 'Ceiling on a cluster\'s drawn radius, however many members it hides.',
+  },
+]
+
+/** The whole 'style' section, both sources concatenated — what the panel actually renders under
+ *  one "Style" heading (LeverPanel groups by `section`, so one schema array with two authorities
+ *  reads as one list). */
+export const STYLE_LEVER_SCHEMA: LeverSchema<HighlightLeverValues & NodeSizeLeverValues> = [
+  ...HIGHLIGHT_LEVER_SCHEMA,
+  ...NODE_SIZE_LEVER_SCHEMA,
+]
+
+/** Every knob the app holds as one flat object — App's `levers` state. */
+export type LeverValues =
+  ForceLeverValues & AntigravityLevers & RenderLeverValues & HighlightLeverValues & NodeSizeLeverValues
+
+/** All five schemas, in panel order. `defaultsOf` over this is App's initial lever state. */
 export const ALL_LEVER_SCHEMA: LeverSchema<LeverValues> = [
   ...FORCE_LEVER_SCHEMA,
   ...ANTIGRAVITY_LEVER_SCHEMA,
+  ...RENDER_LEVER_SCHEMA,
+  ...HIGHLIGHT_LEVER_SCHEMA,
+  ...NODE_SIZE_LEVER_SCHEMA,
 ]
 
 /** The sim-channel keys, for the layoutParams merge. Derived, so it cannot drift from the schema. */

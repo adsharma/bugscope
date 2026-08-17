@@ -11,12 +11,15 @@ import {
   LABEL_CULL_MARGIN,
   LABEL_FADE_HI,
   LABEL_FADE_LO,
+  LABEL_FLEX_LEVER_DEFAULTS,
+  LABEL_MAX_PX,
   LABEL_STICKY,
   affineFromProbes,
   fillFlexPositions,
   labelFlexParams,
   sameIdSet,
 } from './labelFlex.ts'
+import type { LabelFlexLevers } from './labelFlex.ts'
 import { viewportAffine } from '../render/viewTransform.ts'
 import type { ViewFrame } from '../render/viewTransform.ts'
 
@@ -91,6 +94,31 @@ describe('labelFlexParams', () => {
     expect(params.promotePerFrame).toBe(12)
     expect(params.sticky).toBe(LABEL_STICKY)
     expect(params.cullM).toBe(LABEL_CULL_MARGIN)
+  })
+
+  it('defaults to LABEL_FLEX_LEVER_DEFAULTS — byte parity with the landed constants when no '
+    + 'lever has moved (leverSchema.ts RENDER_LEVER_SCHEMA)', () => {
+    const withoutLevers = labelFlexParams(400, 12)
+    const withDefaultsExplicit = labelFlexParams(400, 12, LABEL_FLEX_LEVER_DEFAULTS)
+    expect(withoutLevers).toEqual(withDefaultsExplicit)
+    expect(withoutLevers.basisWorld).toBe(400 / LABEL_BASIS_DIVISOR)
+    expect(withoutLevers.fadeLo).toBe(LABEL_FADE_LO)
+    expect(withoutLevers.fadeHi).toBe(LABEL_FADE_HI)
+    expect(withoutLevers.maxPx).toBe(LABEL_MAX_PX)
+  })
+
+  it('reads every field from an explicit lever bag — a moved lever actually moves the params', () => {
+    const levers: LabelFlexLevers = {
+      basisDivisor: 20, fadeLo: 3, fadeHi: 9, maxPx: 100, sticky: 0.9, cullMargin: 10,
+    }
+    const params = labelFlexParams(400, 7, levers)
+    expect(params.basisWorld).toBe(400 / 20)
+    expect(params.fadeLo).toBe(3)
+    expect(params.fadeHi).toBe(9)
+    expect(params.maxPx).toBe(100)
+    expect(params.sticky).toBe(0.9)
+    expect(params.cullM).toBe(10)
+    expect(params.budget).toBe(7)
   })
 
   it('THE CANCELLATION: the allocation does not depend on how big the graph is', () => {

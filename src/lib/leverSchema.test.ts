@@ -1,10 +1,18 @@
 import { describe, it, expect } from 'vitest'
 import { DEFAULT_PARAMS } from '../hooks/useForceLayout.ts'
+import { DEFAULT_HIGHLIGHT_GEOMETRY } from '../graph/draw.ts'
+import { NODE_SIZE_LEVER_DEFAULTS } from '../render/nodeSizing.ts'
 import { ANTIGRAVITY_LEVER_DEFAULTS } from './antigravity/mode.ts'
+import {
+  LABEL_BUDGET_DATA_DEFAULT, LABEL_BUDGET_SCHEMA_DEFAULT, LABEL_FLEX_LEVER_DEFAULTS,
+} from './labelFlex.ts'
 import {
   ALL_LEVER_SCHEMA,
   ANTIGRAVITY_LEVER_SCHEMA,
   FORCE_LEVER_SCHEMA,
+  HIGHLIGHT_LEVER_SCHEMA,
+  NODE_SIZE_LEVER_SCHEMA,
+  RENDER_LEVER_SCHEMA,
   SIM_LEVER_KEYS,
   defaultsOf,
   isLiveLever,
@@ -65,13 +73,58 @@ describe('the sections partition the schema', () => {
     }
   })
 
-  it('keeps the two schemas disjoint', () => {
-    const force = new Set<string>(FORCE_LEVER_SCHEMA.map(lever => lever.key))
-    for (const lever of ANTIGRAVITY_LEVER_SCHEMA) expect(force.has(lever.key)).toBe(false)
+  it('puts the render schema entirely in the labels section, on the render channel', () => {
+    for (const lever of RENDER_LEVER_SCHEMA) {
+      expect(lever.section, lever.key).toBe('labels')
+      expect(lever.channel, lever.key).toBe('render')
+    }
   })
 
-  it('is exactly the two schemas concatenated', () => {
-    expect(ALL_LEVER_SCHEMA.length).toBe(FORCE_LEVER_SCHEMA.length + ANTIGRAVITY_LEVER_SCHEMA.length)
+  it('puts the highlight schema entirely in the style section, on the render channel', () => {
+    for (const lever of HIGHLIGHT_LEVER_SCHEMA) {
+      expect(lever.section, lever.key).toBe('style')
+      // Same channel as the label competition, and for the same reason: `drawNode` reads it off
+      // GraphView's `latestPropsRef` mirror, once per frame at most — no ForceParams, no
+      // AntigravityView, nothing to rebuild.
+      expect(lever.channel, lever.key).toBe('render')
+    }
+  })
+
+  it('puts the node-size schema entirely in the style section, on the render channel', () => {
+    for (const lever of NODE_SIZE_LEVER_SCHEMA) {
+      expect(lever.section, lever.key).toBe('style')
+      expect(lever.channel, lever.key).toBe('render')
+    }
+  })
+
+  it('keeps the five schemas disjoint', () => {
+    const force = new Set<string>(FORCE_LEVER_SCHEMA.map(lever => lever.key))
+    const antigravity = new Set<string>(ANTIGRAVITY_LEVER_SCHEMA.map(lever => lever.key))
+    const render = new Set<string>(RENDER_LEVER_SCHEMA.map(lever => lever.key))
+    const highlight = new Set<string>(HIGHLIGHT_LEVER_SCHEMA.map(lever => lever.key))
+    for (const lever of ANTIGRAVITY_LEVER_SCHEMA) expect(force.has(lever.key)).toBe(false)
+    for (const lever of RENDER_LEVER_SCHEMA) {
+      expect(force.has(lever.key), lever.key).toBe(false)
+      expect(antigravity.has(lever.key), lever.key).toBe(false)
+    }
+    for (const lever of HIGHLIGHT_LEVER_SCHEMA) {
+      expect(force.has(lever.key), lever.key).toBe(false)
+      expect(antigravity.has(lever.key), lever.key).toBe(false)
+      expect(render.has(lever.key), lever.key).toBe(false)
+    }
+    for (const lever of NODE_SIZE_LEVER_SCHEMA) {
+      expect(force.has(lever.key), lever.key).toBe(false)
+      expect(antigravity.has(lever.key), lever.key).toBe(false)
+      expect(render.has(lever.key), lever.key).toBe(false)
+      expect(highlight.has(lever.key), lever.key).toBe(false)
+    }
+  })
+
+  it('is exactly the five schemas concatenated', () => {
+    expect(ALL_LEVER_SCHEMA.length).toBe(
+      FORCE_LEVER_SCHEMA.length + ANTIGRAVITY_LEVER_SCHEMA.length
+      + RENDER_LEVER_SCHEMA.length + HIGHLIGHT_LEVER_SCHEMA.length + NODE_SIZE_LEVER_SCHEMA.length,
+    )
   })
 })
 
@@ -111,6 +164,45 @@ describe('the defaults are the landed constants, not a second opinion', () => {
     const covered = new Set<string>(ANTIGRAVITY_LEVER_SCHEMA.map(lever => lever.key))
     for (const key of Object.keys(ANTIGRAVITY_LEVER_DEFAULTS)) expect(covered.has(key), key).toBe(true)
   })
+
+  it('mirrors LABEL_FLEX_LEVER_DEFAULTS and the two view-mode budgets for every render lever', () => {
+    const flexDefaults = LABEL_FLEX_LEVER_DEFAULTS as unknown as Record<string, number>
+    const byKey: Record<string, number> = {
+      labelBudgetData: LABEL_BUDGET_DATA_DEFAULT,
+      labelBudgetSchema: LABEL_BUDGET_SCHEMA_DEFAULT,
+      labelBasisDivisor: flexDefaults.basisDivisor,
+      labelFadeLo: flexDefaults.fadeLo,
+      labelFadeHi: flexDefaults.fadeHi,
+      labelMaxPx: flexDefaults.maxPx,
+      labelSticky: flexDefaults.sticky,
+      labelCullMargin: flexDefaults.cullMargin,
+    }
+    for (const lever of RENDER_LEVER_SCHEMA) {
+      expect(lever.default, lever.key).toBe(byKey[lever.key])
+    }
+    // No lever left the mirror unexercised, and no stray key in the mirror went unchecked.
+    expect(RENDER_LEVER_SCHEMA.map(lever => lever.key).sort()).toEqual(Object.keys(byKey).sort())
+  })
+
+  it('mirrors DEFAULT_HIGHLIGHT_GEOMETRY for every highlight lever', () => {
+    const byKey: Record<string, number> = {
+      highlightGlowRadius: DEFAULT_HIGHLIGHT_GEOMETRY.glowRadius,
+      highlightRingOffset: DEFAULT_HIGHLIGHT_GEOMETRY.ringOffset,
+      highlightRingWidth: DEFAULT_HIGHLIGHT_GEOMETRY.ringWidth,
+    }
+    for (const lever of HIGHLIGHT_LEVER_SCHEMA) {
+      expect(lever.default, lever.key).toBe(byKey[lever.key])
+    }
+    expect(HIGHLIGHT_LEVER_SCHEMA.map(lever => lever.key).sort()).toEqual(Object.keys(byKey).sort())
+  })
+
+  it('mirrors NODE_SIZE_LEVER_DEFAULTS for every node-size lever', () => {
+    const defaults = NODE_SIZE_LEVER_DEFAULTS as unknown as Record<string, number>
+    for (const lever of NODE_SIZE_LEVER_SCHEMA) {
+      expect(lever.default, lever.key).toBe(defaults[lever.key])
+    }
+    expect(NODE_SIZE_LEVER_SCHEMA.map(lever => lever.key).sort()).toEqual(Object.keys(defaults).sort())
+  })
 })
 
 describe('defaultsOf', () => {
@@ -141,6 +233,10 @@ describe('pickChannel', () => {
     // Structural is the expensive channel: a change there rebuilds the picture, so it is named apart.
     const structural = pickChannel(values, ALL_LEVER_SCHEMA, 'structural')
     expect(structural.orbitCapacity).toBe(values.orbitCapacity)
+    // Render is the label-budget competition's own channel — no ForceParams, no AntigravityView.
+    const render = pickChannel(values, ALL_LEVER_SCHEMA, 'render')
+    expect(render.labelBudgetData).toBe(values.labelBudgetData)
+    expect(render.charge).toBeUndefined()
   })
 
   it('agrees with SIM_LEVER_KEYS about what the sim channel is', () => {
@@ -156,9 +252,9 @@ describe('pickChannel', () => {
 // the structural one fifty graph rebuilds. The panel reads this predicate rather than a channel name,
 // so the decision lives where a node test can hold it.
 describe('isLiveLever', () => {
-  it('is live only on the sim channel, which flows without a rebuild', () => {
+  it('is live only on the sim and render channels, which both flow without a rebuild', () => {
     for (const lever of ALL_LEVER_SCHEMA as readonly LeverSpec[]) {
-      expect(isLiveLever(lever), lever.key).toBe(lever.channel === 'sim')
+      expect(isLiveLever(lever), lever.key).toBe(lever.channel === 'sim' || lever.channel === 'render')
     }
   })
 
@@ -166,8 +262,17 @@ describe('isLiveLever', () => {
     for (const lever of ANTIGRAVITY_LEVER_SCHEMA as readonly LeverSpec[]) {
       expect(isLiveLever(lever), lever.key).toBe(false)
     }
-    // …and lets the force section stay live, which is what makes the sim knobs feel direct.
+    // …and lets the force and labels sections stay live, which is what makes those knobs feel direct.
     for (const lever of FORCE_LEVER_SCHEMA as readonly LeverSpec[]) {
+      expect(isLiveLever(lever), lever.key).toBe(true)
+    }
+    for (const lever of RENDER_LEVER_SCHEMA as readonly LeverSpec[]) {
+      expect(isLiveLever(lever), lever.key).toBe(true)
+    }
+    for (const lever of HIGHLIGHT_LEVER_SCHEMA as readonly LeverSpec[]) {
+      expect(isLiveLever(lever), lever.key).toBe(true)
+    }
+    for (const lever of NODE_SIZE_LEVER_SCHEMA as readonly LeverSpec[]) {
       expect(isLiveLever(lever), lever.key).toBe(true)
     }
   })

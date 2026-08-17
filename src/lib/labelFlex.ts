@@ -57,6 +57,37 @@ export const LABEL_STICKY = 0.5
  *  visible label anyway, so the slop only exists to stop candidacy flickering at the edge. */
 export const LABEL_CULL_MARGIN = 60
 
+/** How many labels the data view's competition may admit. App's own policy, not flex's — the two
+ *  view modes show wildly different node counts at wildly different densities. */
+export const LABEL_BUDGET_DATA_DEFAULT = 5
+/** Same, for the schema view — fewer nodes, more room per label. */
+export const LABEL_BUDGET_SCHEMA_DEFAULT = 12
+
+/**
+ * THE LEVER-FACING HALF of `labelFlexParams` — everything about the budget competition that is
+ * NOT the per-frame frame span or the view-mode budget (those still come from the caller). Grouped
+ * as one bag because `leverSchema.ts`'s RENDER_LEVER_SCHEMA is the single authority for every
+ * default here, the same relationship ANTIGRAVITY_LEVER_DEFAULTS has with mode.ts.
+ */
+export interface LabelFlexLevers {
+  basisDivisor: number
+  fadeLo: number
+  fadeHi: number
+  maxPx: number
+  sticky: number
+  cullMargin: number
+}
+
+/** The landed constants above, bagged — `labelFlexParams`'s default when no lever has moved. */
+export const LABEL_FLEX_LEVER_DEFAULTS: LabelFlexLevers = {
+  basisDivisor: LABEL_BASIS_DIVISOR,
+  fadeLo: LABEL_FADE_LO,
+  fadeHi: LABEL_FADE_HI,
+  maxPx: LABEL_MAX_PX,
+  sticky: LABEL_STICKY,
+  cullMargin: LABEL_CULL_MARGIN,
+}
+
 import type { ViewportAffine } from '../render/viewTransform.ts'
 
 /** The world→viewport affine — the shape viewTransform's closed form produces and the flex
@@ -102,18 +133,22 @@ export function affineFromProbes(origin: ProbePoint, unitX: ProbePoint, unitY: P
  * Zooming IN only raises it. In one sentence: labels are on from the fitted view inward, and fade
  * out as the graph recedes — the same rule for a 5-node schema and a 400-node database.
  */
-export function labelFlexParams(frameSpan: number, budget: number): FlexParams {
+export function labelFlexParams(
+  frameSpan: number,
+  budget: number,
+  levers: LabelFlexLevers = LABEL_FLEX_LEVER_DEFAULTS,
+): FlexParams {
   return {
-    basisWorld: Math.max(1, frameSpan) / LABEL_BASIS_DIVISOR,
-    fadeLo: LABEL_FADE_LO,
-    fadeHi: LABEL_FADE_HI,
-    maxPx: LABEL_MAX_PX,
+    basisWorld: Math.max(1, frameSpan) / levers.basisDivisor,
+    fadeLo: levers.fadeLo,
+    fadeHi: levers.fadeHi,
+    maxPx: levers.maxPx,
     budget: Math.max(0, budget),
     // No node here needs warming (isWarm is left off, so flex treats every candidate as warm), so
     // the stager can never bind; matching it to the budget says that explicitly.
     promotePerFrame: Math.max(0, budget),
-    sticky: LABEL_STICKY,
-    cullM: LABEL_CULL_MARGIN,
+    sticky: levers.sticky,
+    cullM: levers.cullMargin,
   }
 }
 

@@ -83,16 +83,40 @@ export function drawLabel(
   context.restore()
 }
 
+/** The hover/highlight ring's own geometry — the app's design choice, not a fork parity pin (this
+ *  module ported nothing; it is the app's original canvas overlay). Named so a lever panel has a
+ *  single authority to default against, the same relationship ANTIGRAVITY_LEVER_DEFAULTS has with
+ *  mode.ts. Glow and ring are both drawn AT MOST ONCE PER FRAME (GraphView's drawHover — "a hovered
+ *  node is one node"), so there is no per-node hot path here to protect. */
+export const HIGHLIGHT_GLOW_RADIUS = 7
+export const HIGHLIGHT_GLOW_COLOR = 'rgba(245, 158, 11, 0.22)'
+export const HIGHLIGHT_RING_OFFSET = 2
+export const HIGHLIGHT_RING_WIDTH = 3
+export const HIGHLIGHT_RING_COLOR = '#f59e0b'
+
+export interface HighlightGeometry {
+  glowRadius: number
+  ringOffset: number
+  ringWidth: number
+}
+
+export const DEFAULT_HIGHLIGHT_GEOMETRY: HighlightGeometry = {
+  glowRadius: HIGHLIGHT_GLOW_RADIUS,
+  ringOffset: HIGHLIGHT_RING_OFFSET,
+  ringWidth: HIGHLIGHT_RING_WIDTH,
+}
+
 export function drawNode(
   context: CanvasRenderingContext2D,
   data: LabelData,
   highlighted: boolean,
+  highlight: HighlightGeometry = DEFAULT_HIGHLIGHT_GEOMETRY,
 ) {
   context.save()
   if (highlighted) {
-    context.fillStyle = 'rgba(245, 158, 11, 0.22)'
+    context.fillStyle = HIGHLIGHT_GLOW_COLOR
     context.beginPath()
-    context.arc(data.x, data.y, data.size + 7, 0, Math.PI * 2)
+    context.arc(data.x, data.y, data.size + highlight.glowRadius, 0, Math.PI * 2)
     context.fill()
   }
 
@@ -102,10 +126,10 @@ export function drawNode(
   context.fill()
 
   if (highlighted) {
-    context.strokeStyle = '#f59e0b'
-    context.lineWidth = 3
+    context.strokeStyle = HIGHLIGHT_RING_COLOR
+    context.lineWidth = highlight.ringWidth
     context.beginPath()
-    context.arc(data.x, data.y, data.size + 2, 0, Math.PI * 2)
+    context.arc(data.x, data.y, data.size + highlight.ringOffset, 0, Math.PI * 2)
     context.stroke()
   }
   context.restore()

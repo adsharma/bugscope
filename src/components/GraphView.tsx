@@ -7,7 +7,8 @@ import type { GraphNode, NormalizedGraphData, NormalizedGraphLink } from '../typ
 import { isExpanderNode, parseClusterNodeId } from '../graph/clusters.ts'
 import { graphCsrArrays } from '../graph/csr.ts'
 import { GraphStore } from '../graph/graphStore.ts'
-import { drawEdgeLabel, drawLabel, drawNode } from '../graph/draw.ts'
+import { DEFAULT_HIGHLIGHT_GEOMETRY, drawEdgeLabel, drawLabel, drawNode } from '../graph/draw.ts'
+import type { HighlightGeometry } from '../graph/draw.ts'
 import { resolveBirths, resolveDeaths } from '../graph/genealogy.ts'
 import type { BirthAnchor, Genealogy } from '../graph/genealogy.ts'
 import { useForceLayout } from '../hooks/useForceLayout.ts'
@@ -82,7 +83,8 @@ import {
 } from '../lib/drillTransition.ts'
 import type { ColorFade, EdgeLifecycle, EnteringNode, OutgoingNode } from '../lib/drillTransition.ts'
 import type { ReconcileOpts } from '../lib/sage/field/lod/keyedTween.ts'
-import { fillFlexPositions, labelFlexParams, sameIdSet } from '../lib/labelFlex.ts'
+import { LABEL_FLEX_LEVER_DEFAULTS, fillFlexPositions, labelFlexParams, sameIdSet } from '../lib/labelFlex.ts'
+import type { LabelFlexLevers } from '../lib/labelFlex.ts'
 import { raf } from '../lib/rafLoop.ts'
 import { FlexSet } from '../lib/sage/field/altitude/flex.ts'
 import { KeyedTweenLayer } from '../lib/sage/field/lod/keyedTween.ts'
@@ -124,6 +126,16 @@ interface GraphViewProps {
   graphData: NormalizedGraphData
   /** How many labels the screen-space competition may admit (excluding forced admissions). */
   labelBudget: number
+  /** The rest of the label-budget competition's tuning (lib/leverSchema.ts RENDER_LEVER_SCHEMA,
+   *  'render' channel) — everything `labelFlexParams` needs besides the frame span and the budget
+   *  above. Defaults to the landed constants, so an App that does not pass this gets byte-identical
+   *  behaviour. */
+  labelFlexLevers?: LabelFlexLevers
+  /** The hover/highlight ring's own geometry (lib/leverSchema.ts HIGHLIGHT_LEVER_SCHEMA, 'render'
+   *  channel) — read live at draw time inside `drawHover`, once per frame at most (a hovered node
+   *  is one node). Defaults to the landed constants, so an App that does not pass this gets
+   *  byte-identical behaviour. */
+  highlightGeometry?: HighlightGeometry
   /** Always labelled, whatever the competition says — the node the user just navigated to. */
   focusedNodeId: string | null
   newlyExpandedNodeIds: Set<string>
@@ -452,7 +464,7 @@ interface FlexSurface {
   basisMul: Float32Array | undefined
 }
 
-export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, pictureKey, genealogy, birthAnchor, bandSpec, antigravity, onCameraRatio, wheelNotch, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: GraphViewProps) {
+export function GraphView({ graphData, labelBudget, labelFlexLevers = LABEL_FLEX_LEVER_DEFAULTS, highlightGeometry = DEFAULT_HIGHLIGHT_GEOMETRY, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, pictureKey, genealogy, birthAnchor, bandSpec, antigravity, onCameraRatio, wheelNotch, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: GraphViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const rendererRef = useRef<GraphRenderer | null>(null)
   // The hover state machine (src/input/interactionDispatcher.ts) asked for a highlights repaint.
@@ -671,6 +683,8 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     layout,
     antigravity,
     labelBudget,
+    labelFlexLevers,
+    highlightGeometry,
     focusedNodeId,
     newlyExpandedNodeIds,
     darkMode,
@@ -690,6 +704,8 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       layout,
       antigravity,
       labelBudget,
+      labelFlexLevers,
+      highlightGeometry,
       focusedNodeId,
       newlyExpandedNodeIds,
       darkMode,
@@ -700,7 +716,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       onNodeClick,
       onCameraRatio,
     }
-  }, [graph, nodesById, attrsById, layout, antigravity, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, getNodeDisplayName, getNodeColor, getNodeSize, onNodeClick, onCameraRatio])
+  }, [graph, nodesById, attrsById, layout, antigravity, labelBudget, labelFlexLevers, highlightGeometry, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, getNodeDisplayName, getNodeColor, getNodeSize, onNodeClick, onCameraRatio])
 
   // Pin (or re-pin) the normalization frame. Before the renderer exists this only records the
   // box; the construction effect applies whatever is recorded.
@@ -911,7 +927,11 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       ty: affine.ty,
       width,
       height,
-      params: labelFlexParams(bboxSpan(customBBoxRef.current), latestPropsRef.current.labelBudget),
+      params: labelFlexParams(
+        bboxSpan(customBBoxRef.current),
+        latestPropsRef.current.labelBudget,
+        latestPropsRef.current.labelFlexLevers,
+      ),
       basisMul: surface.basisMul,
     })
 
@@ -2232,7 +2252,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
           label: typeof data.hoverLabel === 'string' && data.hoverLabel ? data.hoverLabel : data.label,
         }
 
-        drawNode(context, labelData, Boolean(data.isNewlyExpanded))
+        drawNode(context, labelData, Boolean(data.isNewlyExpanded), latestPropsRef.current.highlightGeometry)
 
         drawLabel(context, labelData, HOVER_TEXT_COLOR, HOVER_BACKGROUND_COLOR, true)
       },

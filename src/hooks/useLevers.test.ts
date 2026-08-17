@@ -25,6 +25,16 @@ describe('effectiveLevers — the composition rule', () => {
     expect(effectiveLevers(AG_PRESET, overrides).charge).toBe(-111)
     expect(effectiveLevers({ linkDistance: 40 }, overrides).charge).toBe(-111)
   })
+
+  it('never lets a force-channel context preset touch a render lever', () => {
+    // simPreset is a Partial<ForceLeverValues> — it has no opinion about labelBudgetData, and no
+    // channel-preset layer exists for 'render' the way ANTIGRAVITY_LAYOUT_PARAMS is one for 'sim'.
+    // An untouched render lever therefore reads the schema default in every context, in-mode or not.
+    expect(effectiveLevers(AG_PRESET, {}).labelBudgetData).toBe(LEVER_DEFAULTS.labelBudgetData)
+    const overrides = { labelBudgetData: 9 }
+    expect(effectiveLevers(AG_PRESET, overrides).labelBudgetData).toBe(9)
+    expect(effectiveLevers({}, overrides).labelBudgetData).toBe(9)
+  })
 })
 
 describe('simParamsOf — what actually reaches the kernel', () => {

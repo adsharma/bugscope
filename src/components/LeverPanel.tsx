@@ -24,6 +24,8 @@ const SECTION_TITLES: Record<LeverSection, string> = {
   force: 'Force',
   antigravity: 'Antigravity',
   camera: 'Camera',
+  labels: 'Labels',
+  style: 'Style',
 }
 
 interface LeverPanelProps<T> {

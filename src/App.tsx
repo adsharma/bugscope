@@ -35,6 +35,7 @@ import { getNodeDisplayName } from './graph/display.ts'
 import { buildGenealogy } from './graph/genealogy.ts'
 import { expandSchemaSelfLinks, normalizeGraphData } from './graph/normalize.ts'
 import { createFirstEncounterPalette, EDGE_COLOR_PALETTE, NODE_COLOR_PALETTE } from './graph/palette.ts'
+import { clusterNodeSize, realNodeSize } from './render/nodeSizing.ts'
 import './App.css'
 
 // The schema view has no expansion highlight. Sharing one empty set keeps that prop's
@@ -448,8 +449,40 @@ function App() {
   }, [displayedGraphData, nodeDegree])
 
   // How many labels a view may show at once. GraphView spends this budget on a per-frame
-  // screen-space competition.
-  const labelBudget = graphViewMode === 'schema' ? 12 : 5
+  // screen-space competition. Both figures and the rest of the competition's tuning are levers
+  // (lib/leverSchema.ts RENDER_LEVER_SCHEMA, 'render' channel) — untouched, they read exactly the
+  // landed constants labelFlex.ts owns.
+  const labelBudget = graphViewMode === 'schema' ? levers.labelBudgetSchema : levers.labelBudgetData
+  const labelFlexLevers = useMemo(() => ({
+    basisDivisor: levers.labelBasisDivisor,
+    fadeLo: levers.labelFadeLo,
+    fadeHi: levers.labelFadeHi,
+    maxPx: levers.labelMaxPx,
+    sticky: levers.labelSticky,
+    cullMargin: levers.labelCullMargin,
+  }), [
+    levers.labelBasisDivisor, levers.labelFadeLo, levers.labelFadeHi,
+    levers.labelMaxPx, levers.labelSticky, levers.labelCullMargin,
+  ])
+  // The hover/highlight ring's own geometry (lib/leverSchema.ts HIGHLIGHT_LEVER_SCHEMA, 'render'
+  // channel) — untouched, it reads exactly the constants graph/draw.ts owns.
+  const highlightGeometry = useMemo(() => ({
+    glowRadius: levers.highlightGlowRadius,
+    ringOffset: levers.highlightRingOffset,
+    ringWidth: levers.highlightRingWidth,
+  }), [levers.highlightGlowRadius, levers.highlightRingOffset, levers.highlightRingWidth])
+  // The plateau node-size formula (lib/leverSchema.ts NODE_SIZE_LEVER_SCHEMA, 'render' channel) —
+  // untouched, it reads exactly the constants render/nodeSizing.ts owns.
+  const nodeSizeLevers = useMemo(() => ({
+    nodeSizeMin: levers.nodeSizeMin,
+    nodeSizeRange: levers.nodeSizeRange,
+    clusterSizeBase: levers.clusterSizeBase,
+    clusterSizeScale: levers.clusterSizeScale,
+    clusterSizeCap: levers.clusterSizeCap,
+  }), [
+    levers.nodeSizeMin, levers.nodeSizeRange,
+    levers.clusterSizeBase, levers.clusterSizeScale, levers.clusterSizeCap,
+  ])
 
   const getNodeColor = useCallback((node: GraphNode) => {
     const key = node.colorKey || (node.community === undefined ? node.label : `${node.label}:${node.community}`)
@@ -460,11 +493,11 @@ function App() {
 
   const getNodeSize = useCallback((node: GraphNode) => {
     if (node.expansionKind === 'cluster') {
-      return Math.min(34, 5 + Math.sqrt(node.hiddenCount || 1) * 3)
+      return clusterNodeSize(node.hiddenCount, nodeSizeLevers)
     }
     const degree = nodeDegree.get(node.id) ?? 0
-    return 4 + (degree / maxDegree) * 12
-  }, [nodeDegree, maxDegree])
+    return realNodeSize(degree, maxDegree, nodeSizeLevers)
+  }, [nodeDegree, maxDegree, nodeSizeLevers])
 
   return (
     <div className="app-container">
@@ -594,6 +627,8 @@ function App() {
               key={`${graphViewMode}-sigma`}
               graphData={displayedGraphData}
               labelBudget={labelBudget}
+              labelFlexLevers={labelFlexLevers}
+              highlightGeometry={highlightGeometry}
               focusedNodeId={graphViewMode === 'schema' ? null : focusedNodeId}
               newlyExpandedNodeIds={graphViewMode === 'schema' ? EMPTY_ID_SET : lastExpandedNodeIds}
               darkMode={darkMode}
