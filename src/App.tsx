@@ -20,7 +20,7 @@ import {
   isClusterNode,
   isExpanderNode,
 } from './graph/clusters.ts'
-import { zoomViewRungKey } from './lib/zoomLadder.ts'
+import { WHEEL_NOTCH, zoomViewRungKey } from './lib/zoomLadder.ts'
 import { getNodeDisplayName } from './graph/display.ts'
 import { buildGenealogy } from './graph/genealogy.ts'
 import { expandSchemaSelfLinks, normalizeGraphData } from './graph/normalize.ts'
@@ -132,12 +132,20 @@ function App() {
   const visibleClusterPathKey = useMemo(() => (
     visibleClusterPath.map(item => `${item.level}:${item.clusterId}`).join('/')
   ), [visibleClusterPath])
+  // Zoom scrubbing feel, as ONE reactive value. `wheelNotch` is the single knob the rest derives
+  // from: the captor's per-notch zoom ratio AND the cluster ladder's notch lattice (buildZoomLadder
+  // { notch }) both read it, so scrubbing feel and the cluster rungs can never drift apart. The
+  // reactive-pattern spike — everything else (duration, clamps, delta factors) stays pinned until
+  // we lift it the same way.
+  const [wheelNotch, setWheelNotch] = useState(WHEEL_NOTCH)
+
   // Zoom-as-granularity: the camera picks which view of the hierarchy is on screen — a whole
   // level at rest, or a BAND where two adjacent levels crossfade. Only at the ROOT — inside a
   // drill the path already names the level, and the two would fight over it.
   const { zoomView, onCameraRatio } = useZoomGranularity({
     clusterLevels,
     enabled: graphViewMode === 'data' && clusterViewEnabled && visibleClusterPath.length === 0,
+    notch: wheelNotch,
   })
   const visibleGraphData = useMemo(() => {
     if (!clusterViewEnabled || clusterLevels.length === 0) return normalizedGraphData
@@ -348,6 +356,8 @@ function App() {
           databases={databases}
           schemaLoading={schemaLoading}
           darkMode={darkMode}
+          wheelNotch={wheelNotch}
+          onWheelNotchChange={setWheelNotch}
           onShowClusters={() => {
             setGraphViewMode('data')
             setClusterViewEnabled(true)
@@ -390,6 +400,7 @@ function App() {
               birthAnchor={graphViewMode === 'schema' ? null : expansionAnchor}
               bandSpec={bandSpec}
               onCameraRatio={onCameraRatio}
+              wheelNotch={wheelNotch}
               getNodeDisplayName={getDisplayName}
               getNodeColor={getNodeColor}
               getNodeSize={getNodeSize}

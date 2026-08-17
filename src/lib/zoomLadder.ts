@@ -37,12 +37,15 @@
 // scrubbing.
 
 import { presence } from './sage/field/altitude/primitives.ts'
+import { WHEEL_ZOOMING_RATIO } from '../render/settings.ts'
 
 /** The rung below level 0: no clusters at all, the real nodes themselves. */
 export const LEAF_LEVEL = -1
 
-/** One wheel notch = one 1.7x camera multiply (fork default `zoomingRatio`). */
-export const WHEEL_NOTCH = 1.7
+/** One wheel notch = one camera multiply. ONE AUTHORITY: this re-exports the captor's own
+ *  `zoomingRatio` pin — the ladder's whole geometry assumes bands sit on the captor's notch
+ *  lattice, so an independent literal here is a drift waiting to happen (it happened; audited). */
+export const WHEEL_NOTCH = WHEEL_ZOOMING_RATIO
 
 /** Band width multiplier: TWO NOTCHES ON PURPOSE — see the header. */
 export const LADDER_FADE = WHEEL_NOTCH * WHEEL_NOTCH
@@ -80,6 +83,11 @@ export interface ZoomLadder {
 
 export interface ZoomLadderOptions {
   includeLeaf?: boolean
+  /** One wheel notch = this camera multiply (default: the WHEEL_NOTCH pin). THE single knob:
+   *  LADDER_FADE (= notch²), the band anchor (sqrt(notch/fade) = sqrt(1/notch)) and the spacing
+   *  all DERIVE from it, so a caller can rebuild a live-reactive ladder from one value. Must match
+   *  the captor's `zoomingRatio`, or the ladder drifts off the real notch lattice it is drawn in. */
+  notch?: number
 }
 
 /**
@@ -95,26 +103,29 @@ export interface ZoomLadderOptions {
  */
 export function buildZoomLadder(clusterLevelNumbers: number[], opts: ZoomLadderOptions = {}): ZoomLadder {
   const includeLeaf = opts.includeLeaf ?? LADDER_INCLUDE_LEAF
+  const notch = opts.notch ?? WHEEL_NOTCH
   const unique = [...new Set(clusterLevelNumbers)].sort((a, b) => b - a)
   const levels = includeLeaf ? [...unique, LEAF_LEVEL] : unique
 
   if (levels.length < 2) return { levels, bands: [] }
 
   const bandCount = levels.length - 1
-  // Centres each band on the notch lattice: a notch lands at 1.7^n, the band occupies
-  // [anchor·1.7^n, anchor·1.7^n·fade], and anchor = sqrt(notch/fade) puts 1.7^n at the geometric
-  // position that leaves the band's edges symmetric about the notch pair it spans.
-  const anchor = Math.sqrt(WHEEL_NOTCH / LADDER_FADE)
+  // Centres each band on the notch lattice: a notch lands at notch^n, the band occupies
+  // [anchor·notch^n, anchor·notch^n·fade], and anchor = sqrt(notch/fade) = sqrt(1/notch) puts
+  // notch^n at the geometric position that leaves the band's edges symmetric about the notch pair
+  // it spans. All derived from the single reactive `notch`.
+  const fade = notch * notch
+  const anchor = Math.sqrt(notch / fade)
   const exponentStep = bandCount > 1 ? (LADDER_LAST_NOTCH - LADDER_FIRST_NOTCH) / (bandCount - 1) : 0
-  const spacing = WHEEL_NOTCH ** exponentStep
+  const spacing = notch ** exponentStep
   // With many levels the bands crowd together; a fade wider than the spacing would overlap the
   // next band's enter and break the "one notch is decisive" property, so it yields to the spacing.
-  const fade = bandCount > 1 ? Math.min(LADDER_FADE, spacing ** LADDER_FADE_SHARE) : LADDER_FADE
+  const fadeEffective = bandCount > 1 ? Math.min(fade, spacing ** LADDER_FADE_SHARE) : fade
 
   const bands: LadderBand[] = []
   for (let index = 0; index < bandCount; index++) {
-    const enter = anchor * WHEEL_NOTCH ** (LADDER_FIRST_NOTCH + exponentStep * index)
-    bands.push({ from: levels[index], to: levels[index + 1], enter, top: enter * fade })
+    const enter = anchor * notch ** (LADDER_FIRST_NOTCH + exponentStep * index)
+    bands.push({ from: levels[index], to: levels[index + 1], enter, top: enter * fadeEffective })
   }
   return { levels, bands }
 }

@@ -24,6 +24,9 @@ interface HeaderBarProps {
   databases: Database[]
   schemaLoading: boolean
   darkMode: boolean
+  /** The one reactive zoom-scrub knob: per-notch zoom ratio (everything else derives from it). */
+  wheelNotch: number
+  onWheelNotchChange: (notch: number) => void
   onShowClusters: () => void
   onBreadcrumbClick: (index: number) => void
   onToggleClusterView: () => void
@@ -47,6 +50,8 @@ export function HeaderBar({
   databases,
   schemaLoading,
   darkMode,
+  wheelNotch,
+  onWheelNotchChange,
   onShowClusters,
   onBreadcrumbClick,
   onToggleClusterView,
@@ -109,6 +114,17 @@ export function HeaderBar({
             </button>
           </div>
         )}
+        <label className="zoom-notch" title="Wheel notch: how hard each wheel tick zooms (one reactive value; the cluster ladder's notches derive from it)">
+          <span>zoom&nbsp;×</span>
+          <select
+            value={wheelNotch}
+            onChange={e => onWheelNotchChange(Number(e.target.value))}
+          >
+            {WHEEL_NOTCH_OPTIONS.map(n => (
+              <option key={n} value={n}>{n.toFixed(1)}</option>
+            ))}
+          </select>
+        </label>
         <button
           className="theme-toggle"
           onClick={onToggleTheme}
@@ -119,3 +135,7 @@ export function HeaderBar({
     </div>
   )
 }
+
+/** The presets the zoom-notch control offers. 1.7 is the fork/feel seam pin; the others let the
+ *  reactive-pattern spike prove the whole chain (captor ratio + ladder lattice) moves together. */
+const WHEEL_NOTCH_OPTIONS = [1.1, 1.2, 1.4, 1.7, 2.0, 2.5]

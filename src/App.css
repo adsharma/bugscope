@@ -476,6 +476,16 @@ body {
   font-size: 14px;
 }
 
+.zoom-notch {
+  padding: 8px 10px;
+  background-color: var(--bg-tertiary);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 14px;
+}
+
 .theme-toggle {
   padding: 8px 16px;
   background-color: var(--bg-tertiary);

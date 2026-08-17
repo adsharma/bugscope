@@ -14,6 +14,10 @@ interface ZoomGranularityParams {
   clusterLevels: GraphClusterLevel[]
   /** Off for the schema view, for a plain (unclustered) graph, and inside a drill. */
   enabled: boolean
+  /** One wheel notch (the zoom multiply). THE single reactive value: the ladder derives its band
+   *  geometry from it (buildZoomLadder { notch }), so scrubbing feel and the cluster rungs stay in
+   *  lockstep — and it must match the captor's zoomingRatio for that lockstep to hold. */
+  notch: number
 }
 
 /**
@@ -35,8 +39,11 @@ interface ZoomGranularityParams {
  * BOTH levels, so the only irreversible step left is the demotion back to a plateau — and
  * resolveZoomView already gates that on a resting reading. Everything else acts immediately.
  */
-export function useZoomGranularity({ clusterLevels, enabled }: ZoomGranularityParams) {
-  const ladder = useMemo(() => buildZoomLadder(clusterLevels.map(level => level.level)), [clusterLevels])
+export function useZoomGranularity({ clusterLevels, enabled, notch }: ZoomGranularityParams) {
+  const ladder = useMemo(
+    () => buildZoomLadder(clusterLevels.map(level => level.level), { notch }),
+    [clusterLevels, notch],
+  )
   // Fewer than two rungs is nothing to zoom between.
   const active = enabled && ladder.levels.length >= 2
 

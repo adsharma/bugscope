@@ -83,6 +83,17 @@ describe('buildZoomLadder — band geometry', () => {
     }
   })
 
+  it('derives the band geometry from a custom reactive notch (fade = notch², anchor = sqrt(1/notch))', () => {
+    const ladder = buildZoomLadder([0, 1], { notch: 2 })
+    const fade = 2 * 2
+    const anchor = Math.sqrt(2 / fade) // sqrt(1/notch)
+    expect(ladder.levels).toEqual([1, 0, LEAF_LEVEL])
+    expect(ladder.bands[0].enter).toBeCloseTo(anchor * 2 ** LADDER_FIRST_NOTCH, 10)
+    expect(ladder.bands[0].top).toBeCloseTo(ladder.bands[0].enter * fade, 10)
+    // and it differs from the default-notch ladder — the live ladder really is reactive to it.
+    expect(ladder.bands[0].enter).not.toBeCloseTo(buildZoomLadder([0, 1]).bands[0].enter, 5)
+  })
+
   it('narrows the fade to spacing^share once the bands crowd tighter than the fade itself', () => {
     // Band counts 2..6: exponentStep = 3/(bands-1), so spacing = 1.7^(3/(bands-1)). At two bands
     // the cap still wins (1.7^2.25 > 2.89); from three on, the clamp binds.
