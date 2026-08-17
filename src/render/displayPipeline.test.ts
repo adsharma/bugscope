@@ -11,6 +11,7 @@ import { ArrowHeadProgram } from './programs/arrowHead.ts'
 import { createRecordingGl } from './glTestStub.ts'
 import { floatColor } from './colors.ts'
 import { GraphStore } from '../graph/graphStore.ts'
+import { positionsBBox, writeBBoxFromExtent, writePositions } from '../lib/forceSeam.ts'
 import type { GraphNode } from '../types/graph.ts'
 import { worldMatrixFromFrame } from './viewTransform.ts'
 import type { CameraStateLike, DimensionsLike, Point, ViewFrame } from './viewTransform.ts'
@@ -179,6 +180,244 @@ describe('DisplayPipeline.fillFrame', () => {
     expect(delta[1][1]).toBeCloseTo(base1.y, 5)
     expect(delta[2][0]).toBeCloseTo(base2.x, 5)
     expect(delta[2][1]).toBeCloseTo(base2.y, 5)
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// THE ONE-LOOP FRAME ASSEMBLY: the kernel position source, the extent, the candidate lists and the
+// packed-colour memo — everything the pass absorbed from the other per-frame walks.
+// ---------------------------------------------------------------------------------------------
+
+/** The kernel's dense order for the test graph is LEXICAL (a, b, h) — which here happens to equal
+ *  node order, so the slot map is only interesting when it does NOT: `denseFor` builds a buffer in a
+ *  deliberately different order and the map that crosses back. */
+function denseSource(order: string[], at: Record<string, [number, number]>) {
+  const dense = new Float32Array(order.length * 2)
+  order.forEach((id, i) => {
+    dense[2 * i] = at[id][0]
+    dense[2 * i + 1] = at[id][1]
+  })
+  return dense
+}
+
+describe('DisplayPipeline.fillFrame — the kernel position source', () => {
+  it('writes attrs AND the cache from the dense buffer, through the slot map (not by node index)', () => {
+    const { graph, style, discs, body, head, pipeline } = makePipeline()
+    // Dense order h, a, b — the kernel's lexical order is not the graph's insertion order in general,
+    // and a pass that indexed the buffer by node index instead of by slot would silently draw the
+    // wrong node at the wrong place. Node order is a, b, h -> slots 1, 2, 0.
+    const dense = denseSource(['h', 'a', 'b'], { h: [70, -70], a: [11, 12], b: [13, 14] })
+    pipeline.fillFrame({ graph, style, discs, body, head, dense, slotOf: new Int32Array([1, 2, 0]) })
+
+    expect(Array.from(pipeline.nodeCache.positions)).toEqual([11, 12, 13, 14, 70, -70])
+    // The attribute objects — the app's retained mutation surface — carry the same values.
+    expect(graph.getNodeAttributes('a')).toMatchObject({ x: 11, y: 12 })
+    expect(graph.getNodeAttributes('b')).toMatchObject({ x: 13, y: 14 })
+    expect(graph.getNodeAttributes('h')).toMatchObject({ x: 70, y: -70 })
+  })
+
+  it('leaves a slot -1 node (a transition GHOST) exactly where its attrs say — the tween owns it', () => {
+    const { graph, style, discs, body, head, pipeline } = makePipeline()
+    // `b` is the ghost: the kernel does not name it, the tween layer wrote its attrs before the pass.
+    graph.getNodeAttributes('b').x = -5
+    graph.getNodeAttributes('b').y = -6
+    const dense = denseSource(['a', 'h'], { a: [1, 2], h: [3, 4] })
+    pipeline.fillFrame({ graph, style, discs, body, head, dense, slotOf: new Int32Array([0, -1, 1]) })
+
+    expect(Array.from(pipeline.nodeCache.positions)).toEqual([1, 2, -5, -6, 3, 4])
+    expect(graph.getNodeAttributes('b')).toMatchObject({ x: -5, y: -6 })
+    // And it is DRAWN there: the ghost is a real instance, not a skipped one.
+    expect(discs.array[4]).toBe(-5)
+    expect(discs.array[5]).toBe(-6)
+  })
+
+  it('DIFFERENTIAL ORACLE: dense mode == writePositions-then-attrs mode, byte for byte', () => {
+    // The whole point of the collapse is that nothing about the OUTPUT changed. Two pipelines, same
+    // graph shape, same positions: one fed the kernel buffer, one fed attrs the old way.
+    const dense = denseSource(['a', 'b', 'h'], { a: [9, 8], b: [7, 6], h: [5, 4] })
+    const ids = ['a', 'b', 'h']
+
+    const one = makePipeline()
+    one.pipeline.fillFrame({ ...one, dense, slotOf: new Int32Array([0, 1, 2]) })
+
+    const two = makePipeline()
+    // The pre-collapse shape: forceSeam.writePositions walked the ids and the Map, then the pass read
+    // the attribute objects back.
+    writePositions(dense, ids, new Map(ids.map(id => [id, two.graph.getNodeAttributes(id)])))
+    two.pipeline.fillFrame({ ...two })
+
+    expect(Array.from(one.pipeline.nodeCache.positions)).toEqual(Array.from(two.pipeline.nodeCache.positions))
+    expect(Array.from(one.pipeline.nodeCache.sizes)).toEqual(Array.from(two.pipeline.nodeCache.sizes))
+    expect(Array.from(one.pipeline.nodeCache.pickSizes)).toEqual(Array.from(two.pipeline.nodeCache.pickSizes))
+    expect(Array.from(one.pipeline.nodeCache.colors)).toEqual(Array.from(two.pipeline.nodeCache.colors))
+    expect(Array.from(one.pipeline.nodeCache.hiddenFlags)).toEqual(Array.from(two.pipeline.nodeCache.hiddenFlags))
+    expect(one.pipeline.nodeCache.labels).toEqual(two.pipeline.nodeCache.labels)
+    expect(Array.from(one.discs.array)).toEqual(Array.from(two.discs.array))
+    expect(Array.from(one.body.array)).toEqual(Array.from(two.body.array))
+    expect(Array.from(one.head.array)).toEqual(Array.from(two.head.array))
+  })
+})
+
+describe('DisplayPipeline.fillFrame — the extent', () => {
+  it('is the raw box over EVERY placed node, hidden included (what displayedBBox walked)', () => {
+    const { graph, style, discs, body, head, pipeline } = makePipeline()
+    pipeline.fillFrame({ graph, style, discs, body, head })
+    // a(0,0) b(4,3) h(100,100) — h is hidden and still counts, exactly as the old attrs walk counted
+    // every attribute object in the map whether it was drawn or not.
+    expect(pipeline.extent).toEqual({ minX: 0, maxX: 100, minY: 0, maxY: 100, count: 3 })
+  })
+
+  it('agrees with positionsBBox over the same points, at any padding (the pin arithmetic)', () => {
+    const { graph, style, discs, body, head, pipeline } = makePipeline()
+    pipeline.fillFrame({ graph, style, discs, body, head })
+    const scanned = positionsBBox(pipeline.nodeCache.positions, 1.2)
+    const fromExtent = writeBBoxFromExtent(pipeline.extent, 1.2, { x: [0, 0], y: [0, 0] })
+    expect(fromExtent).toEqual(scanned)
+  })
+
+  it('reports count 0 for an empty graph — "no honest extent", which the frame must not pin', () => {
+    const { style, discs, body, head, pipeline } = makePipeline()
+    const empty = new GraphStore<PipelineNodeAttrs, PipelineEdgeAttrs>({
+      directed: true, nodes: [], csr: { indptr: [0], indices: [], edgeIds: [] },
+    })
+    pipeline.fillFrame({ graph: empty, style, discs, body, head })
+    expect(pipeline.extent.count).toBe(0)
+  })
+})
+
+describe('DisplayPipeline.fillFrame — the candidate lists', () => {
+  /** Same graph, but `b` wins a label and `h` (hidden) also "wins" one — a hidden node must never
+   *  reach the label pass, which is the one thing the candidate list could get wrong. */
+  function labelledPipeline() {
+    const graph = buildGraph()
+    const style = createStyleResolver({
+      lookupNode: id => (graph.hasNode(id) ? graphNode(id) : undefined),
+      getNodeDisplayName: n => n.name.toUpperCase(),
+      getNodeSize: n => ({ a: 10, b: 8, h: 5 })[n.id] ?? 2,
+      getNodeColor: () => '#111111',
+      sizeOf: id => (id === 'h' ? 0.01 : undefined),
+      colorOf: () => undefined,
+      hasForcedLabel: id => id === 'b' || id === 'h',
+      isNewlyExpanded: () => false,
+      getFocusedNodeId: () => null,
+    })
+    const rec = createRecordingGl()
+    return {
+      graph,
+      style,
+      discs: new NodeDiscsProgram(rec.gl),
+      body: new EdgeBodyProgram(rec.gl),
+      head: new ArrowHeadProgram(rec.gl),
+      pipeline: new DisplayPipeline(),
+    }
+  }
+
+  it('names exactly the nodes a full-scan label pass would paint (labelled AND not hidden)', () => {
+    const p = labelledPipeline()
+    p.pipeline.fillFrame({ ...p })
+    const cache = p.pipeline.nodeCache
+    const scanned: number[] = []
+    for (let i = 0; i < p.pipeline.nodeCount; i++) {
+      if (cache.hiddenFlags[i] !== 1 && cache.labels[i] !== '') scanned.push(i)
+    }
+    expect(scanned).toEqual([1]) // b only: a is unlabelled, h is hidden
+    expect(Array.from(p.pipeline.labelCandidates.subarray(0, p.pipeline.labelCandidateCount))).toEqual(scanned)
+  })
+
+  it('names the forceLabel edges whose endpoints are both drawn, in CSR (paint) order', () => {
+    const graph = new GraphStore<PipelineNodeAttrs, PipelineEdgeAttrs>({
+      directed: true,
+      nodes: [
+        { key: 'a', attributes: { x: 0, y: 0, nodeType: 'leaf' } },
+        { key: 'b', attributes: { x: 4, y: 3, nodeType: 'leaf' } },
+        { key: 'h', attributes: { x: 9, y: 9, nodeType: 'leaf' } },
+      ],
+      csr: { indptr: [0, 2, 3, 3], indices: [1, 2, 0], edgeIds: [0, 1, 2] },
+      // a->b forced; a->h forced BUT h is hidden; b->a not forced.
+      edgeAttributes: [
+        { color: '#ff0000', size: 2, forceLabel: true },
+        { color: '#00ff00', size: 2, forceLabel: true },
+        { color: '#0000ff', size: 2 },
+      ],
+      edgeKeys: ['a->b', 'a->h', 'b->a'],
+    })
+    const style = makeResolver(graph)
+    const rec = createRecordingGl()
+    const pipeline = new DisplayPipeline()
+    pipeline.fillFrame({
+      graph, style,
+      discs: new NodeDiscsProgram(rec.gl),
+      body: new EdgeBodyProgram(rec.gl),
+      head: new ArrowHeadProgram(rec.gl),
+    })
+    expect(Array.from(pipeline.edgeLabelCandidates.subarray(0, pipeline.edgeLabelCandidateCount))).toEqual([0])
+  })
+
+  it('the counts are re-derived per frame, never accumulated across frames', () => {
+    const p = labelledPipeline()
+    p.pipeline.fillFrame({ ...p })
+    const first = p.pipeline.labelCandidateCount
+    p.pipeline.fillFrame({ ...p })
+    expect(p.pipeline.labelCandidateCount).toBe(first)
+  })
+})
+
+describe('DisplayPipeline.fillFrame — the packed-colour memo', () => {
+  it('packs a node colour once and reuses it while the STRING is unchanged', () => {
+    const { graph, style, discs, body, head, pipeline } = makePipeline()
+    pipeline.fillFrame({ graph, style, discs, body, head })
+    expect(pipeline.nodeCache.colors[0]).toBe(floatColor('#111111'))
+    expect(pipeline.nodeCache.colorStrings[0]).toBe('#111111')
+    // A second frame must produce the identical number (the memo cannot drift from its string).
+    pipeline.fillFrame({ graph, style, discs, body, head })
+    expect(pipeline.nodeCache.colors[0]).toBe(floatColor('#111111'))
+  })
+
+  it('re-packs the moment the resolver answers with a different colour string (a fade)', () => {
+    const graph = buildGraph()
+    // A holder rather than a reassigned `let`: the resolver closes over it and the frames read it
+    // between writes, which is exactly the shape a live transition/band colour channel has.
+    const channel: { color?: string } = {}
+    const style = createStyleResolver({
+      lookupNode: id => (graph.hasNode(id) ? graphNode(id) : undefined),
+      getNodeDisplayName: n => n.name,
+      getNodeSize: () => 10,
+      getNodeColor: () => '#111111',
+      sizeOf: () => undefined,
+      colorOf: id => (id === 'a' ? channel.color : undefined),
+      hasForcedLabel: () => false,
+      isNewlyExpanded: () => false,
+      getFocusedNodeId: () => null,
+    })
+    const rec = createRecordingGl()
+    const discs = new NodeDiscsProgram(rec.gl)
+    const body = new EdgeBodyProgram(rec.gl)
+    const head = new ArrowHeadProgram(rec.gl)
+    const pipeline = new DisplayPipeline()
+    pipeline.fillFrame({ graph, style, discs, body, head })
+    expect(pipeline.nodeCache.colors[0]).toBe(floatColor('#111111'))
+    channel.color = '#abcdef'
+    pipeline.fillFrame({ graph, style, discs, body, head })
+    expect(pipeline.nodeCache.colors[0]).toBe(floatColor('#abcdef'))
+    expect(discs.array[3]).toBe(floatColor('#abcdef'))
+  })
+
+  it('does the same for EDGE colours — the packed value reaches both programs', () => {
+    const graph = buildGraph()
+    const style = makeResolver(graph)
+    const rec = createRecordingGl()
+    const discs = new NodeDiscsProgram(rec.gl)
+    const body = new EdgeBodyProgram(rec.gl)
+    const head = new ArrowHeadProgram(rec.gl)
+    const pipeline = new DisplayPipeline()
+    pipeline.fillFrame({ graph, style, discs, body, head })
+    expect(body.array[6]).toBe(floatColor('#ff0000'))
+    expect(head.array[5]).toBe(floatColor('#ff0000'))
+    // A transition/band edge fade rewrites the attribute object in place; the memo must follow.
+    graph.getEdgeAttributes('a->b').color = '#0f0f0f'
+    pipeline.fillFrame({ graph, style, discs, body, head })
+    expect(body.array[6]).toBe(floatColor('#0f0f0f'))
+    expect(head.array[5]).toBe(floatColor('#0f0f0f'))
   })
 })
 

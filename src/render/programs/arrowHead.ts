@@ -138,12 +138,10 @@ export class ArrowHeadProgram extends GlProgram {
    *  toward the target; the `edgeIndex`/a_id write at :79 is gone. */
   processVisibleItem(index: number, source: EdgeEndpointData, target: EdgeEndpointData, data: EdgeFillData): void {
     const thickness = data.size || EDGE_DEFAULT_SIZE
-    const radius = target.size || 1
     const x1 = source.x
     const y1 = source.y
     const x2 = target.x
     const y2 = target.y
-    const color = floatColor(data.color)
 
     // Computing normals
     const dx = x2 - x1
@@ -159,13 +157,31 @@ export class ArrowHeadProgram extends GlProgram {
       n2 = dx * len * thickness
     }
 
+    this.writeInstance(index, x2, y2, -n1, -n2, target.size || 1, floatColor(data.color))
+  }
+
+  /**
+   * The 6-float instance write with the (already NEGATED) normal and the packed colour.
+   *
+   * The caller passes `-n1, -n2` — the negation relative to the body's normal is the head's own
+   * convention (the tip points along the edge toward the target), and it stays at the call site so
+   * the shared geometry the frame assembly computes once can feed both programs unchanged. See
+   * EdgeBodyProgram.writeInstance for why the split exists.
+   */
+  writeInstance(
+    index: number,
+    x2: number, y2: number,
+    negN1: number, negN2: number,
+    radius: number,
+    packedColor: number,
+  ): void {
     const base = index * this.stride
     this.array[base] = x2
     this.array[base + 1] = y2
-    this.array[base + 2] = -n1
-    this.array[base + 3] = -n2
+    this.array[base + 2] = negN1
+    this.array[base + 3] = negN2
     this.array[base + 4] = radius
-    this.array[base + 5] = color
+    this.array[base + 5] = packedColor
   }
 
   /** :fp edge-arrow-head/index.ts:86-97 `setUniforms`. */

@@ -48,7 +48,7 @@
 
 import { TypedEmitter } from '../input/captorUtils.ts'
 import { Camera } from './camera.ts'
-import { DisplayPipeline, getRenderParams, type NodeDisplayCache, type PipelineEdgeAttrs, type PipelineNodeAttrs } from './displayPipeline.ts'
+import { DisplayPipeline, getRenderParams, type FrameExtent, type NodeDisplayCache, type PipelineEdgeAttrs, type PipelineNodeAttrs } from './displayPipeline.ts'
 import type { GlLike } from './glProgram.ts'
 import { ArrowHeadProgram } from './programs/arrowHead.ts'
 import { EdgeBodyProgram } from './programs/edgeBody.ts'
@@ -150,6 +150,16 @@ export interface GraphRendererOptions {
   drawLabel: NodeLabelPainter
   drawEdgeLabel: EdgeLabelPainter
   drawHover: NodeHoverPainter
+  /**
+   * Whether EVERY labelled edge is painted, or only the hovered one — the app's
+   * `alwaysShowEdgeLabels` (schema mode). Read live, at paint time.
+   *
+   * It is here because it decides the edge-label pass's CANDIDATE SET, and that decision is the
+   * difference between iterating the labelled edges and iterating one of them (see paintOverlays).
+   * Absent, it reads `true`: consider every candidate, which is the pre-candidate behaviour and what
+   * the renderer's own tests expect.
+   */
+  showAllEdgeLabels?: () => boolean
   /** Stage padding in CSS px. Defaults to the settings pin. */
   padding?: number
   /** Bring your own camera (tests, or a caller that wants different clamps). */
@@ -265,6 +275,10 @@ export class GraphRenderer extends TypedEmitter<RendererEvents> {
 
   private hoveredNode: string | null = null
   private hoveredEdge: string | null = null
+  /** Has the pipeline ever filled the buffers? (See `paint`'s free-assembly guard.) */
+  private assembled = false
+  /** The one-entry candidate list the edge-label pass gets when only the HOVERED edge can paint. */
+  private readonly hoveredEdgeCandidate = new Int32Array(1)
 
   private readonly disposers: Array<() => void> = []
   private killed = false
@@ -482,6 +496,49 @@ export class GraphRenderer extends TypedEmitter<RendererEvents> {
    */
   render(): void {
     if (this.killed) return
+    this.assembleFrame(null, null)
+    this.paint()
+  }
+
+  /**
+   * THE ONE NODE PASS + THE ONE EDGE PASS of a frame (displayPipeline.fillFrame), split out of
+   * `render()` so the app's frame can run it BEFORE it pins this frame's bbox and decide whether to
+   * run it at all.
+   *
+   * Returns the raw world extent of what it just placed (the frame's grow-only pin consumes it), or
+   * null when there is nothing to assemble. `dense`/`slotOf` are the kernel position source (see
+   * FillFrameSources); null/null means "the positions are already on the attribute objects", which
+   * is what `render()` — the out-of-frame caller — uses.
+   *
+   * SPLIT ORDERING, and why it is safe: the buffers hold RAW WORLD positions, so nothing this pass
+   * writes depends on the bbox, the camera or the viewport. Only the matrix does, and the matrix is
+   * built in `paint()`. That is the same property that killed the torn-transform window.
+   */
+  assembleFrame(dense: Float32Array | null, slotOf: Int32Array | null): FrameExtent | null {
+    if (this.killed || this.graph.order === 0) return null
+    this.pipeline.fillFrame({
+      graph: this.graph,
+      style: this.options.style,
+      discs: this.discs,
+      body: this.body,
+      head: this.head,
+      dense,
+      slotOf,
+    })
+    this.assembled = true
+    return this.pipeline.extent
+  }
+
+  /**
+   * DRAW what `assembleFrame` placed: the three instanced draws plus the three overlay passes. The
+   * resize check and both clears live here, at the same point in the sequence `render()` always had
+   * them (the fill is position work and reads no dimension).
+   *
+   * A caller that has never assembled gets one for free rather than an empty picture — a paint
+   * before any assembly would upload zero instances, which is a silent blank frame.
+   */
+  paint(): void {
+    if (this.killed) return
     this.resize()
 
     // GL clears first, and unconditionally: an emptied graph must clear to background, not keep
@@ -499,13 +556,7 @@ export class GraphRenderer extends TypedEmitter<RendererEvents> {
       return
     }
 
-    this.pipeline.fillFrame({
-      graph: this.graph,
-      style: this.options.style,
-      discs: this.discs,
-      body: this.body,
-      head: this.head,
-    })
+    if (!this.assembled) this.assembleFrame(null, null)
 
     const params = getRenderParams(frame, this.pixelRatio)
 
@@ -543,8 +594,28 @@ export class GraphRenderer extends TypedEmitter<RendererEvents> {
     this.paintOverlays(frame)
   }
 
-  /** Labels → edge labels → hover, the fork's order (sigma.ts:1332-1334). The label pass clears
-   *  the overlay canvas, the edge-label pass clears its own, the hover pass composites. */
+  /**
+   * Labels → edge labels → hover, the fork's order (sigma.ts:1332-1334). The label pass clears
+   * the overlay canvas, the edge-label pass clears its own, the hover pass composites.
+   *
+   * BOTH LABEL PASSES RUN OFF THE ASSEMBLY'S CANDIDATE LISTS (see OverlayCandidates), so a frame
+   * paints a few dozen labels without walking 15k nodes and 43k edges to find them. Re-run alone by
+   * `renderHighlightsOnly()`, where the lists and the cache are the same frozen pair the last
+   * assembly left — which is exactly what makes that path legal in the first place.
+   *
+   * THE EDGE-LABEL CANDIDATE SET, and why it is pixel-identical to the pass's own selection:
+   *   * `showAllEdgeLabels()` false — the painter draws NOTHING but the hovered edge
+   *     (draw.ts:125 `if (!alwaysShow && edgeData.key !== hoveredEdgeId) return`), so the hovered
+   *     edge's own position is the whole candidate set. The pass still applies its `forced ||
+   *     hover-adjacent` and hidden-endpoint gates to it.
+   *   * `showAllEdgeLabels()` true — the candidates are the assembly's `forceLabel` edges. The
+   *     pass's other selection clause (an extremity is the hovered NODE) can only ADD edges that
+   *     are not forced, and in this app `forceLabel === Boolean(label)` at every writer that ever
+   *     touches an edge (GraphView's bundle build, drillTransition.applyEdgeFrame,
+   *     bandFrame.applyBandEdgeFrame), so every edge it could add has an empty label and
+   *     `drawEdgeLabel` returns on it immediately (draw.ts:126). It cannot paint a pixel, which is
+   *     the same argument the pass's header uses to drop the fork's clauses (b) and (c).
+   */
   private paintOverlays(frame: ViewFrame): void {
     const overlayCtx = this.canvasContexts.get('overlay')!
     const edgeLabelCtx = this.canvasContexts.get('edgeLabels')!
@@ -552,7 +623,23 @@ export class GraphRenderer extends TypedEmitter<RendererEvents> {
     const nodeCount = this.pipeline.nodeCount
     const hoveredIndex = this.hoveredNode === null ? -1 : this.graph.nodeIndexOf(this.hoveredNode)
 
-    renderLabelPass(overlayCtx, { frame, cache, nodeCount, draw: this.options.drawLabel })
+    renderLabelPass(overlayCtx, {
+      frame,
+      cache,
+      nodeCount,
+      draw: this.options.drawLabel,
+      candidates: this.pipeline.labelCandidates,
+      candidateCount: this.pipeline.labelCandidateCount,
+    })
+    const showAllEdgeLabels = this.options.showAllEdgeLabels ? this.options.showAllEdgeLabels() : true
+    let edgeCandidates = this.pipeline.edgeLabelCandidates
+    let edgeCandidateCount = this.pipeline.edgeLabelCandidateCount
+    if (!showAllEdgeLabels) {
+      const hovered = this.hoveredEdge === null ? -1 : this.graph.edgeIndexOf(this.hoveredEdge)
+      this.hoveredEdgeCandidate[0] = hovered
+      edgeCandidates = this.hoveredEdgeCandidate
+      edgeCandidateCount = hovered >= 0 ? 1 : 0
+    }
     renderEdgeLabelPass(edgeLabelCtx, {
       frame,
       cache,
@@ -560,6 +647,8 @@ export class GraphRenderer extends TypedEmitter<RendererEvents> {
       graph: this.graph,
       hoveredNodeIndex: hoveredIndex,
       draw: this.options.drawEdgeLabel,
+      candidates: edgeCandidates,
+      candidateCount: edgeCandidateCount,
     })
     renderHoverPass(overlayCtx, { frame, cache, nodeCount, hoveredIndex, draw: this.options.drawHover })
   }
@@ -613,6 +702,12 @@ export class GraphRenderer extends TypedEmitter<RendererEvents> {
     if (this.hoveredNode && !graph.hasNode(this.hoveredNode)) this.hoveredNode = null
     if (this.hoveredEdge && !graph.hasEdge(this.hoveredEdge)) this.hoveredEdge = null
     this.graph = graph
+    // Everything the pipeline holds describes the OLD graph — the display cache, and now the two
+    // candidate lists (node-order indices and CSR positions, both meaningless against a different
+    // graph). Dropping the flag makes the next `paint()` assemble first rather than paint a picture
+    // through the previous graph's indices. In practice the app's swap effect renders immediately
+    // after this call, so the flag is belt and braces; it costs one boolean.
+    this.assembled = false
   }
 
   /** The element BOTH captors mount on — the fork hands `elements.mouse` to each (sigma.ts:238,

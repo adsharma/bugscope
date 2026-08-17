@@ -74,24 +74,72 @@ export function writePositions(
   }
 }
 
+// A raw (unpadded) world extent plus how many points produced it — what the frame assembly's one
+// node pass accumulates while it places nodes (src/render/displayPipeline.ts FrameExtent), so that
+// the frame never scans positions again just to find its box. `count <= 0` means "no honest extent".
+export interface PositionExtent {
+  minX: number
+  maxX: number
+  minY: number
+  maxY: number
+  count: number
+}
+
+// The PADDING ARITHMETIC, split out of positionsBBox: an extent plus a padding factor is a box, and
+// the same extent answers for as many paddings as the caller wants (the frame asks for the settled
+// padding and, only when the picture has outgrown its frame, the growth one — which used to be a
+// second full scan of every position).
+//
+// Writes into `out` and returns it: the frame's coverage test runs every frame and must not
+// allocate, while a box that gets PINNED must be a fresh object (the renderer stores it by
+// reference — see GraphRenderer.setViewFrame). Callers that pin pass a fresh `out`.
+export function writeBBoxFromExtent(extent: PositionExtent, padding: number, out: BBox): BBox {
+  if (extent.count <= 0 || !Number.isFinite(extent.minX) || !Number.isFinite(extent.minY)) {
+    out.x[0] = -1
+    out.x[1] = 1
+    out.y[0] = -1
+    out.y[1] = 1
+    return out
+  }
+  const cx = (extent.minX + extent.maxX) / 2, cy = (extent.minY + extent.maxY) / 2
+  const halfW = Math.max((extent.maxX - extent.minX) / 2, 1) * padding
+  const halfH = Math.max((extent.maxY - extent.minY) / 2, 1) * padding
+  out.x[0] = cx - halfW
+  out.x[1] = cx + halfW
+  out.y[0] = cy - halfH
+  out.y[1] = cy + halfH
+  return out
+}
+
+/** A fresh box with the same numbers — for pinning a box computed into scratch. */
+export function cloneBBox(box: BBox): BBox {
+  return { x: [box.x[0], box.x[1]], y: [box.y[0], box.y[1]] }
+}
+
+// Module scratch for the scanning wrapper below. Safe as a singleton: `positionsBBox` fills it and
+// consumes it synchronously before returning.
+const SCAN_EXTENT: PositionExtent = { minX: 0, maxX: 0, minY: 0, maxY: 0, count: 0 }
+
 // Bounding box of an interleaved position buffer, scaled about its own center by `padding`.
 // Degenerate inputs (no nodes, one node, a fully collapsed axis) still have to produce a box
 // with non-zero width, or sigma's normalization divides by zero.
 export function positionsBBox(positions: Float32Array, padding: number): BBox {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
-  for (let i = 0; i < positions.length; i += 2) {
+  let count = 0
+  for (let i = 0; i + 1 < positions.length; i += 2) {
     const x = positions[i], y = positions[i + 1]
     if (x < minX) minX = x
     if (x > maxX) maxX = x
     if (y < minY) minY = y
     if (y > maxY) maxY = y
+    count += 1
   }
-  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return { x: [-1, 1], y: [-1, 1] }
-
-  const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2
-  const halfW = Math.max((maxX - minX) / 2, 1) * padding
-  const halfH = Math.max((maxY - minY) / 2, 1) * padding
-  return { x: [cx - halfW, cx + halfW], y: [cy - halfH, cy + halfH] }
+  SCAN_EXTENT.minX = minX
+  SCAN_EXTENT.maxX = maxX
+  SCAN_EXTENT.minY = minY
+  SCAN_EXTENT.maxY = maxY
+  SCAN_EXTENT.count = count
+  return writeBBoxFromExtent(SCAN_EXTENT, padding, { x: [0, 0], y: [0, 0] })
 }
 
 // Is `inner` entirely inside `outer`? Used to keep the pinned normalization frame grow-only

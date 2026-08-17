@@ -111,6 +111,20 @@ function edgeSource(
   }
 }
 
+/** The same source WITH the four random-access reads GraphStore provides — what a candidate-driven
+ *  pass needs. (Without them the pass falls back to the full scan; that fallback is asserted too.) */
+function randomAccessEdgeSource(
+  edges: Array<{ source: number; target: number; key: string; attributes: Record<string, unknown> }>,
+): OverlayEdgeSource {
+  return {
+    ...edgeSource(edges),
+    edgeSourceIndexAt: position => edges[position].source,
+    edgeTargetIndexAt: position => edges[position].target,
+    edgeKeyAt: position => edges[position].key,
+    edgeAttributesAt: position => edges[position].attributes,
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // renderLabelPass — :fp sigma.ts:1007-1082
 // ---------------------------------------------------------------------------------------------
@@ -251,6 +265,59 @@ describe('renderLabelPass', () => {
     // The box is drawn to the RIGHT of the node: preferredX = x + size + 5 - paddingX.
     expect(view.callsNamed('moveTo')[0].args[0]).toBeGreaterThan(project(0, 0).x)
   })
+
+  // --- the candidate path (the one-loop frame assembly's output) -----------------------------
+  it('DIFFERENTIAL: a candidate list paints exactly what the full node scan paints, in order', () => {
+    const nodes: NodeSpec[] = [
+      { x: -30, y: 0, label: '' },
+      { x: 0, y: 0, label: 'one' },
+      { x: 30, y: 0, label: '', hidden: true },
+      { x: 60, y: 0, label: 'two' },
+    ]
+    const scan = labelSpy()
+    const scanned = cacheOf(nodes)
+    renderLabelPass(createRecordingCtx2d().ctx, {
+      frame: frameAt(), cache: scanned.cache, nodeCount: scanned.nodeCount, draw: scan.draw,
+    })
+    const candidate = labelSpy()
+    renderLabelPass(createRecordingCtx2d().ctx, {
+      frame: frameAt(),
+      cache: scanned.cache,
+      nodeCount: scanned.nodeCount,
+      draw: candidate.draw,
+      candidates: new Int32Array([1, 3]),
+      candidateCount: 2,
+    })
+    expect(candidate.labels()).toEqual(scan.labels())
+    expect(candidate.seen).toEqual(scan.seen)
+  })
+
+  it('a candidate past nodeCount is dropped — the stale-tail rule survives the shortcut', () => {
+    const { cache, nodeCount } = cacheOf(
+      [{ x: 0, y: 0, label: 'live' }],
+      [{ x: 5, y: 5, label: 'ghostOfADeadGraph' }],
+    )
+    const spy = labelSpy()
+    renderLabelPass(createRecordingCtx2d().ctx, {
+      frame: frameAt(),
+      cache,
+      nodeCount,
+      draw: spy.draw,
+      candidates: new Int32Array([0, 1]),
+      candidateCount: 2,
+    })
+    expect(spy.labels()).toEqual(['live'])
+  })
+
+  it('honours candidateCount, not the array length (the list is grow-only)', () => {
+    const { cache, nodeCount } = cacheOf([{ x: 0, y: 0, label: 'one' }, { x: 20, y: 0, label: 'two' }])
+    const spy = labelSpy()
+    const candidates = new Int32Array([0, 1, 0, 0]) // a grown list with a live prefix of 1
+    renderLabelPass(createRecordingCtx2d().ctx, {
+      frame: frameAt(), cache, nodeCount, draw: spy.draw, candidates, candidateCount: 1,
+    })
+    expect(spy.labels()).toEqual(['one'])
+  })
 })
 
 // ---------------------------------------------------------------------------------------------
@@ -353,6 +420,92 @@ describe('renderEdgeLabelPass', () => {
     })
 
     expect(spy.keys()).toEqual(['live'])
+  })
+
+  // --- the candidate path (the one-loop frame assembly's output) -----------------------------
+  it('DIFFERENTIAL: a candidate list paints exactly what the full CSR scan paints', () => {
+    const { cache, nodeCount } = cacheOf(nodes)
+    const edges = [
+      { source: 0, target: 1, key: 'f0', attributes: { label: 'F0', size: 2, forceLabel: true } },
+      { source: 1, target: 0, key: 'plain', attributes: { label: '', size: 2, forceLabel: false } },
+      { source: 0, target: 1, key: 'f1', attributes: { label: 'F1', size: 3, forceLabel: true } },
+    ]
+    const scan = edgeSpy()
+    renderEdgeLabelPass(createRecordingCtx2d().ctx, {
+      frame: frameAt(), cache, nodeCount, graph: edgeSource(edges), hoveredNodeIndex: -1, draw: scan.draw,
+    })
+    const candidate = edgeSpy()
+    renderEdgeLabelPass(createRecordingCtx2d().ctx, {
+      frame: frameAt(),
+      cache,
+      nodeCount,
+      graph: randomAccessEdgeSource(edges),
+      hoveredNodeIndex: -1,
+      draw: candidate.draw,
+      // What the assembly's edge pass produced: the forced edges, in CSR order.
+      candidates: new Int32Array([0, 2]),
+      candidateCount: 2,
+    })
+    expect(candidate.keys()).toEqual(scan.keys())
+    expect(candidate.seen).toEqual(scan.seen)
+  })
+
+  it('a candidate list of one paints one — the !alwaysShowEdgeLabels hovered-edge case', () => {
+    const { cache, nodeCount } = cacheOf(nodes)
+    const edges = [
+      { source: 0, target: 1, key: 'other', attributes: { label: 'O', size: 2, forceLabel: true } },
+      { source: 1, target: 0, key: 'hovered', attributes: { label: 'H', size: 2, forceLabel: true } },
+    ]
+    const spy = edgeSpy()
+    renderEdgeLabelPass(createRecordingCtx2d().ctx, {
+      frame: frameAt(),
+      cache,
+      nodeCount,
+      graph: randomAccessEdgeSource(edges),
+      hoveredNodeIndex: -1,
+      draw: spy.draw,
+      candidates: new Int32Array([1]),
+      candidateCount: 1,
+    })
+    expect(spy.keys()).toEqual(['hovered'])
+  })
+
+  it('candidates still face every gate: a hidden endpoint or an unforced edge paints nothing', () => {
+    const { cache, nodeCount } = cacheOf(nodes)
+    const edges = [
+      { source: 0, target: 2, key: 'toHidden', attributes: { label: 'X', size: 2, forceLabel: true } },
+      { source: 1, target: 0, key: 'unforced', attributes: { label: 'U', size: 2, forceLabel: false } },
+    ]
+    const spy = edgeSpy()
+    renderEdgeLabelPass(createRecordingCtx2d().ctx, {
+      frame: frameAt(),
+      cache,
+      nodeCount,
+      graph: randomAccessEdgeSource(edges),
+      hoveredNodeIndex: -1,
+      draw: spy.draw,
+      candidates: new Int32Array([0, 1]),
+      candidateCount: 2,
+    })
+    expect(spy.keys()).toEqual([])
+  })
+
+  it('falls back to the full scan when the source has no random access', () => {
+    const { cache, nodeCount } = cacheOf(nodes)
+    const spy = edgeSpy()
+    renderEdgeLabelPass(createRecordingCtx2d().ctx, {
+      frame: frameAt(),
+      cache,
+      nodeCount,
+      graph: edgeSource([
+        { source: 0, target: 1, key: 'e0', attributes: { label: 'L', size: 2, forceLabel: true } },
+      ]),
+      hoveredNodeIndex: -1,
+      draw: spy.draw,
+      candidates: new Int32Array([0]),
+      candidateCount: 1,
+    })
+    expect(spy.keys()).toEqual(['e0'])
   })
 })
 

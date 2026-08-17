@@ -124,13 +124,25 @@ export class NodeDiscsProgram extends GlProgram {
     }
   }
 
-  /** :fp node-circle/index.ts:46-51 `processVisibleItem` — the 4-float instance write. */
+  /** :fp node-circle/index.ts:46-51 `processVisibleItem` — the 4-float instance write.
+   *
+   *  THE ONE COPY OF THE WRITE lives in `writeInstance`; this is the string-colour front door the
+   *  fork's signature describes, kept for parity and for callers that hold a colour string. The
+   *  frame-assembly pass calls `writeInstance` directly because it has already packed the colour
+   *  (once per node, memoized on the string — see displayPipeline's colour-memo note): `floatColor`
+   *  lowercases and Map-hashes its argument, and doing that twice per node per frame was ~3ms of a
+   *  15k frame across nodes and edges. */
   processVisibleItem(index: number, data: NodeFillData): void {
+    this.writeInstance(index, data.x, data.y, data.size, floatColor(data.color))
+  }
+
+  /** The 4-float instance write with the colour ALREADY PACKED (`floatColor`'s output). */
+  writeInstance(index: number, x: number, y: number, size: number, packedColor: number): void {
     const base = index * this.stride
-    this.array[base] = data.x
-    this.array[base + 1] = data.y
-    this.array[base + 2] = data.size
-    this.array[base + 3] = floatColor(data.color)
+    this.array[base] = x
+    this.array[base + 1] = y
+    this.array[base + 2] = size
+    this.array[base + 3] = packedColor
   }
 
   /** :fp node-circle/index.ts:56-64 `setUniforms`. */

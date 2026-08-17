@@ -23,7 +23,7 @@ import {
 } from '../lib/bandFrame.ts'
 import type { BandChannels, BandEdgeSide, BandGeometry, BandPlan } from '../lib/bandFrame.ts'
 import type { BBox, MutablePosition } from '../lib/forceSeam.ts'
-import { bboxCovers, positionsBBox, toBandForceInput, toForceGraphInput, writePositions } from '../lib/forceSeam.ts'
+import { bboxCovers, cloneBBox, positionsBBox, toBandForceInput, toForceGraphInput, writeBBoxFromExtent, writePositions } from '../lib/forceSeam.ts'
 import { classifySwap, swapPolicy } from '../lib/swapClass.ts'
 import type { PictureKey } from '../lib/swapClass.ts'
 import { BIRTH_RING_FRACTION, buildWarmSeed } from '../lib/warmSeed.ts'
@@ -34,6 +34,7 @@ import type { BBoxEase } from '../lib/bboxEase.ts'
 import { createDragMapping, sameCameraState } from '../lib/dragMapping.ts'
 import type { CameraStateLike, DimensionsLike, DragMapping, Point } from '../lib/dragMapping.ts'
 import { createFrameInbox } from '../lib/frameInbox.ts'
+import { shouldAssemble, shouldRunLabelPass, shouldTakeKernelPositions } from '../lib/frameGates.ts'
 import {
   DRAG_ALPHA_TARGET,
   IDLE_DRAG,
@@ -395,6 +396,14 @@ interface CameraReading {
 // plateau answer) is documented at the authority; a value <= TRANSITION_HIDE_BELOW is drawn
 // hidden and therefore unhittable.
 
+// All the node->slot map builder needs of a graph: its node count and its node order. Structural so
+// it accepts both the app's GraphStore and the renderer's own view of it (whose attribute types are
+// the narrower pipeline ones).
+interface SlotMapGraph {
+  readonly order: number
+  forEachNode(callback: (node: string) => void): void
+}
+
 // What the flex competition runs over: the CURRENTLY DISPLAYED node set in dense index order.
 interface FlexSurface {
   ids: string[]
@@ -488,6 +497,26 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
   // Is the frame loop registered? wakeLoop's whole gate: a wake while the loop runs is a no-op.
   const loopRunningRef = useRef(false)
 
+  // ---- THE ONE-LOOP FRAME ASSEMBLY's own state -----------------------------------------------
+  // NODE ORDER -> KERNEL DENSE SLOT, for the graph the renderer is holding. The frame hands this to
+  // the assembly pass, which reads the kernel's interleaved buffer directly and writes the attribute
+  // objects itself — that is `forceSeam.writePositions`' `Map.get(id)` per node, gone from the
+  // steady frame. Rebuilt only when the graph or the kernel's `ids` array is replaced (a swap);
+  // `-1` marks a node the kernel does not own (a transition ghost), whose position stays whatever
+  // the tween layer wrote.
+  const slotMapRef = useRef<{ graph: SlotMapGraph; ids: readonly string[]; slots: Int32Array } | null>(null)
+  // Scratch for the grow-only coverage test: an extent + a padding is a box, and the box only has to
+  // be a fresh object when it is actually PINNED (the renderer holds a pinned box by reference).
+  const extentBoxRef = useRef<BBox>({ x: [0, 0], y: [0, 0] })
+  // The label competition moved the set, but this frame painted before the pass ran (the documented
+  // "a running frame paints last frame's set"). The NEXT frame must therefore re-assemble even if
+  // nothing in the world moved — the resolver's `label` per node is what changed.
+  const labelSetDirtyRef = useRef(false)
+  // A label INPUT that is not the world changed outside the frame (the label budget, the focus, the
+  // displayed surface, the viewport size). Forces one label pass even on a frame that is otherwise
+  // provably idle. Set by the style effect, the resize handler and setFlexSurface.
+  const labelInputsDirtyRef = useRef(false)
+
   const transitionRef = useRef<ActiveTransition | null>(null)
   // The band in flight (see ActiveBand). Rebuilt by the swap effect for every picture that has a
   // bandSpec, nulled for every picture that does not; the camera handler and the frame loop are
@@ -496,6 +525,10 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
   const prevBundleRef = useRef<RenderedBundle | null>(null)
   const flexSurfaceRef = useRef<FlexSurface | null>(null)
   const labelIdsRef = useRef<Set<string>>(new Set())
+  // The label set is DOUBLE-BUFFERED: the pass fills the spare, compares it with the live one and
+  // swaps the two roles. `new Set()` per frame was the label pass's one per-frame allocation, and
+  // the resolver reads the live ref (`hasForcedLabel`), so the spare is never the one being read.
+  const labelIdsSpareRef = useRef<Set<string>>(new Set())
   // Set by the swap policy (armFit), consumed by that graph's FIRST settle. A drag or a param
   // reheat re-settles without re-arming it, so the camera is never yanked out from under the user.
   const fitPendingRef = useRef(false)
@@ -648,9 +681,25 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
 
   // ONE whole-graph repaint: the display pipeline's node + edge pass (StyleResolver over every
   // node, typed-array instance writes) followed by the three GL draws and the two overlay
-  // passes. Synchronous, and the only paint the frame makes.
+  // passes. Synchronous.
+  //
+  // SINCE THE ONE-LOOP ASSEMBLY this is the OUT-OF-BAND repaint — the one that assembles from the
+  // ATTRIBUTE OBJECTS because it is not paired with a kernel read: the style effect's swap repaint,
+  // and the two label-set repaints at the bottom of the frame (a changed label set changes the
+  // resolver's answer, so those genuinely need the pass to run again). The frame's normal paint is
+  // `paintFrame()` below, which draws what the frame's own assembly already placed.
   const repaint = useCallback(() => {
     rendererRef.current?.render()
+    labelSetDirtyRef.current = false
+  }, [])
+
+  // DRAW ONLY: the three GL draws and the overlay passes over the buffers the frame's assembly pass
+  // already filled. Legal for every frame that painted this way because the buffers hold RAW WORLD
+  // positions — a re-pinned frame, a camera move or a resize changes the MATRIX (and the backing
+  // store), never the instance data, so a frame whose world did not move can repaint the exact same
+  // buffers through a new matrix without resolving a single node.
+  const paintFrame = useCallback(() => {
+    rendererRef.current?.paint()
   }, [])
 
   // The lightweight pass — the 2D overlays only, leaving every GL buffer exactly as the last full
@@ -696,7 +745,14 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     )
   }, [])
 
-  // The bbox of what is actually ON SCREEN. Outside a transition that is the kernel's own
+  // The bbox of what is actually ON SCREEN.
+  //
+  // THE SEED EFFECT'S TOOL, and since the one-loop assembly only its: a frame gets the same answer
+  // out of the pass that placed the nodes (`FrameExtent` + writeBBoxFromExtent), instead of walking
+  // the same set a second and third time. The seed effect runs BEFORE any frame — there is no
+  // assembly to take an extent from yet — so it still scans, once per graph.
+  //
+  // Outside a transition that is the kernel's own
   // interleaved buffer; during one it is the union's displayed positions, ghosts included — a
   // ghost travelling out still has to stay inside the pinned frame or it is drawn off-stage.
   // During a band the honest read is likewise the DRAWN positions, not the kernel's: at low p the
@@ -796,11 +852,13 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // budget's actual winners. Labels are binary — there is no size channel to ease a losing one
     // out with — so the crisp live set is the honest read, and stickiness (not a fade tail) is
     // what stops it flickering.
-    const next = new Set<string>()
+    const next = labelIdsSpareRef.current
+    next.clear()
     for (const index of flex.active) {
       if (flex.isLive(index)) next.add(surface.ids[index])
     }
     const changed = !sameIdSet(next, labelIdsRef.current)
+    labelIdsSpareRef.current = labelIdsRef.current
     labelIdsRef.current = next
     return changed
   }, [getFlexSet])
@@ -815,6 +873,8 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     flexSurfaceRef.current = { ids, attrsById: surfaceAttrs, pos: new Float32Array(ids.length * 2), basisMul }
     getFlexSet().resize(ids.length)
     labelIdsRef.current = new Set()
+    // A new surface is a label input the frame cannot see in the world: force the next frame's pass.
+    labelInputsDirtyRef.current = true
     // The picking cache answered for the OLD surface's picture; a cached id may not even exist
     // in the graph about to land on the renderer. Every surface re-aim invalidates it — the
     // ANSWER, not the cache object: dropping the object here (as this did before E5) also
@@ -907,27 +967,64 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     return true
   }, [getTweenLayer, finishTransition])
 
+  // NODE ORDER -> KERNEL SLOT, memoized on the (graph, ids) pair that defines it. This is the ONE
+  // Map-per-node crossing of the dense-index seam that the app still pays — and it pays it once per
+  // SWAP, not once per frame, which is the whole point: `writePositions` paid it 15,000 times a
+  // frame forever. `-1` for a node the kernel does not own (a transition ghost, a coarse band disc).
+  //
+  // The seam rule from lib/forceSeam.ts is unchanged and is exactly what this encodes: slot i belongs
+  // to `ids[i]` (lexical), never to the i-th node of the graph (insertion order).
+  const slotMapFor = useCallback((
+    graph: SlotMapGraph,
+    ids: readonly string[],
+  ): Int32Array => {
+    const held = slotMapRef.current
+    if (held && held.graph === graph && held.ids === ids) return held.slots
+    const slotById = new Map<string, number>()
+    for (let i = 0; i < ids.length; i++) if (!slotById.has(ids[i])) slotById.set(ids[i], i)
+    const slots = new Int32Array(graph.order)
+    let i = 0
+    graph.forEachNode(id => {
+      const slot = slotById.get(id)
+      slots[i] = slot === undefined ? -1 : slot
+      i += 1
+    })
+    slotMapRef.current = { graph, ids, slots }
+    return slots
+  }, [])
+
   // THE FRAME — the app's single per-frame work site. SHAPE IS LOAD-BEARING:
   //
   //   0. bump the picking generation  (any pick cached two frames back is stale)
   //   0.5 THE PICK + the hover machine  (one computePickAt at the latest pointer, per frame)
   //   1. consume inboxes  (camera -> band targetP + the zoom publisher; drag -> mapping + pin)
   //   2. layout.tick()
-  //   3. positions -> attrs  (writePositions | applyBandFrame + applyBandEdgeFrame)
-  //   3.5 fill the PICK MIRRORS  (dense world positions + resolved sizes, for the NEXT frame's pick)
-  //   4. stepTransition  (ghosts + scalar channels)
-  //   5. bbox aim/ease  (+ the pending fit, fired alongside the final ease)
-  //   6. repaint()  — the ONE renderer.render() of the frame; synchronous, and the only paint
-  //      anything makes: the renderer owns no scheduling of any kind
+  //   3. the band frame / the transition's ghost + channel writes (both write ATTRS, both sparse or
+  //      band-scoped; neither is a whole-graph pass any more)
+  //   4. THE ASSEMBLY — renderer.assembleFrame(kernel positions, node->slot): the frame's ONE node
+  //      visit and ONE edge visit. Kernel positions in; attrs, styles, instance buffers, the display
+  //      cache, the label/edge-label candidates and the world EXTENT out. Skipped outright when the
+  //      world did not move.
+  //   5. bbox aim/ease from that extent  (+ the pending fit, fired alongside the final ease)
+  //   6. paintFrame()  — the draws + overlays over what step 4 placed; synchronous, and the only
+  //      paint anything makes: the renderer owns no scheduling of any kind
+  //   6.5 ADOPT the pick mirror (O(1), by reference, from the display cache)
   //   7. runLabelPass()  — post-repaint state; may trigger the single parking repaint
   //   8. park when atRest && no transition && no bbox ease && bandClean && inboxes empty
   //
   // Step 1 first: the pin and the band presence are inputs to the tick and the position write.
-  // The transition writes AFTER the position write and on top of it, never instead of it: the
-  // kernel owns position, and the transition owns only what is not in the kernel (the ghosts)
-  // plus the scalar channels. `advanced` is computed up front because the park test has to see
-  // whether the KERNEL moved, independently of whether the TRANSITION or the BBOX EASE is still
-  // moving pixels.
+  // `advanced` is computed up front because the park test has to see whether the KERNEL moved,
+  // independently of whether the TRANSITION or the BBOX EASE is still moving pixels.
+  //
+  // WHERE THE POSITION WRITE WENT (the one-loop pass). It used to be step 3: `writePositions` walked
+  // the kernel's ids and looked each node's attribute object up in a Map, and then the repaint's
+  // node pass walked the graph AGAIN to read those same objects back. Both are now the single loop
+  // of step 4 — the kernel buffer is read at the slot the node's own index names, written to attrs,
+  // and resolved, in one visit. The ordering contract that mattered ("the ghosts' tween writes land
+  // after the base position write") is now structural rather than sequential: the base write only
+  // ever touches nodes the kernel owns, and a ghost (slot -1) has its position READ off the attrs
+  // the tween layer just wrote. The remaining `writePositions` call below is the swap commit window,
+  // where the renderer still holds the outgoing graph and the incoming attrs must still be advanced.
   //
   // WHY THE LABEL PASS RUNS AFTER THE REPAINT. E1 changed the projection source: the label
   // pass now consumes the closed-form affine from src/render/viewTransform.ts over ONE live
@@ -1017,7 +1114,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     const advanced = latest.layout.tick()
     const positions = latest.layout.readPositions()
 
-    // --- position, then the transition on top of it ---
+    // --- the band frame and the transition, both of which write BEFORE the assembly ------------
     // THE KERNEL OWNS POSITION, always — survivors and newborns alike, transition or not. It can,
     // because it was warm-started from the picture that was on screen: there is no discontinuity
     // for a tween to hide any more. What is left for the transition layer is what the kernel has no
@@ -1031,15 +1128,31 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // moved — neither the kernel nor targetP — so a parked mid-band hold costs the same nothing a
     // parked plateau does.
     const band = bandRef.current
+    const renderer = rendererRef.current
     let transitionActive = false
     let bandApplied = false
+    // CAN THE ASSEMBLY TAKE THE KERNEL BUFFER DIRECTLY? Only when the renderer is holding exactly the
+    // graph this frame's kernel describes, and no band is remapping every position:
+    //   * a BAND derives its own positions (centroids + the marriage lerp) and publishes id-keyed
+    //     channels the style authority reads, so the assembly consumes ITS output off the attrs;
+    //   * in a SWAP COMMIT WINDOW the renderer still holds the outgoing graph for a frame while the
+    //     kernel already describes the incoming one. Feeding the outgoing graph the incoming kernel's
+    //     slots would move a picture that is about to be replaced; the outgoing graph keeps painting
+    //     its own attrs (what it did before), and the incoming attrs are advanced by the Map-walking
+    //     `writePositions` — the one place it is still the right tool, and a window one frame long.
+    const expectedGraph = transitionRef.current?.graph ?? latest.graph
+    const denseOk = shouldTakeKernelPositions({
+      hasPositions: !!positions,
+      bandLive: !!band,
+      rendererHoldsExpectedGraph: !!renderer && renderer.getGraph() === expectedGraph,
+    })
     if (positions) {
       if (band) {
         if (band.targetP !== band.p || advanced || !latest.layout.isSettled()) {
           applyBandNow(band, positions)
           bandApplied = true
         }
-      } else {
+      } else if (!denseOk) {
         writePositions(positions, latest.layout.ids, latest.attrsById)
       }
       if (transitionRef.current) transitionActive = stepTransition(positions)
@@ -1050,7 +1163,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // --- 3.5 THE PICK MIRROR — NOW ADOPTED POST-REPAINT (P1), NOT FILLED HERE ------------------
     // The frame's old step-3.5 `fillMirror` did two O(n) passes: a Map-lookup `attrsById.get(id)`
     // per node for world positions, and a `sizeOf` resolution per node (`~0.20ms` at 15k while a
-    // pointer is tracked). Both are gone: the pipeline's one node pass (repaint step 6) already
+    // pointer is tracked). Both are gone: the assembly's one node pass (step 4 below) already
     // resolved every node's world position and put a hidden-zeroed `pickSizes` in the display cache,
     // and the P0 identity (surface `ids` order ≡ cache node order — see setFlexSurface and the swap
     // effect) makes those arrays directly aliasable into the mirror in O(1). The adoption happens
@@ -1062,6 +1175,29 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // `worldMoved` (the edge-grid gate) is carried into the adoption below, from this same `atRest`
     // /`bandApplied` pair.
 
+    // --- 4. THE ASSEMBLY: the frame's ONE node pass and ONE edge pass -------------------------
+    // WHAT GATES IT. Everything the pass produces is a function of the WORLD (positions, the style
+    // channels, the graph) — never of the camera, the pinned box or the viewport, because the buffers
+    // hold raw world coordinates and only the matrix carries the view. So a frame whose world stood
+    // still can skip the pass outright and still paint a correct picture through a new matrix: that
+    // is what makes a pointer-only frame, a pan of a settled graph and a bbox ease over a cooled
+    // layout cost ZERO dense work. `worldMoved` is the same pair the mirror adopt uses.
+    //
+    // The one non-world input that forces a re-assembly is the LABEL SET: the resolver folds it into
+    // each node's `label`, and a frame paints the set the PREVIOUS frame's competition produced (the
+    // documented order), so the frame after a set change owes the pass whether the world moved or not.
+    const worldMoved = !atRest || bandApplied
+    let extent = null as ReturnType<GraphRenderer['assembleFrame']>
+    let assembled = false
+    if (renderer && shouldAssemble({ worldMoved, labelSetDirty: labelSetDirtyRef.current, dragReading: !!dragReading })) {
+      extent = renderer.assembleFrame(
+        denseOk ? positions : null,
+        denseOk ? slotMapFor(renderer.getGraph(), latest.layout.ids) : null,
+      )
+      labelSetDirtyRef.current = false
+      assembled = true
+    }
+
     // --- the pinned frame ---
     // FROZEN FOR THE LENGTH OF A DRAG. The drag inverts pointer -> world through this box, so a box
     // that moved while the pointer was down would move the world point under a stationary pointer —
@@ -1069,19 +1205,30 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // span in ~95 frames, measured). The dragged node may leave the frame meanwhile; the ordinary
     // grow/settle logic takes it back the moment the drag ends.
     if (!dragRef.current.nodeId) {
-      const extent = displayedBBox(positions, SETTLED_BBOX_PADDING)
-      if (extent) {
+      // THE EXTENT COMES OUT OF THE ASSEMBLY, not a scan of its own: `displayedBBox`'s three branches
+      // (kernel buffer / union attrs / band attrs) all answered "the box around what is drawn", which
+      // is exactly the set the pass just placed — and it answered it by walking that set a second
+      // (and, on a growth step, a third) time. Both paddings are now arithmetic over one extent, in
+      // scratch, and a box is only ALLOCATED when it is actually pinned (the renderer holds a pinned
+      // box by reference, so a pinned box may never be scratch).
+      // A frame that skipped the assembly has nothing to re-aim at: nothing moved, and the aim is
+      // idempotent on an unchanged extent.
+      const box = extentBoxRef.current
+      if (extent && extent.count > 0) {
+        writeBBoxFromExtent(extent, SETTLED_BBOX_PADDING, box)
         if (atRest) {
           // The layout's true extent, which is what stock sigma would have computed itself. This is
           // the fit: the ease below is what makes it visible.
-          aimBBox(extent)
+          const current = customBBoxRef.current
+          const held = bboxTargetRef.current ?? current
+          if (!current || !held || !bboxesEqual(held, box)) aimBBox(cloneBBox(box))
         } else {
           // Grow-only: only re-pin when what is drawn has actually outgrown the frame we are
           // heading for (not the intermediate the ease is passing through).
           const aim = bboxTargetRef.current ?? customBBoxRef.current
-          if (!aim || !bboxCovers(aim, extent)) {
-            const grown = displayedBBox(positions, GROWTH_BBOX_PADDING)
-            if (grown) aimBBox(grown)
+          if (!aim || !bboxCovers(aim, box)) {
+            writeBBoxFromExtent(extent, GROWTH_BBOX_PADDING, box)
+            aimBBox(cloneBBox(box))
           }
         }
       }
@@ -1132,8 +1279,12 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // machine emitted nothing — so there is provably nothing to draw, and the label set (a pure
     // function of positions, camera and dimensions, none of which moved) cannot have changed
     // either.
+    // `!assembled` joins the clause list for one case the others cannot express: a frame that
+    // re-resolved the picture over a STILL world because the label set moved (see the assembly gate).
+    // It has new labels in the cache and new instance data in the buffers, so "provably nothing to
+    // draw" is false by construction — a frame that ran the pass always paints what the pass placed.
     const renderOwed = renderOwedRef.current
-    const nothingChanged = settled && !renderOwed && !cameraReading && !dragReading && !firedFit
+    const nothingChanged = settled && !renderOwed && !cameraReading && !dragReading && !firedFit && !assembled
     const highlightsOnly = highlightsDirty && nothingChanged
     let painted = true
     if (nothingChanged && !highlightsDirty) {
@@ -1142,7 +1293,9 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       renderHighlightsOnly()
     } else {
       renderOwedRef.current = false
-      repaint()
+      // DRAW ONLY — this frame's assembly (or, on a still-world frame, an earlier one's) already
+      // placed every instance. See paintFrame.
+      paintFrame()
     }
 
     // THE PICK MIRROR ADOPT (P1) — O(1), after the repaint so positions+sizes are this frame's
@@ -1150,7 +1303,6 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // repaint's picture, which is correct: those frames move nothing. The pick at the top of the
     // NEXT frame reads this mirror; a pick landing outside a frame fills on demand. `worldMoved`
     // gates the edge grid exactly as the old step-3.5 fillMirror did.
-    const renderer = rendererRef.current
     if (renderer && pickCacheRef.current) {
       pickCacheRef.current.adoptMirror(
         flexSurfaceRef.current,
@@ -1161,14 +1313,27 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       )
     }
 
-    // Runs on the cheap path too: it is what keeps a coincident wake honest (a style-effect or
-    // resize wake landing on the same tick as a hover still gets its label re-rank, and a
-    // changed set forces the full repaint below at the park).
-    const labelsChanged = runLabelPass()
+    // THE LABEL PASS, and the one frame kind that skips it. Its inputs are the flex surface's
+    // positions, the live camera, the viewport dimensions and the budget — and on a `nothingChanged`
+    // frame (settled world, no camera or drag reading consumed, no fit, nothing owed) not one of
+    // them has moved, so the competition would re-rank an identical picture and re-ease a clock that
+    // a PARK is about to freeze anyway (parking has always abandoned a mid-flight flex ease — see
+    // the park branch below, which repaints only if the final pass changed the set). At the "thicc"
+    // fixture that is a 15k-wide `flex.step` bought for nothing on every frame of a pointer sweep
+    // across a settled graph. Inputs that change OUTSIDE the frame (the budget, focus, a surface
+    // re-aim, a resize) raise `labelInputsDirty`, which forces the pass through anyway; a camera
+    // move or any world movement clears `nothingChanged` by itself.
+    const labelInputsDirty = labelInputsDirtyRef.current
+    labelInputsDirtyRef.current = false
+    const labelsChanged = shouldRunLabelPass({ nothingChanged, labelInputsDirty }) ? runLabelPass() : false
+    // A changed set changes what the RESOLVER answers per node, so the next assembly owes a re-run
+    // even if the world holds perfectly still (a pan of a settled graph is exactly that case).
+    if (labelsChanged) labelSetDirtyRef.current = true
     // A frame that took the paint-nothing branch still owes a repaint if the label pass moved the
     // set: "provably nothing to draw" covers the PICTURE (positions, camera, highlights), not the
     // flex competition's own easing clock, which keeps converging for a few frames after the last
-    // thing that moved.
+    // thing that moved. `repaint()` (not `paintFrame()`) because the labels live in the buffers the
+    // assembly fills — the set has to be resolved again before it can be painted.
     if (labelsChanged && !painted) repaint()
     // NON-EMPTY INBOXES veto the park, checked HERE — at the decision, after the repaint — not up
     // with `settled`: a reading can be posted synchronously from inside the render above (the
@@ -1187,7 +1352,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       parkLoop()
       if (labelsChanged && painted) repaint()
     }
-  }, [repaint, renderHighlightsOnly, parkLoop, applyBBox, aimBBox, applyBandNow, displayedBBox, runLabelPass, stepTransition, fitViewToGraph])
+  }, [repaint, paintFrame, renderHighlightsOnly, parkLoop, applyBBox, aimBBox, applyBandNow, slotMapFor, runLabelPass, stepTransition, fitViewToGraph])
 
   const startLoop = useCallback(() => {
     loopRunningRef.current = true
@@ -1638,6 +1803,10 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     const renderer = new GraphRenderer(latestPropsRef.current.graph, container, {
       style: styleResolver,
       padding: STAGE_PADDING,
+      // Read LIVE at paint time, like the painters' theme colours: it decides the edge-label pass's
+      // candidate set (all labelled edges, or just the hovered one — see paintOverlays), so in the
+      // ordinary graph view that pass stops touching 43k edges to paint nothing.
+      showAllEdgeLabels: () => latestPropsRef.current.alwaysShowEdgeLabels,
       // Theme colours are still resolved AT DRAW TIME from the latest props, which is exactly why
       // a theme flip never has to rebuild the renderer.
       drawEdgeLabel: (context, edgeData, sourceData, targetData) => {
@@ -1845,6 +2014,8 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // re-sizing a canvas clears it, so the overlay-only path would leave the stage blank.
     const onRendererResize = () => {
       renderOwedRef.current = true
+      // The dimensions ARE a label input, and one the frame's world test cannot see.
+      labelInputsDirtyRef.current = true
       wakeLoopRef.current()
     }
     renderer.on('resize', onRendererResize)
@@ -2134,8 +2305,14 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       renderer.setGraph(wanted)
     }
     // Either way the picture is repainted from the live graph and the live style channels — the
-    // renderer holds no per-graph cache that a swap has to invalidate first.
+    // renderer holds no per-graph cache that a swap has to invalidate first. `render()` is the
+    // out-of-frame form: it assembles from the ATTRIBUTE OBJECTS (no kernel read is paired with this
+    // call) and then draws.
     renderer.render()
+    labelSetDirtyRef.current = false
+    // Every dependency of this effect is a label input (budget, focus, the newly-expanded set, the
+    // styling functions, the graph itself), and none of them is visible in the frame's world test.
+    labelInputsDirtyRef.current = true
     // A budget change has to re-run the competition, not just repaint the last answer; the woken
     // frame runs the label pass (and re-parks). While the loop is already running this is a no-op
     // because the frame does it anyway.

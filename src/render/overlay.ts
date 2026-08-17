@@ -77,7 +77,12 @@ export type EdgeLabelPainter = (
 ) => void
 
 /** The edge iteration the edge-label pass needs: CSR order, with node-order endpoint indices into
- *  the display cache. `GraphStore.forEachCsrEdge` satisfies it structurally. */
+ *  the display cache. `GraphStore.forEachCsrEdge` satisfies it structurally.
+ *
+ *  The four RANDOM-ACCESS members are what a CANDIDATE-DRIVEN pass needs (see
+ *  renderEdgeLabelPass): given a CSR position, everything the callback would have been handed.
+ *  Optional so a caller with no candidate list keeps the plain full-scan path (and so the pass's
+ *  own tests keep driving it with a bare `forEachCsrEdge` stub); `GraphStore` provides all four. */
 export interface OverlayEdgeSource {
   forEachCsrEdge(
     callback: (
@@ -88,6 +93,10 @@ export interface OverlayEdgeSource {
       attributes: Record<string, unknown>,
     ) => void,
   ): void
+  edgeSourceIndexAt?(position: number): number
+  edgeTargetIndexAt?(position: number): number
+  edgeKeyAt?(position: number): string
+  edgeAttributesAt?(position: number): Record<string, unknown>
 }
 
 /** What every pass needs: the frame to project through, and the cache to read display state from. */
@@ -96,6 +105,22 @@ export interface OverlayPassBase {
   cache: NodeDisplayCache
   /** The count the pipeline just filled. NEVER `cache.labels.length` — see the stale-tail note. */
   nodeCount: number
+}
+
+/**
+ * THE CANDIDATE LIST a pass may be handed instead of the whole item range — the frame assembly's
+ * own output (displayPipeline's `labelCandidates` / `edgeLabelCandidates`), ASCENDING, which is
+ * paint order.
+ *
+ * WHY. Both these passes exist to paint a handful of things, and both used to find that handful by
+ * walking every node (15k) and every edge (43k) of the picture, per frame, re-deriving a selection
+ * the assembly pass had already made one loop earlier. Handing the list over is the "consume the
+ * pass's outputs, do not re-derive them" half of the one-loop frame. Omitting it keeps the full
+ * scan, which is what every caller without an assembly (the pass tests) does.
+ */
+export interface OverlayCandidates {
+  candidates?: Int32Array | null
+  candidateCount?: number
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -117,7 +142,7 @@ const edgeTargetScratch: EdgeLabelNodeData = { x: 0, y: 0, size: 0 }
 // Pass 1 — node labels (:fp sigma.ts:1007-1082)
 // ---------------------------------------------------------------------------------------------
 
-export interface LabelPassArgs extends OverlayPassBase {
+export interface LabelPassArgs extends OverlayPassBase, OverlayCandidates {
   draw: NodeLabelPainter
 }
 
@@ -150,9 +175,16 @@ export function renderLabelPass(context: CanvasRenderingContext2D, args: LabelPa
 
   const ratio = frame.camera.ratio
   const count = Math.min(args.nodeCount, cache.count)
+  // THE CANDIDATES, when the assembly supplied them: exactly the indices this loop would have
+  // found by testing `!hidden && label` on all `count` of them (both tests are kept below anyway —
+  // they are two array reads, and keeping them is what makes the two paths provably identical).
+  const candidates = args.candidates
+  const iterations = candidates ? Math.min(args.candidateCount ?? candidates.length, candidates.length) : count
   let drawn = 0
 
-  for (let i = 0; i < count; i++) {
+  for (let c = 0; c < iterations; c++) {
+    const i = candidates ? candidates[c] : c
+    if (i >= count) continue
     // :fp sigma.ts:1031 — a hidden node obviously has no label.
     if (cache.hiddenFlags[i] === 1) continue
 
@@ -201,7 +233,7 @@ export function renderLabelPass(context: CanvasRenderingContext2D, args: LabelPa
 // Pass 2 — edge labels (:fp sigma.ts:1090-1154)
 // ---------------------------------------------------------------------------------------------
 
-export interface EdgeLabelPassArgs extends OverlayPassBase {
+export interface EdgeLabelPassArgs extends OverlayPassBase, OverlayCandidates {
   graph: OverlayEdgeSource
   /** Node-order index of the hovered node, or -1. (`GraphStore.nodeIndexOf`.) */
   hoveredNodeIndex: number
@@ -249,7 +281,7 @@ export function renderEdgeLabelPass(context: CanvasRenderingContext2D, args: Edg
   const count = Math.min(args.nodeCount, cache.count)
   let considered = 0
 
-  graph.forEachCsrEdge((_position, sourceIndex, targetIndex, key, attributes) => {
+  const visit = (sourceIndex: number, targetIndex: number, key: string, attributes: Record<string, unknown>) => {
     // An endpoint outside the filled range belongs to a stale cache tail — not drawable.
     if (sourceIndex >= count || targetIndex >= count) return
     // :fp sigma.ts:1117 — a hidden extremity hides the label.
@@ -279,7 +311,31 @@ export function renderEdgeLabelPass(context: CanvasRenderingContext2D, args: Edg
 
     draw(context, edgeScratch, edgeSourceScratch, edgeTargetScratch)
     considered += 1
-  })
+  }
+
+  // THE CANDIDATE PATH. The frame assembly hands over the CSR positions of the `forceLabel` edges
+  // whose endpoints it actually drew; everything else this pass would have visited is an edge it
+  // rejects (unforced and not hover-adjacent) or one the painter refuses. See the renderer's
+  // paintOverlays for the pixel-parity argument that lets the hover-adjacency clause be expressed
+  // through the candidate list rather than a 43k-edge re-scan.
+  const candidates = args.candidates
+  const random = graph.edgeSourceIndexAt && graph.edgeTargetIndexAt && graph.edgeKeyAt && graph.edgeAttributesAt
+  if (candidates && random) {
+    const iterations = Math.min(args.candidateCount ?? candidates.length, candidates.length)
+    for (let c = 0; c < iterations; c++) {
+      const position = candidates[c]
+      visit(
+        graph.edgeSourceIndexAt!(position),
+        graph.edgeTargetIndexAt!(position),
+        graph.edgeKeyAt!(position),
+        graph.edgeAttributesAt!(position),
+      )
+    }
+  } else {
+    graph.forEachCsrEdge((_position, sourceIndex, targetIndex, key, attributes) => {
+      visit(sourceIndex, targetIndex, key, attributes)
+    })
+  }
 
   return considered
 }

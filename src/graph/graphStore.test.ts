@@ -228,6 +228,25 @@ describe('CSR-order edge iteration', () => {
     expect(graph.edges()).toEqual(['a->b', 'a->c', 'b->c', 'd->a'])
     expect(graph.getEdgeAttributes('a->b').color).toBe('c0')
   })
+
+  it('the four random-access reads answer exactly what forEachCsrEdge hands its callback', () => {
+    // What the overlay's candidate-driven edge-label pass uses instead of a second full CSR walk:
+    // given a position, everything the iteration would have supplied — same objects, by reference.
+    const graph = build()
+    graph.forEachCsrEdge((position, sourceIndex, targetIndex, key, attributes) => {
+      expect(graph.edgeSourceIndexAt(position)).toBe(sourceIndex)
+      expect(graph.edgeTargetIndexAt(position)).toBe(targetIndex)
+      expect(graph.edgeKeyAt(position)).toBe(key)
+      expect(graph.edgeAttributesAt(position)).toBe(attributes)
+    })
+  })
+
+  it('edgeIndexOf is the inverse of edgeKeyAt, and -1 for an unknown key', () => {
+    const graph = build()
+    expect(graph.edgeIndexOf('b->c')).toBe(2)
+    expect(graph.edgeKeyAt(graph.edgeIndexOf('d->a'))).toBe('d->a')
+    expect(graph.edgeIndexOf('nope')).toBe(-1)
+  })
 })
 
 // ---------------------------------------------------------------------------

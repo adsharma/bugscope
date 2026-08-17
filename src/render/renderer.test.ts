@@ -358,6 +358,93 @@ describe('GraphRenderer render', () => {
     expect(hovers[0].hoverLabel).toBe('b')
   })
 
+  // --- the assemble/paint split (the one-loop frame assembly) --------------------------------
+  it('assembleFrame + paint == render, in the uploaded instance arrays', () => {
+    const split = makeHarness()
+    const a = makeRenderer(split)
+    a.renderer.setViewFrame(BBOX)
+    a.renderer.assembleFrame(null, null)
+    a.renderer.paint()
+
+    const whole = makeHarness()
+    const b = makeRenderer(whole)
+    b.renderer.setViewFrame(BBOX)
+    b.renderer.render()
+
+    for (const context of ['nodes', 'edges'] as const) {
+      const uploads = (view: ReturnType<typeof makeHarness>) => view.gl(context)
+        .callsNamed('bufferData')
+        .map(call => Array.from(call.args[1] as Float32Array))
+      expect(uploads(split)).toEqual(uploads(whole))
+    }
+    expect(a.labels.map(l => l.label)).toEqual(b.labels.map(l => l.label))
+  })
+
+  it('a bare paint() does the assembly ONCE and never again — draws are not dense work', () => {
+    const harness = makeHarness()
+    const graph = buildGraph()
+    let resolves = 0
+    const counting = createStyleResolver({
+      lookupNode: id => (graph.hasNode(id) ? graphNode(id) : undefined),
+      getNodeDisplayName: n => { resolves += 1; return n.name },
+      getNodeSize: () => 10,
+      getNodeColor: () => '#112233',
+      sizeOf: () => undefined,
+      colorOf: () => undefined,
+      hasForcedLabel: () => true,
+      isNewlyExpanded: () => false,
+      getFocusedNodeId: () => null,
+    })
+    // The display-name lookup is memoized per node on GraphNode IDENTITY, and `graphNode(id)` builds
+    // a fresh object per call, so this counts one resolve per node per PASS.
+    const renderer = new GraphRenderer(graph, harness.host, {
+      style: counting,
+      drawLabel: () => {},
+      drawHover: () => {},
+      drawEdgeLabel: () => {},
+      env: harness.env,
+    })
+    renderer.setViewFrame(BBOX)
+
+    renderer.paint()
+    const afterFirst = resolves
+    expect(afterFirst).toBe(graph.order) // the free assembly a never-assembled renderer owes itself
+
+    renderer.paint()
+    renderer.paint()
+    // THE GUARD THIS FILE EXISTS TO PIN: a frame that only repaints (a camera move, a re-pin, a
+    // resize, a hover) resolves NOTHING. The buffers are raw world; only the matrix moved.
+    expect(resolves).toBe(afterFirst)
+  })
+
+  it('the edge-label pass only considers the HOVERED edge when alwaysShowEdgeLabels is off', () => {
+    const harness = makeHarness()
+    const graph = buildGraph()
+    const edges: string[] = []
+    let showAll = true
+    const renderer = new GraphRenderer(graph, harness.host, {
+      style: makeResolver(graph),
+      drawLabel: () => {},
+      drawHover: () => {},
+      drawEdgeLabel: (_c, edge) => { edges.push(edge.key ?? '') },
+      showAllEdgeLabels: () => showAll,
+      env: harness.env,
+    })
+    renderer.setViewFrame(BBOX)
+
+    renderer.render()
+    expect(edges).toEqual(['a->b']) // the forced candidate
+
+    showAll = false
+    edges.length = 0
+    renderer.render()
+    expect(edges).toEqual([]) // nothing hovered -> the painter could not have drawn anything
+
+    renderer.setHoveredEdge('a->b')
+    renderer.render()
+    expect(edges).toEqual(['a->b'])
+  })
+
   it('paints no hover for a node the graph does not have', () => {
     const harness = makeHarness()
     const { renderer, hovers } = makeRenderer(harness)

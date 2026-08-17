@@ -1,9 +1,11 @@
 import { describe, it, expect } from 'vitest'
 import {
   bboxCovers,
+  cloneBBox,
   positionsBBox,
   toBandForceInput,
   toForceGraphInput,
+  writeBBoxFromExtent,
   writePositions,
   type MutablePosition,
 } from './forceSeam.ts'
@@ -236,6 +238,59 @@ describe('positionsBBox', () => {
 
   it('falls back to a unit box for an empty graph', () => {
     expect(positionsBBox(new Float32Array(0), 2)).toEqual({ x: [-1, 1], y: [-1, 1] })
+  })
+})
+
+describe('writeBBoxFromExtent — the pin arithmetic, without a scan', () => {
+  const extentOf = (positions: number[]) => {
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, count = 0
+    for (let i = 0; i + 1 < positions.length; i += 2) {
+      minX = Math.min(minX, positions[i]); maxX = Math.max(maxX, positions[i])
+      minY = Math.min(minY, positions[i + 1]); maxY = Math.max(maxY, positions[i + 1])
+      count += 1
+    }
+    return { minX, maxX, minY, maxY, count }
+  }
+
+  it('agrees with positionsBBox over the same points, at several paddings', () => {
+    // The frame's assembly accumulates the extent while it places nodes; this is the oracle that the
+    // arithmetic on top of it is the SAME box the old per-frame scan produced.
+    const cases = [[0, 0, 10, 20], [-4, 2, 6, 12], [5, 5], [0, 3, 10, 3], []]
+    for (const points of cases) {
+      for (const padding of [1, 1.05, 2]) {
+        const scanned = positionsBBox(Float32Array.from(points), padding)
+        const written = writeBBoxFromExtent(extentOf(points), padding, { x: [0, 0], y: [0, 0] })
+        expect(written).toEqual(scanned)
+      }
+    }
+  })
+
+  it('writes into the caller\'s box and returns it (zero-alloc for the coverage test)', () => {
+    const out = { x: [0, 0] as [number, number], y: [0, 0] as [number, number] }
+    const returned = writeBBoxFromExtent(extentOf([0, 0, 10, 20]), 1, out)
+    expect(returned).toBe(out)
+    expect(out).toEqual({ x: [0, 10], y: [0, 20] })
+    // Re-used for a second padding without allocating a thing.
+    writeBBoxFromExtent(extentOf([0, 0, 10, 20]), 2, out)
+    expect(out).toEqual({ x: [-5, 15], y: [-10, 30] })
+  })
+
+  it('falls back to the unit box for count 0 — a frame with no honest extent must not pin one', () => {
+    expect(writeBBoxFromExtent({ minX: 0, maxX: 0, minY: 0, maxY: 0, count: 0 }, 2, { x: [0, 0], y: [0, 0] }))
+      .toEqual({ x: [-1, 1], y: [-1, 1] })
+  })
+})
+
+describe('cloneBBox', () => {
+  it('copies the numbers into a fresh object — a PINNED box may never be scratch', () => {
+    // The renderer stores a pinned bbox BY REFERENCE (setViewFrame), so the frame clones its scratch
+    // before pinning; a later scratch write must not move the pinned frame.
+    const scratch = { x: [0, 10] as [number, number], y: [0, 20] as [number, number] }
+    const pinned = cloneBBox(scratch)
+    expect(pinned).toEqual(scratch)
+    expect(pinned).not.toBe(scratch)
+    scratch.x[0] = -999
+    expect(pinned.x[0]).toBe(0)
   })
 })
 

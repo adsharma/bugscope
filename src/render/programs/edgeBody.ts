@@ -168,13 +168,10 @@ export class EdgeBodyProgram extends GlProgram {
     const y1 = source.y
     const x2 = target.x
     const y2 = target.y
-    const color = floatColor(data.color)
 
     // Computing normals
     const dx = x2 - x1
     const dy = y2 - y1
-
-    const radius = target.size || 1
 
     let len = dx * dx + dy * dy
     let n1 = 0
@@ -186,6 +183,27 @@ export class EdgeBodyProgram extends GlProgram {
       n2 = dx * len * thickness
     }
 
+    this.writeInstance(index, x1, y1, x2, y2, n1, n2, target.size || 1, floatColor(data.color))
+  }
+
+  /**
+   * The 8-float instance write with the NORMAL and the PACKED COLOUR already computed.
+   *
+   * WHY IT IS SPLIT OUT (the one-loop frame assembly). The body and the head derive the SAME normal
+   * from the same endpoints — `1/sqrt(dx²+dy²)` scaled by the same thickness — and packed the SAME
+   * colour string. Called through `processVisibleItem` twice per edge that was two square roots and
+   * two `floatColor` lookups per edge per frame (86k of each at the "thicc" fixture). The frame
+   * assembly computes the geometry once and writes both programs from it; `processVisibleItem` above
+   * is the same computation kept for the fork's signature, so there is still exactly one copy of
+   * each formula.
+   */
+  writeInstance(
+    index: number,
+    x1: number, y1: number, x2: number, y2: number,
+    n1: number, n2: number,
+    radius: number,
+    packedColor: number,
+  ): void {
     const base = index * this.stride
     this.array[base] = x1
     this.array[base + 1] = y1
@@ -193,7 +211,7 @@ export class EdgeBodyProgram extends GlProgram {
     this.array[base + 3] = y2
     this.array[base + 4] = n1
     this.array[base + 5] = n2
-    this.array[base + 6] = color
+    this.array[base + 6] = packedColor
     this.array[base + 7] = radius
   }
 

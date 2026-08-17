@@ -195,6 +195,39 @@ export class GraphStore<
     }
   }
 
+  /**
+   * RANDOM ACCESS BY CSR POSITION — the four reads `forEachCsrEdge` hands its callback, for a
+   * consumer that already knows WHICH edges it wants. The overlay's edge-label pass is driven by a
+   * candidate list from the frame assembly (displayPipeline's `edgeLabelCandidates`) instead of a
+   * second full CSR walk, and these are what let it resolve a position without one.
+   *
+   * No bounds checking, deliberately: a position always comes from an iteration or from
+   * `edgeIndexOf` of this same store, and the render path must not pay a compare per edge for a
+   * hazard the callers cannot produce.
+   */
+  edgeSourceIndexAt(position: number): number {
+    return this.edgeSources[position]
+  }
+
+  edgeTargetIndexAt(position: number): number {
+    return this.edgeTargets[position]
+  }
+
+  edgeKeyAt(position: number): string {
+    return this.edgeOrder[position]
+  }
+
+  edgeAttributesAt(position: number): E {
+    return this.edgeAttributes[position]
+  }
+
+  /** The edge's CSR position — the paint-order index every per-edge array is keyed by. `-1` for an
+   *  unknown key. (The `nodeIndexOf` of the edge side.) */
+  edgeIndexOf(edge: string): number {
+    const index = this.edgeIndex.get(edge)
+    return index === undefined ? -1 : index
+  }
+
   filterNodes(callback: (node: string, attributes: N) => boolean): string[] {
     const result: string[] = []
     for (let i = 0; i < this.nodeOrder.length; i++) {

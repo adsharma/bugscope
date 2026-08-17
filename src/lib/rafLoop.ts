@@ -140,6 +140,8 @@ export function createRafLoop(scheduler?: Partial<RafScheduler>): RafStore {
   // front, so a post DURING a flush pushes onto the (now empty) live array and lands next tick.
   const beforeQueue: RafCallback[] = []
   const afterQueue: RafCallback[] = []
+  // The reused per-tick snapshot of `callbacks` (see the tick's own note).
+  const snapshot: RafCallback[] = []
   // Are we inside a tick right now? Decides whether after() means "end of THIS frame" (the queue
   // is flushed later this tick) or "end of the next" (wake and wait).
   let inTick = false
@@ -174,7 +176,16 @@ export function createRafLoop(scheduler?: Partial<RafScheduler>): RafStore {
     // would skip its neighbour. PINNED SEMANTICS: a callback ADDED mid-tick first runs on the
     // NEXT tick (it is not in this snapshot); a callback REMOVED mid-tick that has not run yet
     // this tick STILL runs (it is).
-    for (const fn of [...callbacks.values()]) fn(dt, now)
+    //
+    // The snapshot array is REUSED rather than spread fresh (`[...callbacks.values()]`) — this ran
+    // on every tick of every animation for the life of the app, allocating one array per frame for
+    // a Map that usually holds one entry. Emptied after the loop so a removed callback is not
+    // retained until the next tick. Never re-entered: `tick` is the only writer and a callback
+    // cannot cause a nested tick.
+    snapshot.length = 0
+    for (const fn of callbacks.values()) snapshot.push(fn)
+    for (let i = 0; i < snapshot.length; i++) snapshot[i](dt, now)
+    snapshot.length = 0
     // The AFTER flush — the very end of this frame, after every registered callback. Snapshot at
     // flush start: an after posted from inside the flush spills to the next tick. `inTick` drops
     // FIRST so an after body posting another after reads as an outside-a-frame post (next tick),
