@@ -10,7 +10,7 @@ import {
 import type { PictureKey } from './swapClass.ts'
 
 const key = (over: Partial<PictureKey> = {}): PictureKey => ({
-  world: 1, expansion: 0, path: '', rung: null, disclosure: 0, ...over,
+  world: 1, expansion: 0, path: '', rung: null, regime: 'ladder', disclosure: 0, ...over,
 })
 
 describe('classifySwap', () => {
@@ -62,6 +62,44 @@ describe('classifySwap', () => {
     expect(classifySwap(key({ rung: 'B1:0' }), key({ path: '1:0', rung: null }))).toBe('drill')
   })
 
+  it('is a REGIME flip in both directions — the mechanism drawing the picture changed', () => {
+    expect(classifySwap(key(), key({ regime: 'antigravity' }))).toBe('regime')
+    expect(classifySwap(key({ regime: 'antigravity' }), key())).toBe('regime')
+  })
+
+  it('takes the regime over the frozen rung, which is the whole reason it exists', () => {
+    // THE EXIT COMMIT, exactly as it arrives. useZoomGranularity is suspended in-mode and its reset
+    // is a passive effect one commit behind, so the rung the exit commit carries is the STALE one the
+    // ladder froze at — every field identical, and a wholly different graph underneath. Before the
+    // regime field this classified as `incremental`: no fit, and the camera left at antigravity
+    // coordinates framing ladder content.
+    const inMode = key({ regime: 'antigravity', rung: 'L2' })
+    const exited = key({ regime: 'ladder', rung: 'L2' })
+    expect(classifySwap(inMode, exited)).toBe('regime')
+    expect(swapPolicy('regime', 0).armFit).toBe(true)
+    // ONE TICK LATER the deferred reset lands and moves the rung on its own. That second swap is a
+    // plain morph of a picture the regime swap already re-fitted — and a morph never DISARMS a
+    // pending fit, so the fit the flip armed still lands.
+    expect(classifySwap(exited, key({ regime: 'ladder', rung: null }))).toBe('morph')
+    // Entry misclassified symmetrically, and is symmetric now.
+    expect(classifySwap(key({ rung: 'L2' }), key({ regime: 'antigravity', rung: 'L2' }))).toBe('regime')
+  })
+
+  it('ranks the regime above the path, the rung and a spawn, and below the world and an expansion', () => {
+    expect(classifySwap(key({ path: '1:0' }), key({ regime: 'antigravity', path: '' }))).toBe('regime')
+    expect(classifySwap(key({ rung: 'B1:0' }), key({ regime: 'antigravity', rung: null }))).toBe('regime')
+    expect(classifySwap(key(), key({ regime: 'antigravity', disclosure: 3 }))).toBe('regime')
+    // A new world is still a new world, and the expansion counter keeps its in-place-reveal claim.
+    expect(classifySwap(key(), key({ world: 2, regime: 'antigravity' }))).toBe('fresh')
+    expect(classifySwap(key(), key({ expansion: 1, regime: 'antigravity' }))).toBe('incremental')
+  })
+
+  it('is not a regime change when the mode merely spawns or scrubs inside itself', () => {
+    const inMode = key({ regime: 'antigravity' })
+    expect(classifySwap(inMode, key({ regime: 'antigravity', disclosure: 1 }))).toBe('incremental')
+    expect(classifySwap(inMode, inMode)).toBe('incremental')
+  })
+
   it('is incremental for two identical keys (an in-place edit of the same node set)', () => {
     // LLM cluster naming: setGraphData with the same nodes and new labels. Nothing in the picture
     // identity moves, which is exactly what makes it recognisable — a band rung included.
@@ -79,6 +117,13 @@ describe('swapPolicy', () => {
     expect(swapPolicy('drill', 0)).toEqual({ warmSeed: true, alpha: 0.3, preserveFrame: true, armFit: true })
   })
 
+  it('gives a regime flip the drill\'s policy — warm, moderate, framed, and re-fitted', () => {
+    // Its own row, deliberately identical values: nothing else will move the camera across a
+    // mechanism change (the ladder is suspended on one side, the mode owns the wheel on the other).
+    expect(swapPolicy('regime', 0)).toEqual({ warmSeed: true, alpha: 0.3, preserveFrame: true, armFit: true })
+    expect(swapPolicy('regime', 1)).toEqual(swapPolicy('drill', 1))
+  })
+
   it('warm-starts a morph and DISARMS the fit (the camera is the input to the swap)', () => {
     expect(swapPolicy('morph', 0.25)).toEqual({ warmSeed: true, alpha: 0.3, preserveFrame: true, armFit: false })
   })
@@ -92,7 +137,7 @@ describe('swapPolicy', () => {
   })
 
   it('preserves the frame on every non-fresh kind', () => {
-    for (const kind of ['drill', 'morph', 'incremental'] as const) {
+    for (const kind of ['regime', 'drill', 'morph', 'incremental'] as const) {
       expect(swapPolicy(kind, 0.5).preserveFrame).toBe(true)
     }
   })
@@ -110,7 +155,7 @@ describe('swapPolicy', () => {
 
   it('never asks a warm start for full energy, and never asks a cold one for less', () => {
     expect(swapPolicy('fresh', 1).alpha).toBe(1)
-    for (const kind of ['drill', 'morph', 'incremental'] as const) {
+    for (const kind of ['regime', 'drill', 'morph', 'incremental'] as const) {
       expect(swapPolicy(kind, 1).alpha).toBeLessThan(1)
       expect(swapPolicy(kind, 1).warmSeed).toBe(true)
     }

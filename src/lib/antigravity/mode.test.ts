@@ -326,6 +326,7 @@ describe('syncAntigravityState — the state that outlives a swap', () => {
         levers: toDisclosureLevers(levers),
         orbits: built.orbits,
         candidateIds: built.candidateIds,
+        committed,
         ring: effectiveRing(built.orbits, 1.4),
         collideRadius: ANTIGRAVITY_LAYOUT_PARAMS.collideRadius,
         wheelStageSlop: 24,
@@ -384,6 +385,65 @@ describe('syncAntigravityState — the state that outlives a swap', () => {
     const state = syncAntigravityState(null, view, kernelIds)
     expect(syncAntigravityState(state, null, kernelIds)).toBeNull()
   })
+
+  // THE OFF -> ON CYCLE. Exit returns null, so a re-entry has no `prev` and the lever path's
+  // prev-based restore never runs — while App's committed set is PERMANENT, so the incoming graph
+  // still draws those hosts' children. Without view.committed the wells come back at q = 0 and every
+  // one of those children is snapped shut behind a parent the user opened.
+  it('restores App\'s committed hosts on a FRESH entry, not just across a lever rebuild', () => {
+    const first = buildView(new Set())
+    const opened = syncAntigravityState(null, first.view, first.kernelIds)!
+    opened.disclosure.setQ(L1_A, 1)
+    expect(opened.disclosure.isCommitted(L1_A)).toBe(true)
+
+    // The commit reached App, which spawned the generation and remembers the host forever…
+    const committed = new Set([L1_A])
+    // …then the toggle goes off (the mode's whole state dies with it) and on again.
+    expect(syncAntigravityState(opened, null, first.kernelIds)).toBeNull()
+    const again = buildView(committed)
+    const reentered = syncAntigravityState(null, again.view, again.kernelIds)!
+
+    expect(reentered.disclosure.q(L1_A)).toBe(1)
+    expect(reentered.disclosure.isCommitted(L1_A)).toBe(true)
+    // …and the ring the graph is drawing is drawn at a real radius rather than at 0.
+    const seat = again.view.orbits.find(orbit => orbit.hostId === L1_A)!.seats[0].id
+    expect(reentered.sizeById.get(seat)).toBeGreaterThan(0)
+  })
+
+  it('does NOT resurrect a committed host this picture does not contain', () => {
+    // The database-switch hazard: cluster ids are per-world (`__cluster__:{L}:{c}`), so a committed
+    // set carried across worlds would name a stranger. Anything with no ring in THIS picture is not
+    // a legal wheel target and must not be a legal restore either.
+    const { view, kernelIds } = buildView(new Set())
+    const foreign = '__cluster__:9:99'
+    expect(view.candidateIds.has(foreign)).toBe(false)
+    const state = syncAntigravityState(null, { ...view, committed: new Set([foreign]) }, kernelIds)!
+    expect(state.disclosure.q(foreign)).toBe(0)
+    expect(state.disclosure.isCommitted(foreign)).toBe(false)
+  })
+
+  // THE EXIT DROPS PENDING WHEEL INPUT. Not tidiness: a non-empty wheel inbox VETOES the frame loop's
+  // park, and the only drain is the in-mode step this exit just switched off.
+  it('clears the wheel inbox on a mode exit — the park veto has no other release', () => {
+    const { view, kernelIds } = buildView(new Set())
+    const inbox = createWheelInbox()
+    const state = syncAntigravityState(null, view, kernelIds, inbox)
+    inbox.post(L1_A, 100, 1, 120)                           // a wheel landing in the exit's frame window
+    expect(inbox.isEmpty()).toBe(false)
+    expect(syncAntigravityState(state, null, kernelIds, inbox)).toBeNull()
+    expect(inbox.isEmpty()).toBe(true)
+  })
+
+  it('leaves a live gesture\'s input alone across a swap that stays in mode', () => {
+    const first = buildView(new Set())
+    const inbox = createWheelInbox()
+    const state = syncAntigravityState(null, first.view, first.kernelIds, inbox)!
+    inbox.post(L1_A, 100, 1, 120)
+    // A spawn: new graph, new kernel, same mode — the delta is still aimed at a host that exists.
+    const second = buildView(new Set([L1_A]))
+    expect(syncAntigravityState(state, second.view, second.kernelIds, inbox)).not.toBeNull()
+    expect(inbox.isEmpty()).toBe(false)
+  })
 })
 
 describe('antigravityParams — publishing and RETRACTING the dense channels', () => {
@@ -395,6 +455,7 @@ describe('antigravityParams — publishing and RETRACTING the dense channels', (
       levers: {},
       orbits: built.orbits,
       candidateIds: built.candidateIds,
+      committed: new Set<string>(),
       ring: 1.4,
       collideRadius: 10,
       wheelStageSlop: 24,

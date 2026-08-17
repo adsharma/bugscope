@@ -1551,6 +1551,12 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // loopRunningRef still true, so its wakeLoop() was a no-op. The next frame consumes it
     // instead of a park stranding it. The highlight flag and a pending owed render veto
     // identically.
+    //
+    // THE WHEEL INBOX'S VETO HAS ONE PRECONDITION, and it is not local to this line: the only thing
+    // that drains it is `stepAntigravity`, which is a no-op while the mode is off. So an entry that
+    // outlived the mode would veto the park for the rest of the mount — a full 60Hz frame on a still
+    // picture, forever. That is why a mode EXIT clears the inbox (syncAntigravityState, handed the
+    // inbox from the swap effect) and the unmount cleanup clears it again.
     if (settled && cameraInboxRef.current.isEmpty() && dragInboxRef.current.isEmpty()
       && wheelInboxRef.current.isEmpty()
       && !highlightsDirtyRef.current && !renderOwedRef.current) {
@@ -1621,9 +1627,10 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
   //   1. SETTLE THE OUTGOING BAND, if there is one with an unapplied targetP — so everything below
   //      harvests the picture at the presence the camera actually asked for (a clean edge unmount
   //      harvests the vanished stratum at size exactly 0, which is what keeps it ghost-free).
-  //   2. CLASSIFY (lib/swapClass.ts). A new world, a drill, a rung morph or an in-place edit —
-  //      four kinds, one policy table, because the right answer for the kernel, the frame and the
-  //      camera is different for each and no single "is this new?" boolean can express that.
+  //   2. CLASSIFY (lib/swapClass.ts). A new world, a regime flip (antigravity mode entered or left),
+  //      a drill, a rung morph or an in-place edit — one policy table, because the right answer for
+  //      the kernel, the frame and the camera is different for each and no single "is this new?"
+  //      boolean can express that.
   //   3. SEED (lib/warmSeed.ts, via the SeedPlan ref). Written HERE, from a layout effect, and
   //      consumed by useForceLayout's build effect later in the same commit — so the kernel for the
   //      incoming graph is built already holding the picture on screen. Everything downstream is
@@ -1707,7 +1714,14 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // the check that they belong to the kernel they land on) and only from here, before the passive
     // build effect of this commit runs. q itself is id-keyed and simply carries over — a swap does not
     // change what a node is, so a gesture in flight survives the rebuild it caused.
-    const nextAntigravity = syncAntigravityState(antigravityRef.current, antigravity ?? null, kernelIds)
+    // The inbox is handed over because THIS is the mode's lifetime seam: it is the only path a mode
+    // EXIT can take (the levers effect below bails while the mode is off, and an exit always brings a
+    // new graph with it — the in-mode picture is built by a different builder than every ladder one),
+    // so it is where a wheel delta posted in the same frame window as the exit has to be dropped. Left
+    // behind, it vetoes the frame loop's park forever with no `stepAntigravity` left to drain it.
+    const nextAntigravity = syncAntigravityState(
+      antigravityRef.current, antigravity ?? null, kernelIds, wheelInboxRef.current,
+    )
     antigravityRef.current = nextAntigravity
     const antigravityPlanParams = antigravityParams(nextAntigravity)
     if (nextAntigravity) {
@@ -2374,11 +2388,28 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // camera move. The captor's own gestures are unambiguous: wheel (zoom), double-click (zoom),
     // and a body-move while the button is down and no NODE drag is in flight (pan — a node drag
     // calls preventSigmaDefault, so the camera never moves for one).
+    //
+    // AND ONLY WHEN THE CAMERA WAS ACTUALLY THE TARGET. In antigravity mode the wheel and the
+    // double-click are both intercepted — the wheel injects force (or is deliberately inert) and the
+    // double-click's k-zoom is neutralized — so a disclosure push would otherwise cancel the pending
+    // fit of the picture it is pushing INSIDE. The discriminator is the captor's own:
+    // `preventSigmaDefault` writes through to the very coords object handed to these listeners
+    // (cleanMouseCoords returns it verbatim for a mouse event), and it is exactly the flag
+    // `MouseCaptor.handleWheel`/`handleDoubleClick` test before touching the camera — so this decision
+    // and the camera's now agree by construction rather than by parallel reasoning.
+    //
+    // ORDER, verified: the InteractionDispatcher registers its own captor listeners in its constructor
+    // (above, where the mode's wheelNode/wheelStage handlers are wired), and these are registered
+    // here — later, i.e. after — so the mode's synchronous claim has already landed on the object by
+    // the time this reads it.
     const captor = mouseCaptor
     const disarmFit = () => { fitPendingRef.current = false }
+    const disarmIfNotClaimed = (coords: { sigmaDefaultPrevented: boolean }) => {
+      if (!coords.sigmaDefaultPrevented) disarmFit()
+    }
     const disarmOnPan = () => { if (isCameraPan(dragRef.current, captor.isMouseDown)) disarmFit() }
-    captor.on('wheel', disarmFit)
-    captor.on('doubleClick', disarmFit)
+    captor.on('wheel', disarmIfNotClaimed)
+    captor.on('doubleClick', disarmIfNotClaimed)
     captor.on('mousemovebody', disarmOnPan)
 
     // --- Pointer tracking for the picking cache --------------------------------------------
@@ -2575,8 +2606,8 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       // ticking a dead camera.)
       camera.removeListener('updated', onCameraUpdated)
       renderer.removeListener('resize', onRendererResize)
-      captor.removeListener('wheel', disarmFit)
-      captor.removeListener('doubleClick', disarmFit)
+      captor.removeListener('wheel', disarmIfNotClaimed)
+      captor.removeListener('doubleClick', disarmIfNotClaimed)
       captor.removeListener('mousemovebody', disarmOnPan)
       // The picking machinery is a closure over this dead renderer; a StrictMode re-mount must
       // start with no pointer and no cache aimed at the old instance. The pointer now lives on the

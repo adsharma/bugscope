@@ -1,8 +1,10 @@
 import { describe, it, expect, vi } from 'vitest'
 import {
-  applyPlanParams, applySeedPlan, createKernelSlots, createLayoutHandle, startKernelBuild,
+  DEFAULT_PARAMS, applyPlanParams, applySeedPlan, createKernelSlots, createLayoutHandle,
+  diffTunableParams, startKernelBuild,
   type KernelBuildInput, type KernelSlots, type SeedPlan,
 } from './useForceLayout.ts'
+import { ANTIGRAVITY_LAYOUT_PARAMS } from '../lib/antigravity/mode.ts'
 import type { ForceKernel, ForceParams, GraphInput } from '../lib/sage/force/core/types.ts'
 import type { MutablePosition } from '../lib/forceSeam.ts'
 
@@ -405,5 +407,74 @@ describe('createLayoutHandle.tick — the async step contract', () => {
     stale.stepGate.resolve()
     await stale.stepGate.promise
     expect(slots.busy).toBe(true)                // the dead kernel's reply changed nothing
+  })
+})
+
+// THE LIVE TUNING DIFF, and the leak it exists to close. `liveParams` is created once per mount and
+// mutated in place, so an assign-only diff can only ever ADD: a key that disappears from the prop
+// stays at the value the last render set it to, forever. Antigravity mode's three parameters ride
+// exactly this channel, so that is not a corner case — it is "one visit to the mode permanently
+// changes the physics of every later ladder picture".
+describe('diffTunableParams — a key that DISAPPEARS is a reset, not a silence', () => {
+  // The effect's own loop: diff, then apply the diff to the live object the way handle.setParams does.
+  const apply = (
+    live: ForceParams,
+    params: Partial<ForceParams> | undefined,
+  ): Partial<ForceParams> | null => {
+    const changed = diffTunableParams(live, params)
+    if (changed) Object.assign(live, changed)
+    return changed
+  }
+
+  it('takes a mode\'s parameters and gives every one of them back on exit', () => {
+    // The app's own params (App.tsx layoutParams, data view) and the mount they built.
+    const live: ForceParams = { ...DEFAULT_PARAMS, linkDistance: 40 }
+
+    // ENTER: the mode merges its three over the app's.
+    const entered = apply(live, { linkDistance: 40, ...ANTIGRAVITY_LAYOUT_PARAMS })
+    expect(entered).toEqual(ANTIGRAVITY_LAYOUT_PARAMS)
+    expect(live.collideRadius).toBe(10)
+
+    // EXIT: the prop is the app's own params again, and the mode's keys are simply absent.
+    const exited = apply(live, { linkDistance: 40 })
+    expect(exited).not.toBeNull()
+    // collideRadius has no default at all, so its reset target is undefined — which is what makes
+    // applyCollision early-return again instead of colliding the whole picture at radius 10.
+    expect(live.collideRadius).toBeUndefined()
+    expect(live.charge).toBe(DEFAULT_PARAMS.charge)
+    expect(live.alphaDecay).toBe(DEFAULT_PARAMS.alphaDecay)
+    // Nothing the caller still sends moved with them.
+    expect(live.linkDistance).toBe(40)
+
+    // …and the ladder's physics is now BYTE-IDENTICAL to a mount that never entered the mode.
+    expect(live).toEqual({ ...DEFAULT_PARAMS, linkDistance: 40, collideRadius: undefined })
+    expect(diffTunableParams(live, { linkDistance: 40 })).toBeNull()
+  })
+
+  it('still tunes a present key, and reports nothing when nothing moved (setParams reheats)', () => {
+    const live: ForceParams = { ...DEFAULT_PARAMS, linkDistance: 40 }
+    // A fresh literal with the same values is not a change — the whole reason this is a value diff.
+    expect(diffTunableParams(live, { linkDistance: 40 })).toBeNull()
+    // The schema/data link-distance switch, which is a real change and only that.
+    expect(apply(live, { linkDistance: 150 })).toEqual({ linkDistance: 150 })
+    expect(live.linkDistance).toBe(150)
+    expect(diffTunableParams(live, { linkDistance: 150 })).toBeNull()
+  })
+
+  it('keeps a legitimate zero, and resets to one', () => {
+    const live: ForceParams = { ...DEFAULT_PARAMS, linkDistance: 40 }
+    expect(apply(live, { linkDistance: 40, charge: 0 })).toEqual({ charge: 0 })
+    expect(live.charge).toBe(0)                            // `??`, not `||`
+    expect(apply(live, { linkDistance: 40 })).toEqual({ charge: DEFAULT_PARAMS.charge })
+    // alphaTarget's default IS 0, so a prop that never mentions it never moves it.
+    expect(diffTunableParams(live, { linkDistance: 40 })).toBeNull()
+    expect(live.alphaTarget).toBe(0)
+  })
+
+  it('treats no params at all as "the defaults", not as "whatever is there now"', () => {
+    const live: ForceParams = { ...DEFAULT_PARAMS, ...ANTIGRAVITY_LAYOUT_PARAMS }
+    expect(apply(live, undefined)).not.toBeNull()
+    expect(live.charge).toBe(DEFAULT_PARAMS.charge)
+    expect(live.collideRadius).toBeUndefined()
   })
 })

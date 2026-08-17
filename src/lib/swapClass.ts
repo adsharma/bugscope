@@ -10,6 +10,12 @@
 //                — cold Halton start, full energy, hard re-pin of the frame, camera re-fit.
 //   drill        The same world seen down a different PATH: a cluster opened, a breadcrumb clicked.
 //                The user asked to be taken somewhere, so the camera follows (fit armed).
+//   regime       The same world under a different MECHANISM: antigravity mode entered or left. The
+//                graph is built by an entirely different builder on each side (the zoom ladder's
+//                level/band unions vs. the disclosure frontier and its dormant bodies), so this is
+//                as total a rewrite as a drill and wants the same treatment — including the fit,
+//                because the ladder's own rung is frozen while the mode owns the wheel and the
+//                camera is left wherever the other mechanism parked it.
 //   morph        The same world at a different RUNG of the zoom ladder — a plateau showing a
 //                different level, a band (two levels crossfading) mounting or unmounting, or one
 //                band chaining into the next. The camera is the INPUT to this swap, so re-fitting
@@ -27,7 +33,7 @@
 // outgoing coordinates, so a hard re-pin is a gratuitous scale jump — the grow-only rule plus the
 // settle ease carry the frame to the new extent continuously instead.
 
-export type SwapClass = 'fresh' | 'drill' | 'morph' | 'incremental'
+export type SwapClass = 'fresh' | 'regime' | 'drill' | 'morph' | 'incremental'
 
 /**
  * The identity of a picture, split into the four things that can change independently.
@@ -46,6 +52,21 @@ export interface PictureKey {
    *  crossings are rung changes like any other — the classification does not care which shape the
    *  rung string takes, only whether it moved. */
   rung: string | null
+  /**
+   * WHICH MECHANISM OWNS THE PICTURE: the zoom ladder, or antigravity mode.
+   *
+   * It is a separate field and not "the rung went null" because the rung CANNOT be trusted across
+   * this transition: `useZoomGranularity` is suspended in-mode, its reset is a passive effect one
+   * commit behind, and `onCameraRatio` no-ops while it is off — so the rung string FREEZES at
+   * whatever it last said. Without this field a mode toggle presents every field unchanged and
+   * classifies as `incremental` (no fit, frame preserved) while handing the kernel a wholly different
+   * graph, and then produces a SECOND swap one tick later when the deferred reset finally moves the
+   * rung. The regime is the one field that is honest at the commit the toggle lands on.
+   *
+   * App derives it from the GATED mode value — the mode as it is actually running, not the toggle's
+   * own state — so a mode suspended by its footing rules (a drill click) is a regime change too.
+   */
+  regime: 'ladder' | 'antigravity'
   /**
    * ANTIGRAVITY's spawn counter, bumped once per batch of committed hosts (0 out of mode, and 0
    * forever if nobody ever commits anything).
@@ -76,6 +97,16 @@ export interface SwapPolicy {
  * fresh start whatever else moved with it, and an expansion outranks the path/rung rewrites it
  * triggers (an expansion may legitimately move the drill path underneath itself).
  *
+ * WHERE THE REGIME SITS, and why. Above the path and the rung, because both are meaningless across a
+ * mechanism change (the path is empty on the mode's side by its own footing rule, and the rung is
+ * frozen — see PictureKey.regime); above the disclosure counter, because a mode transition is the
+ * coarser event of the two. Below the world, which decides everything. Below the EXPANSION counter as
+ * well, deliberately: the counter exists to protect an in-place reveal from being misread as a new
+ * picture, and the two cannot actually co-occur in this app — entering the mode resets its footing
+ * without touching `expansionId`, and the only in-mode click that leaves the mode sets a drill PATH,
+ * not an expansion. Should they ever co-occur, the expansion is the more specific claim about where
+ * the user is looking, and keeping the camera still is the safer of the two answers.
+ *
  * Two identical keys are `incremental`, not "no swap": the caller only asks when the graph object
  * really did change, and a changed graph under an unchanged key is exactly the in-place edit case.
  */
@@ -83,6 +114,7 @@ export function classifySwap(prev: PictureKey | null, next: PictureKey): SwapCla
   if (!prev) return 'fresh'
   if (prev.world !== next.world) return 'fresh'
   if (prev.expansion !== next.expansion) return 'incremental'
+  if (prev.regime !== next.regime) return 'regime'
   if (prev.disclosure !== next.disclosure) return 'incremental'
   if (prev.path !== next.path) return 'drill'
   if (prev.rung !== next.rung) return 'morph'
@@ -116,6 +148,17 @@ export function swapPolicy(kind: SwapClass, birthFraction: number): SwapPolicy {
     case 'fresh':
       return { warmSeed: false, alpha: 1, preserveFrame: false, armFit: true }
     case 'drill':
+      return { warmSeed: true, alpha: 0.3, preserveFrame: true, armFit: true }
+    // THE SAME POLICY AS A DRILL, on purpose, and a separate row on purpose too. The values are
+    // right for a regime flip for the drill's own reasons: warm-seeded because the hosts on both
+    // sides ARE the same cluster nodes (the survivors carry their coordinates across, so the frame
+    // is preserved rather than hard re-pinned — the grow-only rule and the settle ease take it to the
+    // new extent), 0.3 because the incoming arrangement is genuinely different and has to form, and
+    // the FIT armed because nothing else will move the camera: the ladder is suspended on one side
+    // and the mode owns the wheel on the other. It stays its own row because the two are different
+    // events — the DEV swap log has to say which one happened, and a policy that should diverge
+    // later (a regime flip is the one non-fresh swap where a hard re-pin is arguable) must be able to.
+    case 'regime':
       return { warmSeed: true, alpha: 0.3, preserveFrame: true, armFit: true }
     case 'morph':
       return {

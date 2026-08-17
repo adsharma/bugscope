@@ -101,6 +101,15 @@ export interface AntigravityView {
   orbits: readonly ParentOrbit[]
   /** Displayed bodies that HAVE a ring: the only legal wheel targets. */
   candidateIds: ReadonlySet<string>
+  /**
+   * WHO HAS ALREADY COMMITTED, from App's permanent set — the same set `buildAntigravityGraph` was
+   * given, so the graph and this agree by construction.
+   *
+   * It is here for ONE job: a FRESH entry into the mode has no previous `Disclosure` to restore q
+   * from (see syncAntigravityState), and without it every host the user opened before the last exit
+   * comes back at q = 0 — children structurally present in the graph and snapped shut in the physics.
+   */
+  committed: ReadonlySet<string>
   /** The ring multiple the field is built with — already floored (see `effectiveRing`). */
   ring: number
   /** `collideRadius` in force, so the size channel can turn a multiplier into a drawn radius. */
@@ -422,14 +431,33 @@ export interface ActiveAntigravity {
 }
 
 /**
- * Build (or carry forward) the live state for one graph build.
+ * Build (or carry forward) the live state for one graph build — and, handed the inbox, RETRACT it.
  *
- * THE ONE THING THAT MUST NOT BE LOST HERE is q, and the only mechanism that could lose it is a lever
- * change — the physics takes its levers in the constructor, so a new lever set is a new `Disclosure`.
- * Committed hosts are re-seeded into it (`setQ(id, 1)`, the documented restore path); a peek that
- * happened to be in flight is not, because the public physics surface deliberately does not enumerate
- * live entries and a peek is by definition the reversible state — it springs shut, which is exactly
- * what a peek does when you stop pushing anyway.
+ * THE ONE THING THAT MUST NOT BE LOST HERE is q, and there are two mechanisms that could lose it:
+ *
+ *   A LEVER CHANGE. The physics takes its levers in the constructor, so a new lever set is a new
+ *   `Disclosure`, and `prev`'s own committed hosts are re-seeded into it (`setQ(id, 1)`). `prev` is
+ *   the authority on that path rather than App's set, because a commit is HELD in `pendingCommits`
+ *   until the picture parks — so the live book knows about commits App has not been told of yet.
+ *
+ *   A MODE EXIT AND RE-ENTRY. Off ⇒ this returns null, so the re-entry has NO `prev` to restore
+ *   from — and App's `committed` set is permanent by design, which means the incoming graph already
+ *   shows those hosts' children while the fresh `Disclosure` would hold every one of them at q = 0
+ *   (children drawn at radius 0, i.e. snapped shut). `view.committed` is that path: App's set,
+ *   filtered through `candidateIds` so a host this picture does not contain is NOT resurrected. The
+ *   filter is what keeps a per-world id (`__cluster__:{L}:{c}` collides across databases) from
+ *   opening a stranger's ring after a database switch.
+ *
+ * Either way a peek in flight is not restored, because the public physics surface deliberately does
+ * not enumerate live entries and a peek is by definition the reversible state — it springs shut,
+ * which is exactly what a peek does when you stop pushing anyway.
+ *
+ * `pending` is the frame's wheel inbox, and passing it is how a caller says "this is the transition
+ * that owns the mode's lifetime". ON EXIT IT IS CLEARED, for the same reason the unmount clears it: a
+ * delta aimed at a host in the killed picture must not be injected into the next one's wells — and it
+ * cannot even be dropped harmlessly, because a non-empty inbox VETOES the frame loop's park (a
+ * stranded entry is a 60Hz loop on a still picture for the rest of the mount) and only the step this
+ * exit just switched off can drain it.
  *
  * The field is built here, at the SAME size as the kernel about to be built (`kernelIds.length`), from
  * the lexical slot order `buildIndex` will give that kernel — which is why the frame can then rebuild
@@ -440,8 +468,12 @@ export function syncAntigravityState(
   prev: ActiveAntigravity | null,
   view: AntigravityView | null,
   kernelIds: readonly string[],
+  pending?: WheelInbox,
 ): ActiveAntigravity | null {
-  if (!view) return null
+  if (!view) {
+    if (prev) pending?.clear()
+    return null
+  }
   const levers = view.levers
   const reuse = prev && sameLevers(prev.levers, levers)
   let disclosure: Disclosure
@@ -450,6 +482,7 @@ export function syncAntigravityState(
   } else {
     disclosure = createDisclosure(levers)
     if (prev) for (const id of prev.disclosure.committed()) disclosure.setQ(id, 1)
+    else for (const id of view.committed) if (view.candidateIds.has(id)) disclosure.setQ(id, 1)
   }
   const slotOf = new Map<string, number>()
   for (let i = 0; i < kernelIds.length; i++) if (!slotOf.has(kernelIds[i])) slotOf.set(kernelIds[i], i)

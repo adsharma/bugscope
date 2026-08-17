@@ -47,7 +47,7 @@ import {
 
 // d3-ish defaults, copied from useForce.ts:15-19 so this port cools identically to the demo.
 // center=[0,0]: the renderer frames the sim, this just anchors it.
-const DEFAULT_PARAMS: ForceParams = {
+export const DEFAULT_PARAMS: ForceParams = {
   charge: -30, linkDistance: 30, linkStrength: 1,
   center: [0, 0], centerStrength: 0.05, velocityDecay: 0.4, dt: 1, theta: 0.9,
   alpha: 1, alphaDecay: 0.0228, alphaMin: 0.001, alphaTarget: 0,
@@ -98,6 +98,11 @@ export interface UseForceLayoutOptions {
    * Force parameters, merged over DEFAULT_PARAMS. Identity is NOT the trigger (a fresh literal
    * each render is fine): the effect compares the merged params field by field and only calls
    * `setParams` — which reheats alpha — when a value actually changed.
+   *
+   * IT IS THE WHOLE TRUTH, every render: a tunable key that DISAPPEARS from this object is reset to
+   * its DEFAULT_PARAMS value, not left at whatever the last render set it to (see
+   * `diffTunableParams`). That is what makes a temporary parameter set — antigravity mode's — a
+   * temporary one.
    */
   params?: Partial<ForceParams>
   /** Deterministic Halton/PCG seed. A change rebuilds. Defaults to 1 (useForce's default). */
@@ -213,6 +218,50 @@ const TUNABLE_KEYS = [
   'charge', 'linkDistance', 'linkStrength', 'centerStrength', 'collideRadius',
   'velocityDecay', 'dt', 'theta', 'alphaDecay', 'alphaMin', 'alphaTarget',
 ] as const
+
+type TunableKey = typeof TUNABLE_KEYS[number]
+
+/**
+ * WHAT THE LIVE PARAMS OWE THE PROP, key by key.
+ *
+ * `liveParams` is created once per mount and MUTATED in place, so it is the accumulated history of
+ * every tuning this mount has applied — and the prop is the whole truth about what the caller wants
+ * right now. That makes AN ABSENT TUNABLE KEY A RESET, not a silence: the diff compares the live
+ * value against `params[key] ?? DEFAULT_PARAMS[key]`, so a key the caller has stopped sending goes
+ * back to the default it would have had if the caller had never sent it.
+ *
+ * That is not hygiene, it is the mode-toggle contract. Antigravity rides exactly this channel
+ * (mode.ts ANTIGRAVITY_LAYOUT_PARAMS: alphaDecay/charge/collideRadius merged over the app's own
+ * params for as long as the mode is live). An assign-only diff would leave `collideRadius: 10`
+ * behind on exit — and `collideRadius` is the key that turns collision ON for the whole picture
+ * (core/forces.ts applyCollision early-returns only while both it and `collideMul` are absent), so
+ * one visit to the mode would silently change the physics of every later ladder picture.
+ *
+ * `collideRadius` has no DEFAULT_PARAMS entry, which is the point: its reset target is `undefined`,
+ * assigned rather than deleted — `Object.assign` leaves the key present holding undefined, and every
+ * reader (`!rad`, `rad ?? 0`, the wasm bridge's own optional handling) treats that exactly as absent.
+ *
+ * Returns null when nothing moved, so the caller can skip `setParams` — which re-warms alpha to 1,
+ * i.e. a spurious diff is a visible reheat of a settled picture on every render.
+ */
+export function diffTunableParams(
+  live: ForceParams,
+  params: Partial<ForceParams> | undefined,
+): Partial<ForceParams> | null {
+  const changed: Partial<ForceParams> = {}
+  let any = false
+  for (const key of TUNABLE_KEYS) {
+    // `??` and not `||`: a legitimate 0 (alphaTarget, charge) must survive as itself.
+    const target: ForceParams[TunableKey] = params?.[key] ?? DEFAULT_PARAMS[key]
+    if (target === live[key]) continue
+    // Union-keyed write: TS collapses `Partial<ForceParams>[TunableKey]` to `never` on the write
+    // side. `target` is a ForceParams[key] by construction — the cast is a limitation of the
+    // indexed write, not a real widening.
+    ;(changed as Record<string, unknown>)[key] = target
+    any = true
+  }
+  return any ? changed : null
+}
 
 /**
  * APPLY THE WARM START to a freshly built kernel.
@@ -581,21 +630,11 @@ export function useForceLayout({
 
   // Live param tuning. Field-wise comparison so a fresh `params` literal each render does not
   // reheat the sim; only a value that really moved calls setParams (which re-warms alpha to 1).
+  // The diff is `diffTunableParams` — pure, and the place the "absent key means DEFAULT, not
+  // unchanged" rule is stated and tested (it is what un-does an antigravity mode exit).
   useEffect(() => {
-    if (!params) return
-    const live = liveParams
-    const changed: Partial<ForceParams> = {}
-    let any = false
-    for (const key of TUNABLE_KEYS) {
-      const next = params[key]
-      if (next === undefined || next === live[key]) continue
-      // Union-keyed write: TS collapses `Partial<ForceParams>[TunableKey]` to `never` on the
-      // write side. `next` is read straight out of params[key], so it is ForceParams[key] by
-      // construction — the cast is a limitation of the indexed write, not a real widening.
-      ;(changed as Record<string, unknown>)[key] = next
-      any = true
-    }
-    if (any) handle.setParams(changed)
+    const changed = diffTunableParams(liveParams, params)
+    if (changed) handle.setParams(changed)
   })
 
   return handle

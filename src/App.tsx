@@ -21,6 +21,7 @@ import {
   isExpanderNode,
 } from './graph/clusters.ts'
 import { WHEEL_NOTCH, zoomViewRungKey } from './lib/zoomLadder.ts'
+import type { PictureKey } from './lib/swapClass.ts'
 import { buildAntigravityGraph } from './lib/antigravity/graph.ts'
 import { ANTIGRAVITY_RING_DEFAULT } from './lib/antigravity/field.ts'
 import {
@@ -190,6 +191,12 @@ function App() {
   // drill the path already names the level, and the two would fight over it.
   // Where the mode is legal: the data view, cluster view on (the coarsest level IS the seed picture),
   // and no drill path (the mode replaces navigation, and a path already names a level).
+  //
+  // TWO VALUES, ONE MODE. `antigravityOn` is the toggle's own state; THIS is the mode as it is
+  // actually running, and it is the one every consumer gets — the header's lit state, the picture
+  // key's regime, the view GraphView receives, and the toggle's own next decision (a drill exit
+  // suspends the mode without touching the toggle state, and a click on a dark toggle must turn the
+  // mode back ON rather than compute `false` and no-op).
   const antigravity = antigravityOn
     && graphViewMode === 'data'
     && clusterViewEnabled
@@ -225,6 +232,10 @@ function App() {
         levers: toDisclosureLevers(antigravityLevers),
         orbits: antigravityBuild.orbits,
         candidateIds: antigravityBuild.candidateIds,
+        // The same set the graph above was built from, so the wells can be restored to agree with it
+        // on a FRESH entry — the one transition with no previous Disclosure to carry q across
+        // (mode.ts syncAntigravityState).
+        committed: disclosure.committed,
         ring: effectiveRing(antigravityBuild.orbits, ANTIGRAVITY_RING_DEFAULT),
         collideRadius: ANTIGRAVITY_LAYOUT_PARAMS.collideRadius,
         wheelStageSlop: ANTIGRAVITY_WHEEL_STAGE_SLOP_PX,
@@ -232,7 +243,7 @@ function App() {
         onCommitted: handleAntigravityCommitted,
       }
       : null
-  ), [antigravityBuild, antigravityLevers, handleAntigravityCommitted])
+  ), [antigravityBuild, antigravityLevers, disclosure.committed, handleAntigravityCommitted])
   const visibleGraphData = useMemo(() => {
     // ANTIGRAVITY FIRST, and unconditionally: in mode the picture is the frontier plus every body that
     // could be disclosed beneath it (dormant ones included — they cost a kernel slot and, at q = 0,
@@ -282,20 +293,26 @@ function App() {
   const visibleSchemaGraphData = useMemo(() => (
     expandSchemaSelfLinks(normalizedSchemaGraphData)
   ), [normalizedSchemaGraphData])
-  // The identity of the PICTURE, split into the four things that can move independently (see
+  // The identity of the PICTURE, split into the things that can move independently (see
   // lib/swapClass.ts, which turns a pair of these into a swap kind and the policy for it). The two
   // counters come from useGraphData because payload identity cannot tell a new graph from an
-  // in-place rewrite of the same one; the path and the rung are the two navigations.
+  // in-place rewrite of the same one; the path and the rung are the two navigations; the regime is
+  // which MECHANISM is drawing (the ladder or antigravity), which no other field can express.
   //
   // `graphViewMode` is deliberately absent: the data and schema views are separate MOUNTS of
   // GraphView (the `key` below), so a mode switch is never a swap for it to classify.
-  const pictureKey = useMemo(() => ({
+  const pictureKey = useMemo<PictureKey>(() => ({
     world: worldId,
     expansion: expansionId,
     path: visibleClusterPathKey,
     rung: zoomViewRungKey(zoomView),
+    // The GATED value, not `antigravityOn`: the regime is which mechanism is actually building the
+    // graph this commit. It is also the one field that stays honest through a mode toggle — the rung
+    // freezes while the ladder is suspended, so without this a mode transition would look like an
+    // in-place edit of the picture it replaced (see lib/swapClass.ts PictureKey.regime).
+    regime: antigravity ? 'antigravity' : 'ladder',
     disclosure: disclosure.epoch,
-  }), [worldId, expansionId, visibleClusterPathKey, zoomView, disclosure.epoch])
+  }), [worldId, expansionId, visibleClusterPathKey, zoomView, antigravity, disclosure.epoch])
   // Who came from whom, for the transition (graph/genealogy.ts). Built from the SOURCE graph, so it
   // answers for every rung, drill and expansion of it without being rebuilt per picture. The schema
   // view shares the prop and gets empty chains for its own ids, which is the right answer: a schema
@@ -463,17 +480,24 @@ function App() {
           antigravityLevers={antigravityLevers}
           onAntigravityLeversChange={setAntigravityLevers}
           onToggleAntigravity={() => {
+            // THE DECISION IS MADE ON THE GATED VALUE, not on `antigravityOn`, because the gated value
+            // is what the user can see: the header renders it, and the two disagree whenever the mode
+            // has been suspended by its own footing rules. The one way that happens is a DRILL EXIT —
+            // clicking a disclosed host in-mode is a cluster click, which sets a drill path, which is
+            // an intentional mode exit (the mode replaces navigation, so a path and a disclosure
+            // cannot both own the picture). Off `antigravityOn` the next click computed `false` on a
+            // mode already dark and did nothing at all, so it took two clicks to get back in.
+            //
             // The mode needs its own footing: the data view, cluster view on, no drill path (see the
-            // `antigravity` gate). Toggling it ON puts the app there rather than silently doing nothing.
-            setAntigravityOn(value => {
-              const next = !value
-              if (next) {
-                setGraphViewMode('data')
-                setClusterViewEnabled(true)
-                setClusterPath([])
-              }
-              return next
-            })
+            // `antigravity` gate). Turning it ON puts the app there rather than silently doing nothing —
+            // and that is also what clears the path a drill exit left behind.
+            const next = !antigravity
+            setAntigravityOn(next)
+            if (next) {
+              setGraphViewMode('data')
+              setClusterViewEnabled(true)
+              setClusterPath([])
+            }
           }}
           onShowClusters={() => {
             setGraphViewMode('data')
