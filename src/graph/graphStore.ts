@@ -1,19 +1,20 @@
 /**
  * GraphStore — the owned graph container (Project Sigma-Ectomy, Phase E2).
  *
- * Replaces `IcebugSigmaGraph` at the construction site (`buildSigmaGraphBundle`) so that sigma
- * can keep rendering from OUR container through the interim phases, while the app already reads
- * the post-ectomy surface that survives the fork's deletion.
+ * Replaced `IcebugSigmaGraph` at the construction site (`buildSigmaGraphBundle`) so that sigma
+ * could keep rendering from OUR container through the interim phases. Since E5 the owned
+ * `GraphRenderer` is its only consumer, and this is simply the app's graph container.
  *
  * WHAT IT DROPS, AND WHY.
  *   * Apache-Arrow tables. The fork builds two `tableFromArrays(...)` tables straight out of its
  *     constructor (`helium/icebug.ts:165-166, 277-299`) that NOTHING in sigma or the app reads.
  *     Pure per-swap waste; this container builds none.
- *   * Graph-event emission. sigma's constructor binds 10 graph events (`sigma.ts:639-648`) but the
+ *   * Graph-event emission. sigma's constructor bound 10 graph events (`sigma.ts:639-648`) but the
  *     app triggers none of them — every pixel change is driven by the app's own frame calling
- *     `renderer.refresh()` (see SigmaGraphView). `on` / `removeListener` are therefore inert no-op
- *     stubs, present only so sigma's type (and its `validateGraph`) accept this container. They
- *     are deleted in E5 when the owned renderer replaces sigma outright.
+ *     `renderer.render()` (see SigmaGraphView). `on` / `removeListener` are therefore inert no-op
+ *     stubs, and since E5 nothing observes them at all: the owned renderer subscribes to nothing.
+ *     They survive this phase only because the `SigmaGraph` type parity they exist for dies as one
+ *     piece with the fork itself, in E6 (with `extends EventEmitter` and the unused `attributes`).
  *
  * INVARIANTS.
  *   #1 Retention by reference: `nodeAttributes = nodes.map(n => n.attributes)`. `getNodeAttributes`
@@ -80,16 +81,17 @@ function readCSRValue(values: CSRArray, index: number): number {
 }
 
 /**
- * The graph container. Structurally implements the fork's `SigmaGraph<N, E, G>` interface
- * (`.deps/sigma.js/packages/sigma/src/graph.ts`) so `new Sigma(graph, container, {...})` and
- * `renderer.setGraph(graph)` still type-check while sigma renders from it.
+ * The graph container. Still structurally implements the fork's `SigmaGraph<N, E, G>` interface
+ * (`.deps/sigma.js/packages/sigma/src/graph.ts`) — the parity that let sigma render from it
+ * through E2–E4. Since E5 its only consumer is the owned `GraphRenderer`, whose `RendererGraph`
+ * needs a far smaller surface; the leftovers go with the fork in E6.
  */
 export class GraphStore<
   N extends Attributes = Attributes,
   E extends Attributes = Attributes,
   G extends Attributes = Attributes,
 > extends EventEmitter {
-  /** Deliberately unused until E5, present for full `SigmaGraph` parity. */
+  /** Unused; present for the `SigmaGraph` type parity that dies with the fork in E6. */
   attributes?: G
 
   readonly directed: boolean
@@ -288,9 +290,9 @@ export class GraphStore<
   }
 
   /**
-   * Inert emitter stub — see module doc. Sigma's `bindGraphHandlers` subscribes 10 graph events at
-   * construction (`sigma.ts:639-648`); the app triggers none, so it is a no-op that still satisfies
-   * sigma's `SigmaGraph` type and `validateGraph`. Deleted in E5.
+   * Inert emitter stub — see module doc. Sigma's `bindGraphHandlers` subscribed 10 graph events at
+   * construction (`sigma.ts:639-648`); the app triggered none, so it is a no-op that still
+   * satisfies sigma's `SigmaGraph` type and `validateGraph`. Deleted in E6 with that type.
    */
   override on(_eventName: string | symbol, _listener: (...args: unknown[]) => void): this {
     void _eventName
@@ -299,7 +301,7 @@ export class GraphStore<
   }
 
   /**
-   * Inert emitter stub (counterpart of `on`). Deleted in E5.
+   * Inert emitter stub (counterpart of `on`). Deleted in E6.
    */
   override removeListener(_eventName: string | symbol, _listener: (...args: unknown[]) => void): this {
     void _eventName

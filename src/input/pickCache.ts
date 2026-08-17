@@ -84,6 +84,21 @@ export class PickCache {
     this.gen += 1
   }
 
+  /**
+   * Drop the held answer outright — for the one event the generation clock cannot express: the
+   * DISPLAYED SURFACE being re-aimed at a different node set (SigmaGraphView.setFlexSurface). A
+   * generation bump means "the picture may have moved"; this means "the cached id may not even
+   * exist any more", and it is the only correct response to a surface swap.
+   *
+   * (Before E5 the component expressed this by nulling its `pickCacheRef` — which dropped the
+   * whole CACHE OBJECT, so the per-frame `bump()` stopped happening after the first graph swap
+   * and every later entry then read as permanently fresh. The instance now survives; only its
+   * answer is discarded.)
+   */
+  invalidate(): void {
+    this.cache = null
+  }
+
   nodeAt(x: number, y: number): string | null {
     return this.cachedPickAt(x, y).node
   }

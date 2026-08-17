@@ -88,6 +88,30 @@ describe('PickCache — the once-per-frame generation + freshness window', () =>
     expect(cache.nodeAt(proj(3, 1).px, proj(3, 1).py)).toBe('n3')
   })
 
+  it('invalidate() drops the held answer without touching the generation clock', () => {
+    // A surface re-aim (SigmaGraphView.setFlexSurface) can retire the very id the cache holds, so
+    // the answer must go even though the generation has not moved. The clock itself must NOT be
+    // disturbed: the frame owns it, one bump per tick.
+    let ids = ['n1', 'n2', 'n3']
+    const cache = new PickCache({
+      getSurface: () => ({ ids, attrsById: new Map(NODES.map((n) => [n.id, { x: n.attrs.x, y: n.attrs.y }])) }),
+      sizeOf: () => 1,
+      getFrame: simpleFrame,
+      getGraph: () => makeGraph(ids),
+      epsilon: 1,
+    })
+    cache.bump()
+    const { px, py } = proj(1, 1)
+    expect(cache.nodeAt(px, py)).toBe('n1')
+    // Without the invalidation the retired id would still be served: same generation, same pixel.
+    ids = ['n2', 'n3']
+    expect(cache.nodeAt(px, py)).toBe('n1')
+    cache.invalidate()
+    expect(cache.nodeAt(px, py)).toBeNull()
+    // And the clock is untouched — a fresh query still answers from the current generation.
+    expect(cache.nodeAt(proj(2, 1).px, proj(2, 1).py)).toBe('n2')
+  })
+
   it('edgeAt is distinct from nodeAt and resolves the named edge', () => {
     const cache = makeCache()
     cache.bump()

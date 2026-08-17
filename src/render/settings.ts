@@ -213,14 +213,16 @@ export const FIT_DURATION_MS = 400
 // ---------------------------------------------------------------------------------------------
 
 /**
- * The static portion of the `new Sigma(...)` settings object, frozen. Every value feeds from the
- * pins above; nothing in this object is a number/string the app has ever hardcoded that the Part
- * 2 table owns. The SigmaGraphView construction site spreads this and adds the parts that close
- * over React state (the reducers and draw callbacks) plus the two label colours (component
- * chrome, drawn at paint time — not feel pins).
+ * The static portion of the `new Sigma(...)` settings object, frozen.
  *
- * All keys here match the fork's DEFAULT_SETTINGS (settings.ts:95-167) exactly, so the object is
- * behaviour-neutral today; the point of owning them is that the seam is now THIS file.
+ * NO RUNTIME CONSUMERS AS OF E5 — the cutover replaced `new Sigma(...)` with `GraphRenderer`, and
+ * every pin this object aggregated is now read directly, by name, by the module that needs it
+ * (the captors, the display pipeline, the overlay, the renderer). It survives this phase as the
+ * documentary record of what the fork was configured with — several modules still cite it when
+ * explaining why a fork branch was dropped ("the app pins hideEdgesOnMove: false") — and as the
+ * subject of the settings tests. E6, which deletes the `.deps` fork itself, deletes this too.
+ *
+ * All keys here match the fork's DEFAULT_SETTINGS (settings.ts:95-167) exactly.
  */
 export const SIGMA_SETTINGS = Object.freeze({
   // Rendering geometry
