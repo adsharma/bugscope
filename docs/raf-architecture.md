@@ -174,9 +174,10 @@ retirement holds for the renderer's life; `kill()` stays safe (killProgram is nu
   minEdgeThickness 1.7)` (edge-clamped/vert.glsl.ts:41; settings.ts:134) — the fork's only slop
   is that floor.
 - **Hidden** items never hit (the programs zeroed their picking slots: rendering/node.ts:44-47,
-  edge.ts:54-56); sizes resolve through `effectiveNodeSize` — the nodeReducer's own extracted
-  authority (transition tween → band channel → plateau) — so mid-band and mid-drill sizes pick
-  exactly as drawn, and a hidden endpoint removes its edges.
+  edge.ts:54-56); sizes resolve through `styleResolver.sizeOf` — THE size authority, the size
+  half of the resolver that also styles every drawn node (`src/render/styleResolver.ts`, over
+  `effectiveNodeSize`: transition tween → band channel → plateau) — so mid-band and mid-drill
+  sizes pick exactly as drawn, and a hidden endpoint removes its edges.
 - **Precedence** node > edge > stage lives where the fork kept it: the dispatch layer asks for
   a node first (:517-527, :421-445); the patched methods stay synchronous and single-purpose.
 - **Tie-break**: last-drawn wins (the picking buffer's overdraw under ONE/ONE_MINUS_SRC_ALPHA

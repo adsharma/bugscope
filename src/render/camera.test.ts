@@ -215,3 +215,35 @@ describe('Camera.animate (the E3 patchedAnimate made the implementation)', () =>
     expect(raf.active()[0]).not.toBe(raf.active()[1])
   })
 })
+
+describe('Camera.kill (the E4s2 teardown seam)', () => {
+  it('cancels a live tween without sneaking a final setState through, and drops listeners', () => {
+    const { camera, raf, step } = makeCamera()
+    const updates: unknown[] = []
+    camera.on('updated', state => updates.push(state))
+    camera.animate({ ratio: 4 }, { duration: 400 }, () => {})
+    step(200)
+    const midRatio = camera.ratio
+    expect(camera.isAnimated()).toBe(true)
+    expect(raf.size).toBe(1)
+
+    camera.kill()
+
+    // `remove` settles the animation 'cancelled' WITHOUT a t===1 tick, so the camera stays where
+    // the interruption found it rather than snapping to the target.
+    expect(raf.size).toBe(0)
+    expect(camera.isAnimated()).toBe(false)
+    expect(camera.ratio).toBe(midRatio)
+
+    const before = updates.length
+    camera.setState({ ratio: 9 })
+    expect(updates).toHaveLength(before)
+  })
+
+  it('is safe with no tween in flight', () => {
+    const { camera, raf } = makeCamera()
+    camera.kill()
+    camera.kill()
+    expect(raf.size).toBe(0)
+  })
+})

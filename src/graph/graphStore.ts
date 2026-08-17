@@ -211,6 +211,20 @@ export class GraphStore<
     return this.nodeIndex.has(node)
   }
 
+  /**
+   * The node's position in NODE ORDER — the index every parallel per-node array in the render
+   * path is keyed by (the display cache's typed arrays, the disc instance slots, the CSR edge
+   * pass's source/target indices). `-1` for an unknown node.
+   *
+   * Added for the owned overlay (E4 s2): the hover pass and the edge-label selection know the
+   * hovered node by ID (the dispatcher's currency) but read it out of the display cache by INDEX.
+   * Exposing the map the store already keeps beats every consumer rebuilding its own.
+   */
+  nodeIndexOf(node: string): number {
+    const index = this.nodeIndex.get(node)
+    return index === undefined ? -1 : index
+  }
+
   hasEdge(edge: string): boolean {
     return this.edgeIndex.has(edge)
   }

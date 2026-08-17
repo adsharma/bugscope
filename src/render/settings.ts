@@ -103,6 +103,16 @@ export const EDGE_LABEL_WEIGHT = '600'
  *  every candidate the flex competition promotes is actually painted. */
 export const LABEL_RENDERED_SIZE_THRESHOLD = 0
 
+/** Horizontal off-screen slack, in CSS px, before a node's label is culled by the label pass.
+ *  A label sits to the RIGHT of its node and can be wide, so the fork's x margin is generous.
+ *  Fork: sigma.ts:51 `const X_LABEL_MARGIN = 150`. Pinned here per the plan's Part 5 risk note
+ *  ("pin X/Y_LABEL_MARGIN values during E4"). */
+export const X_LABEL_MARGIN = 150
+
+/** Vertical off-screen slack, in CSS px, before a node's label is culled. Fork: sigma.ts:52
+ *  `const Y_LABEL_MARGIN = 50`. */
+export const Y_LABEL_MARGIN = 50
+
 // ---------------------------------------------------------------------------------------------
 // Wheel zoom (Part 2 table)
 // ---------------------------------------------------------------------------------------------

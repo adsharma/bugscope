@@ -192,6 +192,25 @@ export class Camera extends EventEmitter {
     }, { duration: options.duration, easing: resolveCameraEasing(options.easing), id: this.tweenId })
   }
 
+  /**
+   * Release everything this camera holds on the outside world: its rAF registration and its
+   * listeners. The fork has no equivalent (its animate chain is a self-terminating rAF recursion
+   * it simply lets run out), but ours is a registration on the SHARED singleton store, so a
+   * killed renderer that left a tween live would keep ticking a dead camera every frame and keep
+   * the loop awake. `remove` settles the animation 'cancelled' WITHOUT a final t===1 tick
+   * (rafLoop.ts:248-252), so killing mid-tween does not sneak a last setState through.
+   *
+   * StrictMode discipline: the tween id is per-INSTANCE (`camtween-N`), so even without this a
+   * re-mounted camera could not collide with the dead one's registration — but the dead one would
+   * still be running. Called from GraphRenderer.kill().
+   */
+  kill(): void {
+    this.rafStore.remove(this.tweenId)
+    this.tweenLive = false
+    this.animationCallback = undefined
+    this.removeAllListeners()
+  }
+
   /** :fp camera.ts:311-321 — reset to the home state (0.5, 0.5, ratio 1, angle 0). */
   animatedReset(options?: Partial<CameraAnimateOptions>): Promise<void> {
     return this.animate({ x: 0.5, y: 0.5, ratio: 1, angle: 0 }, options) as Promise<void>

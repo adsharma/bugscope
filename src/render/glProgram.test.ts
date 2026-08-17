@@ -197,3 +197,56 @@ describe('CONSTANT attribute data (fork tables verbatim)', () => {
     expect(c[2]).toBeCloseTo((4 * Math.PI) / 3, 6)
   })
 })
+
+// ---------------------------------------------------------------------------------------------
+// unbind() — :fp program.ts:234-241 (unbindProgram) over :278-294 (unbindAttribute)
+// ---------------------------------------------------------------------------------------------
+
+describe('GlProgram.unbind (the shared-context discipline)', () => {
+  it('disables every attribute array and resets every INSTANCE divisor to 0', () => {
+    const rec = createRecordingGl()
+    const discs = new NodeDiscsProgram(rec.gl)
+    discs.ensure(1)
+    discs.count = 1
+    discs.processVisibleItem(0, { x: 0, y: 0, size: 1, color: '#000000' })
+    discs.render(params)
+
+    const enabled = rec.callsNamed('enableVertexAttribArray').map(c => c.args[0])
+    const divisorsOn = rec.callsNamed('vertexAttribDivisor').filter(c => c.args[1] === 1).map(c => c.args[0])
+    rec.calls.length = 0
+
+    discs.unbind()
+
+    // Every array the bind enabled comes back off, constant attributes included...
+    expect(rec.callsNamed('disableVertexAttribArray').map(c => c.args[0]).sort()).toEqual([...enabled].sort())
+    // ...and only the INSTANCE attributes (divisor 1) get their divisor zeroed (:fp program.ts:284-292).
+    expect(rec.callsNamed('vertexAttribDivisor').map(c => c.args)).toEqual(divisorsOn.map(loc => [loc, 0]))
+  })
+
+  it('unbinds the constant attributes BEFORE the instance ones (the fork order)', () => {
+    const rec = createRecordingGl()
+    const head = new ArrowHeadProgram(rec.gl)
+    rec.calls.length = 0
+    head.unbind()
+
+    const disables = rec.callsNamed('disableVertexAttribArray')
+    const firstDivisorReset = rec.calls.findIndex(c => c.name === 'vertexAttribDivisor')
+    const firstDisable = rec.calls.findIndex(c => c.name === 'disableVertexAttribArray')
+    // The constant attribute (a_barycentric) is disabled with no divisor call at all, so the very
+    // first recorded call is a disable, not a divisor reset.
+    expect(disables.length).toBeGreaterThan(0)
+    expect(firstDisable).toBeLessThan(firstDivisorReset)
+  })
+
+  it('routes divisor resets through ANGLE on a WebGL1 context', () => {
+    const rec = createRecordingGl({ webgl2: false })
+    const body = new EdgeBodyProgram(rec.gl)
+    rec.calls.length = 0
+    body.unbind()
+
+    expect(rec.callsNamed('vertexAttribDivisor')).toHaveLength(0)
+    const angle = rec.callsNamed('vertexAttribDivisorANGLE')
+    expect(angle.length).toBeGreaterThan(0)
+    expect(angle.every(c => c.args[1] === 0)).toBe(true)
+  })
+})

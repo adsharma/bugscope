@@ -289,6 +289,14 @@ describe('membership + endpoints', () => {
     expect(() => graph.getNodeAttributes('ghost')).toThrow(/not found/)
     expect(() => graph.setNodeAttribute('ghost', 'x', 0)).toThrow(/not found/)
   })
+
+  it('nodeIndexOf answers the NODE ORDER index the render path keys every array by', () => {
+    const graph = build()
+    // The same order forEachNode visits and the CSR edge pass indexes — which is what makes it
+    // the key into the display cache (E4s2's overlay hover/edge-label passes).
+    expect(graph.nodes().map(id => graph.nodeIndexOf(id))).toEqual([0, 1, 2, 3])
+    expect(graph.nodeIndexOf('ghost')).toBe(-1)
+  })
 })
 
 // ---------------------------------------------------------------------------

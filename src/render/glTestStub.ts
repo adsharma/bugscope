@@ -50,6 +50,17 @@ export function createRecordingGl(opts: { webgl2?: boolean; angleInstancedArrays
     UNSIGNED_BYTE: 0x1401,
     VERTEX_SHADER: 0x8b31,
     FRAGMENT_SHADER: 0x8b30,
+    // Context-level state the RENDERER (not a program) drives: COLOR_BUFFER_BIT 0x4000,
+    // BLEND 0x0BE2, ONE 1, ONE_MINUS_SRC_ALPHA 0x0303.
+    COLOR_BUFFER_BIT: 0x4000,
+    BLEND: 0x0be2,
+    ONE: 1,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+
+    viewport: record('viewport'),
+    clear: record('clear'),
+    enable: record('enable'),
+    blendFunc: record('blendFunc'),
 
     createShader: () => ({ type: 0 }),
     shaderSource: record('shaderSource'),

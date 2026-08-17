@@ -353,6 +353,40 @@ export abstract class GlProgram {
     }
   }
 
+  /**
+   * Release the vertex-attrib state this program's draw left enabled — the fork's `unbindProgram`
+   * (program.ts:234-241) over `unbindAttribute` (program.ts:278-294): every attribute array is
+   * DISABLED, and every instance attribute's divisor is reset to 0.
+   *
+   * WHY IT IS NOT OPTIONAL HERE (the fix-pass carryover): enabled attribute arrays and divisors
+   * are per-CONTEXT state keyed by attribute LOCATION, not per-program. The owned renderer runs
+   * TWO programs on the shared `edges` context — edgeBody (8 instance floats over 5 attributes)
+   * and arrowHead (6 over 4) — whose linked programs hand out overlapping location numbers. A
+   * location left enabled by the wider program, and not re-pointed by the narrower one, still
+   * feeds the draw from whatever buffer/offset/divisor it was last given: garbage vertices, or a
+   * GL error on a location whose buffer no longer covers the instance count. Unbinding after each
+   * draw is exactly the fork's answer, and the reason it has one.
+   *
+   * The renderer calls this after each `render(params)`. It is intentionally NOT folded into
+   * `render()` so the call sequence is observable (and asserted) at the renderer's level.
+   */
+  unbind(): void {
+    for (const attr of this.constantSpecs) this.unbindAttribute(attr, false)
+    for (const attr of this.attributeSpecs) this.unbindAttribute(attr, true)
+  }
+
+  /** :fp program.ts:278-294 — disable the array, then (instance attributes only) zero the divisor.
+   *  The order is the fork's. A location of -1 means the linker optimised the attribute away. */
+  private unbindAttribute(attr: GlAttributeSpec, unsetDivisor: boolean): void {
+    const location = this.attributeLocations[attr.name]
+    if (location === -1) return
+    this.gl.disableVertexAttribArray!(location)
+    if (unsetDivisor) {
+      if (isWebGL2(this.gl)) this.gl.vertexAttribDivisor!(location, 0)
+      else this.extension!.vertexAttribDivisorANGLE!(location, 0)
+    }
+  }
+
   /** A uniform is present only when the program resolved it (an unused uniform is skipped). */
   protected uniform(name: string): unknown {
     return this.uniformLocations[name]

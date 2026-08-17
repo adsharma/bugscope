@@ -285,6 +285,13 @@ export function viewportToFramedGraph(coordinates: Point, frame: ViewFrame, matr
  * framed pair (M_framed, getMatrixImpact(M_framed)) while writing every a_size/a_radius verbatim
  * (no span factor anywhere in the buffers). A bbox ease changes the matrix and correctionRatio
  * (cheap uniform updates) — never the buffers.
+ *
+ * WHY THE SIZES NEED NO SPAN FACTOR, in one sentence: folding N into the matrix divides the
+ * matrix by span, which multiplies `getMatrixImpact`'s correctionRatio by span, so a size written
+ * in world units picks up `impact_world = span × impact_framed` — and that span CANCELS the 1/span
+ * the matrix now carries, because the vertex shaders add the size offset in PRE-matrix space
+ * (`a_position + diffVector` is formed first and the sum is multiplied by `u_matrix` afterwards),
+ * so both the position and the offset ride the same 1/span.
  */
 export function worldMatrixFromFrame(frame: ViewFrame): Float32Array {
   const m = matrixFromCamera(frame.camera, frame.dimensions, graphDimensionsOf(frame.bbox), frame.padding)
