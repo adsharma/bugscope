@@ -86,6 +86,53 @@ The same steps should work unchanged: the package names match and the Arrow repo
   ```
 - Prebuilt liblbug and the `lbug` crate version in `src-tauri/Cargo.toml` must match; `npm run setup` re-downloads automatically when the pin changes.
 
+## Development: fixture mode and real data
+
+There are two ways to run the app, and they answer different questions.
+
+### Browser fixture mode — the database picker is the scale picker
+
+```bash
+npm run dev:frontend    # Vite only: no Rust, no Tauri, no database
+```
+
+Outside Tauri, `src/services/ipc.ts` routes every backend command to
+`src/services/devMockIpc.ts`, which answers all 11 of them from generated fixtures.
+The sidebar's database list is the **scale ladder** — switching databases is already
+a clean world-swap, so switching rungs needs no extra UI:
+
+| Database | Nodes | Edges (approx) | What it is for |
+| --- | --- | --- | --- |
+| Fixture — Small (25) | 25 | 27 | The hand-written fixture the characterization tests use. Every node is known by name. |
+| Fixture — Medium (500) | 500 (+1 expander) | ~1.2k | Browsable synthetic graph. The one rung that still exercises the expander/paging path. |
+| Fixture — Large (5k) | 5,000 | ~14k | Scrub feel, kernel settle, label competition with real pressure. |
+| Fixture — Massive (50k) | 50,000 | ~148k | The stress rung. Built lazily on first selection (~170ms, ~26MB heap) and memoized for the session. |
+
+The three synthetic rungs come from `src/fixtures/syntheticGraphs.ts`: a deterministic
+hierarchical planted-partition generator (two cluster levels, preferential attachment
+inside communities so degree has a real tail, a six-word relation vocabulary so
+aggregate edge labels collapse the way they do on real data). It is seeded with the
+vendored PCG — same rung, same graph, every session. Large and massive carry **no**
+expander nodes, so `expand_node` is unreachable from the UI there.
+
+LLM cluster naming returns `[]` in fixture mode, and the file-picker commands reject
+with a pointer back to the desktop app.
+
+### Real data — the Tauri path
+
+```bash
+npm run dev             # cargo tauri dev --features=icebug-analytics
+```
+
+Then attach a database with the sidebar's file picker (or pass one at startup with
+`cargo tauri dev -- -- /path/to/database.lbdb`). This is the only path that runs real
+LadybugDB queries and real Leiden clustering — clustering happens Rust-side, so the
+frontend receives `clusterLevels` already computed.
+
+Locally, the known scale test sets live in `~/Dev/wikidata-scale-test/`:
+`page_rank.lbdb` (~514MB) is the lighter real option, and `wikidata.lbdb` (~21GB) is
+the full monty. Nothing in `src/` knows those paths — open them through the picker.
+
 ## Usage
 
 1. Select a database from the sidebar on the left
