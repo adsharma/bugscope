@@ -29,6 +29,7 @@ import {
   buildSchemaFixture,
 } from '../fixtures/graphFixtures.ts'
 import { buildSyntheticGraphFixture } from '../fixtures/syntheticGraphs.ts'
+import { buildCourtListenerFixture } from '../fixtures/courtListenerCitations.ts'
 
 /** Commands this fixture backend can answer, in the order lib.rs registers them. */
 const SUPPORTED_COMMANDS = [
@@ -52,6 +53,9 @@ export const FIXTURE_DATABASES: Database[] = [
   { id: 2, name: 'Fixture — Large (5k)', path: '/fixtures/fixture-large.lbug', relativePath: 'fixtures/fixture-large.lbug' },
   { id: 3, name: 'Fixture — Thicc (15k)', path: '/fixtures/fixture-thicc.lbug', relativePath: 'fixtures/fixture-thicc.lbug' },
   { id: 4, name: 'Fixture — Massive (50k)', path: '/fixtures/fixture-massive.lbug', relativePath: 'fixtures/fixture-massive.lbug' },
+  // The one REAL database on the ladder: the CourtListener citation core (see
+  // src/fixtures/courtListenerCitations.ts for provenance).
+  { id: 5, name: 'CourtListener — Citation core (3k)', path: '/fixtures/courtlistener-citations.lbug', relativePath: 'fixtures/courtlistener-citations.lbug' },
 ]
 
 const SEARCH_RESULT_LIMIT = 25
@@ -71,6 +75,7 @@ function buildGraphFor(databaseId: number): GraphData {
     case 2: return buildSyntheticGraphFixture('large')
     case 3: return buildSyntheticGraphFixture('thicc')
     case 4: return buildSyntheticGraphFixture('massive')
+    case 5: return buildCourtListenerFixture()
     default: return buildClusteredGraphFixture()
   }
 }

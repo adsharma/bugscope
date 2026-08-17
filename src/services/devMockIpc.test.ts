@@ -17,15 +17,16 @@ const MEDIUM = 1
 const THICC = 3
 
 describe('fixture mode — the database ladder', () => {
-  it('serves five databases, ids 0-4, in scale order, starting on the small rung', async () => {
+  it('serves six databases, ids 0-5, in scale order, starting on the small rung', async () => {
     const databases = await mockInvoke<Database[]>('get_databases')
-    expect(databases.map(database => database.id)).toEqual([0, 1, 2, 3, 4])
+    expect(databases.map(database => database.id)).toEqual([0, 1, 2, 3, 4, 5])
     expect(databases.map(database => database.name)).toEqual([
       'Fixture — Small (25)',
       'Fixture — Medium (500)',
       'Fixture — Large (5k)',
       'Fixture — Thicc (15k)',
       'Fixture — Massive (50k)',
+      'CourtListener — Citation core (3k)',
     ])
     expect(await mockInvoke<number>('get_initial_database_id')).toBe(0)
   })
@@ -199,9 +200,10 @@ describe('fixture mode — the rest of the bridge', () => {
 
 describe('fixture mode — the ladder is what the picker offers', () => {
   it('names every rung with its node count', () => {
-    expect(FIXTURE_DATABASES).toHaveLength(5)
+    expect(FIXTURE_DATABASES).toHaveLength(6)
     FIXTURE_DATABASES.forEach(database => {
-      expect(database.name).toMatch(/^Fixture — .+ \(\d+k?\)$/)
+      // Synthetic rungs say "Fixture"; the one real database names its source instead.
+      expect(database.name).toMatch(/^(Fixture|CourtListener) — .+ \(\d+k?\)$/)
       expect(database.relativePath.endsWith('.lbug')).toBe(true)
     })
     // Ids are positional and unique — the picker's rows can never collide.
