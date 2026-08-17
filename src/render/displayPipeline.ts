@@ -18,8 +18,21 @@
 //     getMatrixImpact, sizeRatio = 1/scaleSize() = sqrt(ratio) (sigma.ts:1582 + :2428-2434 with
 //     this app's "screen" itemSizesReference).
 //
-// ZERO ALLOC PER FRAME: the display cache and the pipeline scratch struct are grow-only and
+// ZERO ALLOC PER FRAME: the display cache and the pipeline scratch structs are grow-only and
 // reused; the only per-frame allocations are the grow steps themselves when the graph grows.
+//
+// THE ALLOCATION HUNT (the hot-path diet, T4). "Zero alloc per frame" was true of the ARRAYS and
+// false of everything else: `fillFrame` built a fresh object literal for the resolver's input, one
+// for the disc's fill data, and — worse — one per edge ENDPOINT plus one per edge program's fill
+// data. At the "thicc" fixture (15k nodes, 43k edges) that is
+//
+//     2 x 15,000  +  4 x 43,000  =  202,000 short-lived objects PER FRAME,
+//
+// which is the Minor GC the flame chart shows inside the frame. Every one of them is now a
+// long-lived scratch record on the pipeline instance, rewritten in place. Nothing about what gets
+// written changed; the objects just stopped being new each time. (`processVisibleItem` reads its
+// argument and returns — none of the three programs retains it — which is what makes the scratch
+// safe and is stated in each program's own contract.)
 //
 // FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
 // https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
@@ -40,7 +53,7 @@ import type { RenderParams } from './glProgram.ts'
 import type { NodeDiscsProgram } from './programs/discs.ts'
 import type { EdgeBodyProgram } from './programs/edgeBody.ts'
 import type { ArrowHeadProgram } from './programs/arrowHead.ts'
-import type { StyleResolver, ResolvedNodeDisplay } from './styleResolver.ts'
+import type { StyleResolver, ResolvedNodeDisplay, StyleResolverInput } from './styleResolver.ts'
 
 /** The owned getRenderParams equivalent (sigma.ts:1573-1588 + the world matrix from viewTransform).
  *  `pixelRatio` is the current devicePixelRatio (the renderer's resize port). */
@@ -138,6 +151,15 @@ export class DisplayPipeline {
   edgeCount = 0
   /** The shared scratch record `resolveInto` writes — one per frame, reused across all nodes. */
   private readonly scratch: ResolvedNodeDisplay = {} as ResolvedNodeDisplay
+  /** The resolver's INPUT, likewise reused (it was a fresh literal per node per frame). */
+  private readonly inputScratch: StyleResolverInput = { id: '', x: 0, y: 0, nodeType: '' }
+  /** The disc program's fill record. */
+  private readonly discScratch = { x: 0, y: 0, size: 0, color: '' }
+  /** The two edge endpoints and the edge's own fill record — 4 literals per edge, now 3 objects
+   *  for the whole application's lifetime. */
+  private readonly sourceScratch = { x: 0, y: 0, size: 0 }
+  private readonly targetScratch = { x: 0, y: 0, size: 0 }
+  private readonly edgeScratch = { color: '', size: 0 }
 
   fillFrame({ graph, style, discs, body, head }: FillFrameSources): void {
     const n = graph.order
@@ -151,10 +173,16 @@ export class DisplayPipeline {
 
     // ---- NODE PASS (one StyleResolver pass, cached + written to the disc array) ----
     const cache = this.nodeCache
+    const input = this.inputScratch
+    const fill = this.discScratch
     let ni = 0
     graph.forEachNode(id => {
       const attrs = graph.getNodeAttributes(id)
-      const r = style.resolveInto({ id, x: attrs.x, y: attrs.y, nodeType: attrs.nodeType }, this.scratch)
+      input.id = id
+      input.x = attrs.x
+      input.y = attrs.y
+      input.nodeType = attrs.nodeType
+      const r = style.resolveInto(input, this.scratch)
       const hidden = r.hidden
       cache.positions[2 * ni] = r.x
       cache.positions[2 * ni + 1] = r.y
@@ -167,32 +195,38 @@ export class DisplayPipeline {
       cache.hiddenFlags[ni] = hidden ? 1 : 0
       cache.forceLabels[ni] = r.forceLabel ? 1 : 0
       cache.newlyExpanded[ni] = r.isNewlyExpanded ? 1 : 0
-      if (hidden) discs.zero(ni)
-      else discs.processVisibleItem(ni, { x: r.x, y: r.y, size: r.size, color: r.color })
+      if (hidden) {
+        discs.zero(ni)
+      } else {
+        fill.x = r.x
+        fill.y = r.y
+        fill.size = r.size
+        fill.color = r.color
+        discs.processVisibleItem(ni, fill)
+      }
       ni += 1
     })
 
     // ---- EDGE PASS (one CSR pass filling BOTH edge programs) ----
+    const source = this.sourceScratch
+    const target = this.targetScratch
+    const edgeFill = this.edgeScratch
     graph.forEachCsrEdge((position, sourceIndex, targetIndex, _key, attrs) => {
-      const color = typeof attrs.color === 'string' ? attrs.color : EDGE_DEFAULT_COLOR
-      const size = typeof attrs.size === 'number' && attrs.size > 0 ? attrs.size : EDGE_DEFAULT_SIZE
       if (cache.hiddenFlags[sourceIndex] === 1 || cache.hiddenFlags[targetIndex] === 1) {
         body.zero(position)
         head.zero(position)
         return
       }
-      const source = {
-        x: cache.positions[2 * sourceIndex],
-        y: cache.positions[2 * sourceIndex + 1],
-        size: cache.sizes[sourceIndex],
-      }
-      const target = {
-        x: cache.positions[2 * targetIndex],
-        y: cache.positions[2 * targetIndex + 1],
-        size: cache.sizes[targetIndex],
-      }
-      body.processVisibleItem(position, source, target, { color, size })
-      head.processVisibleItem(position, source, target, { color, size })
+      edgeFill.color = typeof attrs.color === 'string' ? attrs.color : EDGE_DEFAULT_COLOR
+      edgeFill.size = typeof attrs.size === 'number' && attrs.size > 0 ? attrs.size : EDGE_DEFAULT_SIZE
+      source.x = cache.positions[2 * sourceIndex]
+      source.y = cache.positions[2 * sourceIndex + 1]
+      source.size = cache.sizes[sourceIndex]
+      target.x = cache.positions[2 * targetIndex]
+      target.y = cache.positions[2 * targetIndex + 1]
+      target.size = cache.sizes[targetIndex]
+      body.processVisibleItem(position, source, target, edgeFill)
+      head.processVisibleItem(position, source, target, edgeFill)
     })
 
     discs.count = n

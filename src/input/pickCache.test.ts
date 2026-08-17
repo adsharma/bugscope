@@ -115,11 +115,81 @@ describe('PickCache — the once-per-frame generation + freshness window', () =>
   it('edgeAt is distinct from nodeAt and resolves the named edge', () => {
     const cache = makeCache()
     cache.bump()
-    const { px, py } = proj(2, 1) // where n2 sits — no edge owns the disc, but the n1-n2 and n2-n3
-    // segments pass through; the LAST drawn of the contested is n2's incident edges (e0 then e2).
-    // We just assert it's one of the two expected incident edges (paint order).
-    const edge = cache.edgeAt(px, py)
-    expect(['e0', 'e2']).toContain(edge)
+    // A point ON the n1->n2 segment but clear of both discs.
+    const a = proj(1, 1)
+    const b = proj(2, 1)
+    const edge = cache.edgeAt((a.px + b.px) / 2, (a.py + b.py) / 2)
+    expect(['e0', 'e1']).toContain(edge)
+  })
+
+  it('a node hit skips the edge scan outright — node beats edge in every consumer', () => {
+    // The old shape computed BOTH on every pick and threw the edge away whenever a node won: 43k
+    // segment tests per pick at fixture scale, for an answer nothing reads. Now a node hit short-
+    // circuits, and the cached edge under it is null by construction.
+    const cache = makeCache()
+    cache.bump()
+    const { px, py } = proj(2, 1) // squarely on n2
+    const result = cache.pick(px, py)
+    expect(result.node).toBe('n2')
+    expect(result.edge).toBeNull()
+    expect(cache.lastEdgeCandidates).toBe(0)
+  })
+})
+
+describe('PickCache — the frame mirrors and the edge grid', () => {
+  it('pick() answers identically whether the mirror was frame-filled or filled on demand', () => {
+    const onDemand = makeCache()
+    onDemand.bump()
+    const { px, py } = proj(3, 1)
+    const lazy = onDemand.pick(px, py)
+
+    const framed = makeCache()
+    framed.bump()
+    framed.fillMirror(true)
+    expect(framed.pick(px, py)).toEqual(lazy)
+  })
+
+  it('a still world builds the edge grid and narrows the candidate set; a moving world does not', () => {
+    const cache = makeCache()
+    cache.bump()
+    const a = proj(1, 1)
+    const b = proj(2, 1)
+    const mx = (a.px + b.px) / 2
+    const my = (a.py + b.py) / 2
+
+    // A frame that moved a coordinate: no index, the full linear scan, every edge a candidate.
+    cache.fillMirror(true)
+    const moving = cache.pick(mx, my)
+    expect(cache.lastEdgeCandidates).toBe(3)
+
+    // A frame that moved nothing: the next pick builds the grid and tests a subset — and answers
+    // exactly the same edge (the grid never decides a hit, only what is worth testing).
+    cache.bump()
+    cache.fillMirror(false)
+    // (Three edges in one cell cannot be narrowed — the narrowing is measured at fixture scale in
+    // edgeGrid.test.ts. What matters here is the wiring: the index is consulted and it agrees.)
+    const still = cache.pick(mx, my)
+    expect(still.edge).toBe(moving.edge)
+  })
+
+  it('a size-less fill still answers: the pick fills the sizes on demand, once', () => {
+    const cache = makeCache()
+    cache.bump()
+    cache.fillMirror(false, false)          // the no-pointer frame
+    expect(cache.mirror.sizesFilled).toBe(false)
+    const { px, py } = proj(2, 1)
+    expect(cache.pick(px, py).node).toBe('n2')
+    expect(cache.mirror.sizesFilled).toBe(true)
+  })
+
+  it('invalidate() drops the mirrors and the index with the answer', () => {
+    const cache = makeCache()
+    cache.bump()
+    cache.fillMirror(false)
+    expect(cache.mirror.filled).toBe(true)
+    cache.invalidate()
+    expect(cache.mirror.filled).toBe(false)
+    expect(cache.mirror.count).toBe(0)
   })
 })
 

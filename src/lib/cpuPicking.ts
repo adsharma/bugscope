@@ -55,10 +55,18 @@
 // uniform scale k, a translation, and ySign folding sigma's y flip: sx = x·k + tx,
 // sy = y·ySign·k + ty.
 //
-// ZERO ALLOCATIONS PER QUERY, by construction: both functions read pre-built arrays and
-// closures, allocate nothing, and return a string already interned in the inputs (or null).
-// Callers keep `positions`, `ids`, `edges` and the `sizeOf` closures across queries and refill
-// in place.
+// ZERO ALLOCATIONS PER QUERY, by construction: both functions read pre-built arrays, allocate
+// nothing, and return a string already interned in the inputs (or null). Callers keep
+// `positions`, `sizes`, `ids` and `edges` across queries and refill in place.
+//
+// SIZES ARE AN ARRAY, NOT A CALLBACK (the hot-path diet, T2). Both scans used to take a
+// `sizeOf(id) => number` closure and call it once per node (and TWICE per edge). At 15k nodes /
+// 43k edges that is ~100k calls per pick down a five-frame stack — pickSizeOf -> sizeOf ->
+// effectiveNodeSize -> getNodeSize -> the App closure — for a value the render frame had already
+// resolved for every node moments earlier. The callers now mirror that resolution into a dense
+// `Float32Array` once per frame (src/input/pickMirror.ts) and hand it over; the scans index it.
+// The hidden convention is unchanged and now falls straight out of the array: `<= 0` means hidden,
+// which is exactly what the mirror writes for a node the resolver drew hidden.
 //
 // FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
 // https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
@@ -86,12 +94,16 @@ export interface PickNodeArgs {
   positions: Float32Array
   /** Node ids, same order as `positions`. */
   ids: readonly string[]
-  /** Effective DRAWN size (reducer semantics). `<= 0` means hidden: never hit. */
-  sizeOf: (id: string) => number
+  /** Effective DRAWN size per index, same order as `ids`. `<= 0` means hidden: never hit. */
+  sizes: ArrayLike<number>
   /** World -> viewport affine, labelFlex convention. */
   affine: ViewportAffine
   /** Camera ratio; drawn radius px = size / sqrt(ratio). */
   ratio: number
+  /** How many leading entries of `ids`/`positions`/`sizes` are live. Default `ids.length` — the
+   *  mirrors are GROW-ONLY, so a shrunk surface leaves stale tail entries that must not be
+   *  scanned. */
+  count?: number
 }
 
 /**
@@ -99,13 +111,14 @@ export interface PickNodeArgs {
  * excluded, last hit in paint order wins. Null when the position misses every disc.
  */
 export function pickNodeAt(args: PickNodeArgs): string | null {
-  const { px, py, positions, ids, sizeOf, affine, ratio } = args
+  const { px, py, positions, ids, sizes, affine, ratio } = args
+  const n = args.count ?? ids.length
   const sizeRatio = sizeRatioOf(ratio)
   const { k, tx, ty, ySign } = affine
   const ky = k * ySign
   let hit: string | null = null
-  for (let i = 0; i < ids.length; i++) {
-    const size = sizeOf(ids[i])
+  for (let i = 0; i < n; i++) {
+    const size = sizes[i]
     if (size <= 0) continue
     const radius = size / sizeRatio
     const dx = positions[2 * i] * k + tx - px
@@ -132,16 +145,22 @@ export interface PickEdgeArgs {
   py: number
   /** The same node position array `pickNodeAt` reads. */
   positions: Float32Array
-  /** Node ids, same order as `positions` (endpoint hidden test runs through these). */
-  ids: readonly string[]
   /** Edges in PAINT order (the graph's CSR edge order). */
   edges: readonly PickEdgeSpec[]
-  /** Effective drawn node size; an endpoint at `<= 0` (hidden) removes the edge from picking. */
-  sizeOf: (id: string) => number
+  /** Effective drawn node size per NODE index; an endpoint at `<= 0` (hidden) removes the edge. */
+  sizes: ArrayLike<number>
   affine: ViewportAffine
   ratio: number
   /** Override the fork's minEdgeThickness floor (default MIN_EDGE_THICKNESS). */
   minThickness?: number
+  /**
+   * OPTIONAL CANDIDATE SET: indices into `edges` to test, instead of all of them (the spatial
+   * grid's output — src/lib/edgeGrid.ts). Order is irrelevant: the winner is chosen by the
+   * LARGEST edge index among the hits, which IS "last in paint order wins" however the candidates
+   * arrive. Only the first `candidateCount` entries are read.
+   */
+  candidates?: ArrayLike<number>
+  candidateCount?: number
 }
 
 /**
@@ -152,15 +171,20 @@ export interface PickEdgeArgs {
  * that shape. Null when the position misses every edge.
  */
 export function pickEdgeAt(args: PickEdgeArgs): string | null {
-  const { px, py, positions, ids, edges, sizeOf, affine, ratio } = args
+  const { px, py, positions, edges, sizes, affine, ratio, candidates } = args
   const minThickness = args.minThickness ?? MIN_EDGE_THICKNESS
   const sizeRatio = sizeRatioOf(ratio)
   const { k, tx, ty, ySign } = affine
   const ky = k * ySign
+  const n = candidates ? (args.candidateCount ?? candidates.length) : edges.length
   let hit: string | null = null
-  for (let i = 0; i < edges.length; i++) {
+  let hitIndex = -1
+  for (let c = 0; c < n; c++) {
+    const i = candidates ? candidates[c] : c
     const edge = edges[i]
-    if (sizeOf(ids[edge.source]) <= 0 || sizeOf(ids[edge.target]) <= 0) continue
+    if (!edge) continue
+    if (i < hitIndex) continue // already beaten in paint order — skip the maths outright
+    if (sizes[edge.source] <= 0 || sizes[edge.target] <= 0) continue
     const halfWidth = Math.max(edge.size / sizeRatio, minThickness)
     const x1 = positions[2 * edge.source] * k + tx
     const y1 = positions[2 * edge.source + 1] * ky + ty
@@ -179,7 +203,10 @@ export function pickEdgeAt(args: PickEdgeArgs): string | null {
     }
     const dx = x1 + t * ex - px
     const dy = y1 + t * ey - py
-    if (dx * dx + dy * dy <= halfWidth * halfWidth) hit = edge.key
+    if (dx * dx + dy * dy <= halfWidth * halfWidth) {
+      hit = edge.key
+      hitIndex = i
+    }
   }
   return hit
 }

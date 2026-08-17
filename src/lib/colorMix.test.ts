@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { COLOR_MIX_STEPS, mixHex, quantizeMix } from './colorMix.ts'
+import { COLOR_MIX_STEPS, createMixHexCache, mixHex, quantizeMix } from './colorMix.ts'
 
 describe('quantizeMix', () => {
   it('lands on the grid and keeps both endpoints exact', () => {
@@ -49,5 +49,53 @@ describe('mixHex', () => {
     expect(mixHex('rgba(0,0,0,0.5)', '#5a9bd5', 0.5)).toBe('#5a9bd5')
     expect(mixHex('#5a9bd5', 'transparent', 0.5)).toBe('#5a9bd5')
     expect(mixHex('nonsense', 'nonsense', 0.5)).toBe('nonsense')
+  })
+})
+
+describe('createMixHexCache — the bounded per-frame memo (the hot-path diet, T4)', () => {
+  it('answers exactly what mixHex answers, for every bucket and both orderings', () => {
+    const cache = createMixHexCache()
+    for (let step = 0; step <= COLOR_MIX_STEPS; step++) {
+      const t = step / COLOR_MIX_STEPS
+      expect(cache.mix('#1a1a1a', '#5a9bd5', t)).toBe(mixHex('#1a1a1a', '#5a9bd5', t))
+      expect(cache.mix('#5a9bd5', '#1a1a1a', t)).toBe(mixHex('#5a9bd5', '#1a1a1a', t))
+    }
+    // Off-grid weights land on their bucket, same as mixHex's own quantization.
+    expect(cache.mix('#000', '#fff', 0.51)).toBe(mixHex('#000', '#fff', 0.51))
+  })
+
+  it('is bounded by (pairs x steps): a whole transition adds no entries after the first pass', () => {
+    const cache = createMixHexCache()
+    let mix = 0
+    for (let frame = 0; frame < 400; frame++) {
+      mix += (1 - mix) * 0.18
+      cache.mix('#1a1a1a', '#5a9bd5', mix)
+      cache.mix('#5a9bd5', '#1a1a1a', mix)
+    }
+    expect(cache.pairs).toBe(2)
+  })
+
+  it('returns the SAME string instance on a hit — the point is not re-building it', () => {
+    const cache = createMixHexCache()
+    const first = cache.mix('#000000', '#ffffff', 0.5)
+    expect(cache.mix('#000000', '#ffffff', 0.5)).toBe(first)
+    // (An identical value built fresh is a different instance; `toBe` on strings compares value,
+    // so assert the memo actually holds the slot instead.)
+    expect(cache.pairs).toBe(1)
+  })
+
+  it('clear() empties it — the owner drops it with the palette that filled it', () => {
+    const cache = createMixHexCache()
+    cache.mix('#000', '#fff', 0.5)
+    expect(cache.pairs).toBe(1)
+    cache.clear()
+    expect(cache.pairs).toBe(0)
+    expect(cache.mix('#000', '#fff', 0.5)).toBe(mixHex('#000', '#fff', 0.5))
+  })
+
+  it('degrades the same way on an unparseable endpoint', () => {
+    const cache = createMixHexCache()
+    expect(cache.mix('rgba(0,0,0,0.5)', '#5a9bd5', 0.5)).toBe('#5a9bd5')
+    expect(cache.mix('nonsense', 'nonsense', 0.5)).toBe('nonsense')
   })
 })

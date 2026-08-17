@@ -45,6 +45,7 @@ import {
   pressUp,
 } from '../lib/dragState.ts'
 import type { DragState } from '../lib/dragState.ts'
+import { createMixHexCache } from '../lib/colorMix.ts'
 import {
   TRANSITION_HIDE_BELOW,
   applyColorFrame,
@@ -70,6 +71,7 @@ import type { TweenTarget } from '../lib/sage/field/lod/keyedTween.ts'
 import type { ForceParams } from '../lib/sage/force/core/types.ts'
 import { viewportAffine } from '../render/viewTransform.ts'
 import { createStyleResolver } from '../render/styleResolver.ts'
+import type { StyleResolver } from '../render/styleResolver.ts'
 import { GraphRenderer } from '../render/renderer.ts'
 import { FIT_DURATION_MS, STAGE_PADDING } from '../render/settings.ts'
 import { MouseCaptor } from '../input/mouseCaptor.ts'
@@ -77,7 +79,7 @@ import type { CaptorPort } from '../input/mouseCaptor.ts'
 import { TouchCaptor } from '../input/touchCaptor.ts'
 import { InteractionDispatcher } from '../input/interactionDispatcher.ts'
 import { PickCache } from '../input/pickCache.ts'
-import type { ContainerLike, MouseCoordsLike } from '../input/captorUtils.ts'
+import type { ContainerLike } from '../input/captorUtils.ts'
 
 // What lives in the graph itself: structure and position. Node styling is resolved per frame by
 // the StyleResolver (src/render/styleResolver.ts) instead, so label/color/size/highlight changes
@@ -453,24 +455,24 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
   // pointer?" by reading one pixel back from a GPU picking framebuffer on EVERY wheel tick and
   // EVERY mousemove — a synchronous readPixels, i.e. a full pipeline stall (measured 1.05ms of
   // visible flame-chart time, understating the stall). Replaced by CPU hit-testing
-  // (lib/cpuPicking.ts) over the same data the renderer draws from, answered through a
-  // once-per-frame cache:
-  //   - pointerRef: the latest captor pointer position, an O(1) write per mousemove.
-  //   - pickCacheRef: the PickCache (src/input/pickCache.ts) — one held answer for one position,
+  // (lib/cpuPicking.ts) over the same data the renderer draws from, answered ONCE PER FRAME:
+  //   - the pointer lives on the DISPATCHER (src/input/interactionDispatcher.ts): its `handleMove`
+  //     records two numbers and wakes the loop when they changed, and resolves nothing.
+  //   - pickCacheRef: the PickCache (src/input/pickCache.ts) — the dense mirrors the scans read,
+  //     the per-picture edge list and its spatial index, and one held answer for one position,
   //     stamped with the frame generation it was computed under. Fresh = this generation or the
-  //     previous one (the codebase-wide ≤1-frame record-and-wake contract); a query off-position
-  //     or stale recomputes on demand (a linear CPU scan, microseconds) and re-fills the cache.
-  //     Its generation is bumped once at the top of every frame(). While parked it is frozen —
-  //     which keeps the cache valid indefinitely, exactly as long as the picture cannot change.
-  //   - pickPostedRef: the one-pending guard for the `raf.before` precompute hook. The hook
-  //     NEVER re-posts itself — posts come only from the pointer-move handler (while the loop
-  //     runs) and from the frame's camera-reading branch — so a stationary pointer can never
-  //     hold the loop awake.
-  const pointerRef = useRef<Point | null>(null)
+  //     previous one (the codebase-wide ≤1-frame record-and-wake contract); the SYNCHRONOUS
+  //     press/click path serves from it and computes on miss. Its generation is bumped once at the
+  //     top of every frame(). While parked it is frozen — which keeps the cache valid
+  //     indefinitely, exactly as long as the picture cannot change.
+  //   - THE FRAME takes the one pick (step 0.5) and hands it to the dispatcher's hover machine;
+  //     the `raf.before` precompute hook and its one-pending guard are gone with it.
   const pickCacheRef = useRef<PickCache | null>(null)
-  const pickPostedRef = useRef(false)
-  // The construction effect's poster (a closure over the renderer); the frame reaches it here.
-  const postPickBeforeRef = useRef<(() => void) | null>(null)
+  const dispatcherRef = useRef<InteractionDispatcher | null>(null)
+  // THE ONE STYLING AUTHORITY, reachable from the style effect: its static per-node memo (display
+  // name + base colour) is keyed on GraphNode identity, which cannot see the styling FUNCTIONS
+  // changing their minds about an unchanged node. The style effect drops the memo for exactly that.
+  const styleResolverRef = useRef<StyleResolver | null>(null)
 
   // THE one rAF slot this view owns. rafLoop keys callbacks by id and REPLACES on re-add, so
   // registering repeatedly is idempotent and a settled view costs nothing (the loop cancels its
@@ -501,6 +503,14 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
   const seedPlanRef = useRef<SeedPlan | null>(null)
 
   // Lazily constructed so a render never allocates one it throws away.
+  // THE BOUNDED COLOUR MEMO (lib/colorMix.ts createMixHexCache). Every per-frame colour pass — the
+  // transition's edge and node fades, the band's edge fade and its children's parent->own fade —
+  // used to re-parse two hex strings and build a third for EVERY faded item on every frame the
+  // quantized bucket moved: up to 43k string builds in one frame at the "thicc" fixture, and a
+  // burst of them the moment a bucket changed. The quantization already caps the answer set at
+  // (palette pairs x 17), so this holds them. Cleared on a graph swap, where the palette can
+  // change under it; bounded even if it never were.
+  const mixCacheRef = useRef(createMixHexCache())
   const tweenLayerRef = useRef<KeyedTweenLayer | null>(null)
   const getTweenLayer = useCallback(() => {
     if (!tweenLayerRef.current) tweenLayerRef.current = new KeyedTweenLayer()
@@ -666,6 +676,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       basisMul: band.basisMul,
       surfaceIndexOf: band.surfaceIndexOf,
       lastColorQ: band.lastColorQ,
+      mixCache: mixCacheRef.current,
     })
     applyBandEdgeFrame(
       band.edgeAttrs,
@@ -674,6 +685,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       band.edgeBaseLabels,
       stageColor(latestPropsRef.current.darkMode),
       band.p,
+      mixCacheRef.current,
     )
   }, [])
 
@@ -739,7 +751,13 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     })
     if (!affine) return false
 
-    fillFlexPositions(surface.ids, surface.attrsById, affine.ySign, surface.pos)
+    // The screen-convention position array. Normally a straight copy out of the pick mirror the
+    // frame filled at step 3.5 (`[x, y * ySign]`, no Map lookup per node); `fillFlexPositions` is
+    // the fallback for the calls that happen OUTSIDE a frame — the seed effect and the style
+    // effect both run this pass before any tick has filled a mirror for the new surface.
+    if (!pickCacheRef.current?.mirror.writeFlexPositions(surface, affine.ySign, surface.pos)) {
+      fillFlexPositions(surface.ids, surface.attrsById, affine.ySign, surface.pos)
+    }
     const flex = getFlexSet()
     flex.step({
       pos: surface.pos,
@@ -857,8 +875,9 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       transition.edgeBaseColors,
       stageColor(latest.darkMode),
       transition.mix,
+      mixCacheRef.current,
     )
-    applyColorFrame(transition.colorFades, transition.colorById, transition.mix)
+    applyColorFrame(transition.colorFades, transition.colorById, transition.mix, mixCacheRef.current)
     transition.frames += 1
     if (isTransitionDone(result, transition.frames)) {
       finishTransition()
@@ -870,9 +889,11 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
   // THE FRAME — the app's single per-frame work site. SHAPE IS LOAD-BEARING:
   //
   //   0. bump the picking generation  (any pick cached two frames back is stale)
+  //   0.5 THE PICK + the hover machine  (one computePickAt at the latest pointer, per frame)
   //   1. consume inboxes  (camera -> band targetP + the zoom publisher; drag -> mapping + pin)
   //   2. layout.tick()
   //   3. positions -> attrs  (writePositions | applyBandFrame + applyBandEdgeFrame)
+  //   3.5 fill the PICK MIRRORS  (dense world positions + resolved sizes, for the NEXT frame's pick)
   //   4. stepTransition  (ghosts + scalar channels)
   //   5. bbox aim/ease  (+ the pending fit, fired alongside the final ease)
   //   6. repaint()  — the ONE renderer.render() of the frame; synchronous, and the only paint
@@ -909,12 +930,35 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // repaint) can move the picture, so any pick cached two generations back is stale. Bumped
     // unconditionally — a run of frames with an unchanged picture merely re-computes a queried
     // pick once, while a frozen (parked) generation is what lets a parked picture's cache serve
-    // forever. (The `raf.before` precompute runs BEFORE this bump, so its cache entry reads as
-    // one generation old for the queries that arrive between this frame and the next — inside
-    // the freshness window by construction.)
+    // forever. (The bump lands BEFORE this frame's own pick, so that pick's entry is stamped with
+    // the CURRENT generation and reads as one generation old for the press/click queries arriving
+    // between this frame and the next — inside the freshness window by construction.)
     pickCacheRef.current?.bump()
-    // Consume the highlight flag up front; a re-set during this frame is caught by the park veto
-    // below, like a late inbox post.
+
+    // --- 0.5 THE PICK OF THE FRAME, and the hover machine it drives -------------------------
+    // This is where "what is under the pointer?" is answered, once, for the whole frame. It reads
+    // the MIRRORS the previous frame's step 3.5 filled — which is precisely the staleness the old
+    // `raf.before` precompute had (it ran ahead of this frame's tick, over `attrsById` as the
+    // previous frame's position write left it). Nothing got staler; one scan replaced two or three.
+    //
+    // The hover EMISSIONS now fire from here rather than from inside the mousemove dispatch. The
+    // event names, payloads, node > edge precedence and leave-before-enter ordering are unchanged
+    // (interactionDispatcher.resolveHover is the same state machine); what moved is the moment.
+    // Hover latency is ≤1 frame — the same contract every record-and-wake input in this file lives
+    // under, and in practice identical to before: the old path emitted at event time but only set
+    // the highlight flag and woke the loop, so the ring was painted by the following frame either
+    // way. See the dispatcher's class header for the full statement of the change.
+    const dispatcher = dispatcherRef.current
+    const pickCache = pickCacheRef.current
+    const pointer = dispatcher?.getPointer()
+    if (dispatcher && pickCache && pointer) {
+      const result = pickCache.pick(pointer.x, pointer.y)
+      dispatcher.resolveHover(result.node, result.edge)
+    }
+
+    // Consume the highlight flag — AFTER the hover machine, so a change it just emitted is this
+    // frame's work rather than a park veto that costs an extra tick. A re-set later in this frame
+    // is still caught by the park veto below, like a late inbox post.
     const highlightsDirty = highlightsDirtyRef.current
     highlightsDirtyRef.current = false
 
@@ -938,12 +982,10 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
         )
       }
       latest.onCameraRatio?.(cameraReading.ratio, cameraReading.animating)
-      // A camera move changes what sits under a STATIONARY pointer (sizes and positions on
-      // screen both shift), so re-arm the pick precompute for the next tick — the frame-dirty
-      // post. Guarded one-pending, and the hook never re-posts itself: when the readings stop,
-      // the posts stop, and the loop parks. (The last post can outlive the park by one store
-      // tick — the before queue holds the store open to flush it — which is one CPU scan, once.)
-      if (pointerRef.current) postPickBeforeRef.current?.()
+      // A camera move changes what sits under a STATIONARY pointer (sizes and positions on screen
+      // both shift). It used to have to re-arm the pick precompute here; it no longer does — every
+      // frame picks, and a camera reading means there IS a frame. The re-arm and its one-pending
+      // guard are gone with the hook.
     }
     // DRAG. One mapping + pin per frame from the LATEST pointer, instead of one per mousemove —
     // the pin is idempotent on position, so kernel semantics are unchanged. (endDrag flushes this
@@ -969,10 +1011,12 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // parked plateau does.
     const band = bandRef.current
     let transitionActive = false
+    let bandApplied = false
     if (positions) {
       if (band) {
         if (band.targetP !== band.p || advanced || !latest.layout.isSettled()) {
           applyBandNow(band, positions)
+          bandApplied = true
         }
       } else {
         writePositions(positions, latest.layout.ids, latest.attrsById)
@@ -981,6 +1025,26 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     }
 
     const atRest = !advanced && latest.layout.isSettled() && !transitionActive
+
+    // --- 3.5 THE PICK MIRRORS ---------------------------------------------------------------
+    // Dense world positions + resolved drawn sizes for the displayed surface, in paint order, so
+    // the NEXT frame's pick is array indexing and nothing else (src/input/pickMirror.ts states the
+    // ordering argument in full). Filled HERE, at the position write, because that is the moment
+    // this frame's coordinates are final and it precedes both the repaint and the label pass —
+    // which now reads its own screen array out of these mirrors instead of doing a second
+    // Map-lookup-per-node refill of its own. One dense pass per frame, where the old shape paid one
+    // for labels plus one per pick.
+    //
+    // `worldMoved` is the edge grid's only input: a frame that moved a coordinate drops the index
+    // and the edge scan falls back to the linear pass it always was; a still frame lets the next
+    // pick build it once and then keep it, through every pan and zoom, until something actually
+    // moves. Hovering a settled graph — the case the flame chart was taken in — is all grid.
+    // The SIZES half is skipped while no pointer is being tracked: nothing will pick this frame,
+    // and resolving every node's drawn size is a third of the fill's cost. The positions half runs
+    // regardless — the label pass below reads it, and reading it is cheaper than the Map-per-node
+    // refill that pass used to do for itself. The frame a pointer first appears on picks against
+    // an un-sized mirror and fills the sizes on demand, once.
+    pickCacheRef.current?.fillMirror(!atRest || bandApplied, Boolean(dispatcher?.getPointer()))
 
     // --- the pinned frame ---
     // FROZEN FOR THE LENGTH OF A DRAG. The drag inverts pointer -> world through this box, so a box
@@ -1041,10 +1105,24 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // two 2D overlays: hovering a parked graph costs a flag and one cheap pass, not a resolver
     // sweep. The full render also covers a set flag for free — it ends with the same overlay
     // passes — which is why the flag needs no repaint of its own on the normal path.
+    //
+    // AND THE THIRD BRANCH (the hot-path diet, T1): PAINT NOTHING. A moving pointer now wakes the
+    // loop — it has to, because the frame is where the pick lives — so a pointer swept across a
+    // parked graph produces a run of frames whose entire job is "pick, find no change, go back to
+    // sleep". Every clause of `highlightsOnly` holds for those frames EXCEPT the flag, and the old
+    // shape would have fallen through to a FULL repaint: a complete resolver sweep and three
+    // instanced draws to reproduce, pixel for pixel, the picture already on the screen. The world
+    // is settled, no reading was consumed, no fit fired, nothing owes a render and the hover
+    // machine emitted nothing — so there is provably nothing to draw, and the label set (a pure
+    // function of positions, camera and dimensions, none of which moved) cannot have changed
+    // either.
     const renderOwed = renderOwedRef.current
-    const highlightsOnly = highlightsDirty && settled && !renderOwed
-      && !cameraReading && !dragReading && !firedFit
-    if (highlightsOnly) {
+    const nothingChanged = settled && !renderOwed && !cameraReading && !dragReading && !firedFit
+    const highlightsOnly = highlightsDirty && nothingChanged
+    let painted = true
+    if (nothingChanged && !highlightsDirty) {
+      painted = false
+    } else if (highlightsOnly) {
       renderHighlightsOnly()
     } else {
       renderOwedRef.current = false
@@ -1054,6 +1132,11 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // resize wake landing on the same tick as a hover still gets its label re-rank, and a
     // changed set forces the full repaint below at the park).
     const labelsChanged = runLabelPass()
+    // A frame that took the paint-nothing branch still owes a repaint if the label pass moved the
+    // set: "provably nothing to draw" covers the PICTURE (positions, camera, highlights), not the
+    // flex competition's own easing clock, which keeps converging for a few frames after the last
+    // thing that moved.
+    if (labelsChanged && !painted) repaint()
     // NON-EMPTY INBOXES veto the park, checked HERE — at the decision, after the repaint — not up
     // with `settled`: a reading can be posted synchronously from inside the render above (the
     // renderer's own `resize` fires from render()'s resize check), and one posted there finds
@@ -1069,7 +1152,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       // frame, so it is also the one whose result has to be painted rather than left for a next
       // frame that will never come.
       parkLoop()
-      if (labelsChanged) repaint()
+      if (labelsChanged && painted) repaint()
     }
   }, [repaint, renderHighlightsOnly, parkLoop, applyBBox, aimBBox, applyBandNow, displayedBBox, runLabelPass, stepTransition, fitViewToGraph])
 
@@ -1097,10 +1180,11 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
   //   - the SEED effect (mount and every graph swap) and the layoutParams reheat effect
   //   - the STYLE effect (label competition re-run after a prop repaint)
   //
-  // NOT a wake source: the picking machinery. The pointer-move recorder is a bare ref write, and
-  // the pick precompute rides `raf.before` only while the loop is ALREADY running (or a camera
-  // reading was just consumed) — a stationary pointer, or one moving over a parked picture,
-  // wakes nothing (parked queries answer on demand from the CPU scan).
+  //   - a MOVED POINTER (the dispatcher's onPointerMoved). This one arrived with the hot-path
+  //     diet and it is load-bearing: the frame is where the pick lives now, so a pointer that
+  //     moved has to buy a frame or nothing would resolve. A STATIONARY pointer still buys
+  //     nothing (handleMove ignores a repeated position), and the frame it buys paints nothing
+  //     and re-parks when the pick finds no change (frame()'s third render branch).
   const wakeLoop = useCallback(() => {
     if (!loopRunningRef.current) startLoop()
   }, [startLoop])
@@ -1157,6 +1241,11 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // `prev.graph === graph` means nothing structural happened and there is nothing to transition
     // between.
     if (prev && prev.graph === graph) return
+
+    // The colour memo's keys are palette colours, and a new picture can bring a new palette. It is
+    // bounded either way (pairs x 17) — this is hygiene, not a leak fix, and it is the "cleared per
+    // band mount" the memo was specified with, taken at the swap that mounts the band.
+    mixCacheRef.current.clear()
 
     const layer = getTweenLayer()
     const incomingIds = graphData.nodes.map(node => node.id)
@@ -1483,7 +1572,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // THE ONE STYLING AUTHORITY (E4 session 1), built once per mount. Its deps read the live refs
     // (transition/band/focus channels) at every resolve, so the display pipeline's per-frame node
     // pass and the CPU picking path always agree about what a node looks like.
-    const styleResolver = createStyleResolver({
+    const styleResolver: StyleResolver = createStyleResolver({
       lookupNode: (id) => {
         const transition = transitionRef.current
         return transition ? transition.nodesById.get(id) : latestPropsRef.current.nodesById.get(id)
@@ -1500,6 +1589,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       isNewlyExpanded: (id) => latestPropsRef.current.newlyExpandedNodeIds.has(id),
       getFocusedNodeId: () => latestPropsRef.current.focusedNodeId ?? null,
     })
+    styleResolverRef.current = styleResolver
 
     // THE OWNED RENDERER (E5 — the cutover). `new Sigma(...)` became this: the layer stack, the
     // two GL contexts and their three programs, the display pipeline, the two overlay canvases,
@@ -1607,8 +1697,8 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     const port: CaptorPort = renderer.getCaptorPort()
 
     // THE CPU PICK CACHE — the in-tree computePickAt/cachedPickAt + generation bump, extracted to
-    // src/input/pickCache.ts. Same cache/suspend/freshness discipline; the dispatcher's hover and
-    // interaction listeners plus the app's raf.before precompute all serve through it.
+    // src/input/pickCache.ts. Same cache/suspend/freshness discipline; the FRAME takes the one
+    // pick of the tick through it, and the dispatcher's press/click listeners serve from it.
     //
     // `getFrame` is the renderer's own live frame — the same object `render()` projects through,
     // so a pick can no longer disagree with the picture about where anything is. It is a REUSED
@@ -1633,7 +1723,14 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     const dispatcher = new InteractionDispatcher(mouseCaptor, pickCache, () => {
       highlightsDirtyRef.current = true
       wakeLoopRef.current()
-    }, touchCaptor)
+    }, touchCaptor, () => {
+      // POINTER MOVED — the frame's wake, and the only one the picking machinery has. The frame
+      // owns the pick now (see the dispatcher's header), so a moved pointer has to buy a frame or
+      // nothing would ever resolve; a STATIONARY pointer buys nothing, and a frame that finds no
+      // hover change paints nothing and parks again (the `pictureUnchanged` branch in frame()).
+      wakeLoopRef.current()
+    })
+    dispatcherRef.current = dispatcher
 
     // The seed effect ran first and already computed the frame for this graph; pin it now.
     // REQUIRED, not an optimisation: `render()` with no pinned frame draws nothing at all.
@@ -1662,12 +1759,21 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     dispatcher.on('enterNode', ({ node }) => { renderer.setHoveredNode(node) })
     dispatcher.on('leaveNode', () => { renderer.setHoveredNode(null) })
 
+    // The EDGE half of hover does not go through the highlight flag — it never did: the hovered
+    // edge is read by the edge-LABEL painter, and the flag's cheap path was written for the node
+    // ring. What made it repaint before was simply that the wake produced a frame, and a frame with
+    // no flag set took the FULL repaint branch. The frame now has a third branch that paints
+    // nothing when nothing changed, and an edge hover is emphatically something — so it says so,
+    // through the one ref that means exactly "a full render is owed". Same repaint as before, now
+    // stated instead of inferred.
     dispatcher.on('enterEdge', ({ edge }) => {
       renderer.setHoveredEdge(edge)
+      renderOwedRef.current = true
       wakeLoopRef.current()
     })
     dispatcher.on('leaveEdge', () => {
       renderer.setHoveredEdge(null)
+      renderOwedRef.current = true
       wakeLoopRef.current()
     })
 
@@ -1727,33 +1833,11 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     captor.on('mousemovebody', disarmOnPan)
 
     // --- Pointer tracking for the picking cache --------------------------------------------
-    // Record-and-wake shape, minus the wake: the handler body is a ref write (the O(1) rule for
-    // event-rate handlers), plus — only while OUR loop is running — arming the once-per-frame
-    // pick precompute. The dispatcher's own hover handler is bound first on this same 'mousemove'
-    // and has already queried the cache by the time this records; a moved pointer therefore
-    // resolves on demand at event time and this recording serves the NEXT frame's precompute.
-    // While parked the picture cannot change, so the on-demand cache is already exactly right and
-    // posting would only spin the store awake for nothing — the pointer alone never wakes
-    // anything.
-    const pickBefore = () => {
-      pickPostedRef.current = false
-      const pointer = pointerRef.current
-      if (pointer) pickCache.precompute(pointer.x, pointer.y)
-    }
-    const postPickBefore = () => {
-      if (pickPostedRef.current) return
-      pickPostedRef.current = true
-      raf.before(pickBefore)
-    }
-    postPickBeforeRef.current = postPickBefore
-    const pointerSlot: Point = { x: 0, y: 0 }
-    const onPointerMove = (coords: MouseCoordsLike) => {
-      pointerSlot.x = coords.x
-      pointerSlot.y = coords.y
-      pointerRef.current = pointerSlot
-      if (loopRunningRef.current) postPickBefore()
-    }
-    captor.on('mousemove', onPointerMove)
+    // THE DISPATCHER OWNS THE POINTER NOW (the hot-path diet, T1). This used to be a second
+    // 'mousemove' listener recording into `pointerRef` and arming a `raf.before` precompute hook,
+    // alongside the dispatcher's own event-time hover resolution — two records and two picks for
+    // one pointer move. The dispatcher's `handleMove` is the single O(1) recorder; `frame()` reads
+    // `dispatcher.getPointer()` and takes THE pick of the frame.
 
     // --- Node dragging -------------------------------------------------------------------
     // The stock sigma v3 pattern (downNode -> moveBody -> upNode/upStage), except the position
@@ -1934,15 +2018,12 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       captor.removeListener('wheel', disarmFit)
       captor.removeListener('doubleClick', disarmFit)
       captor.removeListener('mousemovebody', disarmOnPan)
-      captor.removeListener('mousemove', onPointerMove)
       // The picking machinery is a closure over this dead renderer; a StrictMode re-mount must
-      // start with no pointer, no cache, and no pending precompute aimed at the old instance.
-      // (A `raf.before` already queued holds a stale closure for one store tick; pickBefore
-      // reads pointerRef — nulled here — and computes nothing.)
-      postPickBeforeRef.current = null
-      pointerRef.current = null
+      // start with no pointer and no cache aimed at the old instance. The pointer now lives on the
+      // dispatcher, which is killed below with the rest of its listeners.
       pickCacheRef.current = null
-      pickPostedRef.current = false
+      dispatcherRef.current = null
+      styleResolverRef.current = null
       window.removeEventListener('blur', onWindowBlur)
       raf.cancel(clearMovedId)
       // Drain both inboxes: a StrictMode re-mount reuses the mount-level inbox refs, and a stale
@@ -1976,6 +2057,12 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     const renderer = rendererRef.current
     if (!renderer) return
 
+    // The resolver memoizes display name and base colour per node, validated against the GraphNode
+    // object — which covers every DATA change but not this one: a new display-column pick, palette
+    // or theme hands the SAME node objects a different answer. This effect's dependency list IS
+    // those props, so dropping the memo here is exactly as often as it can be wrong.
+    styleResolverRef.current?.resetStatics()
+
     // A parked mid-band hold has its edge colours mixed toward the OLD stage colour; the frame
     // loop is not running to re-read the theme, so a flip re-mixes them here before the repaint.
     // (While the loop runs this is redundant — the next frame does the same thing.)
@@ -1983,7 +2070,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     if (band && band.p >= 0) {
       applyBandEdgeFrame(
         band.edgeAttrs, band.edgeSides, band.edgeBaseColors, band.edgeBaseLabels,
-        stageColor(darkMode), band.p,
+        stageColor(darkMode), band.p, mixCacheRef.current,
       )
     }
 

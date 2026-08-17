@@ -34,6 +34,7 @@
 import type { GraphNode, NormalizedGraphData, NormalizedGraphLink } from '../types/graph.ts'
 import { parseClusterNodeId } from '../graph/clusters.ts'
 import { mixHex, quantizeMix } from './colorMix.ts'
+import type { MixHexCache } from './colorMix.ts'
 import type { MutableEdgeStyle } from './drillTransition.ts'
 import type { MutablePosition } from './forceSeam.ts'
 import type { TweenTarget } from './sage/field/lod/keyedTween.ts'
@@ -56,6 +57,15 @@ export interface BandPlan {
   fineIds: string[]
   /** Coarse stratum ids in UNION GRAPH ORDER. */
   coarseIds: string[]
+  /**
+   * MEMBERSHIP AS MAPS (the hot-path diet, T5). `bandWeightOf` and `bandClickTarget` used to answer
+   * "which stratum is this id in?" with `coarseIds.includes(id)` / `fineIds.indexOf(id)` — LINEAR
+   * SCANS of up to 15,000 strings. `bandWeightOf` runs from the drag's `moveBody` handler, i.e.
+   * once per mousemove of every drag, inside the event. These are the same two lists, indexed once
+   * when the plan is built (which is the one place allocation is free).
+   */
+  coarseIndexById: Map<string, number>
+  fineIndexById: Map<string, number>
   /** Per fine dense index -> index into coarseIds, or -1 for an orphan (no coarse ancestor on
    *  screen): an orphan is drawn at its true position and weighted like any other fine node. */
   parentIndex: Int32Array
@@ -125,9 +135,14 @@ export function buildBandPlan(args: {
     }
   }
 
+  const fineIndexById = new Map<string, number>()
+  for (let i = 0; i < fineIds.length; i++) fineIndexById.set(fineIds[i], i)
+
   return {
     fineIds: [...fineIds],
     coarseIds,
+    coarseIndexById: coarseIndex,
+    fineIndexById,
     parentIndex,
     coarseBaseSize,
     fineBaseSize,
@@ -170,8 +185,11 @@ export function applyBandFrame(args: {
   /** Band id -> index into `basisMul`, or negative for a node not on the surface. */
   surfaceIndexOf: (id: string) => number
   lastColorQ: number
+  /** The bounded (from, to, bucket) memo — see colorMix.createMixHexCache. */
+  mixCache?: MixHexCache
 }): number {
   const { plan, positions, attrsById, channels, basisMul, surfaceIndexOf, lastColorQ } = args
+  const mixOf = args.mixCache ? args.mixCache.mix : mixHex
   const { fineIds, coarseIds, parentIndex, sums, counts, centroids } = plan
   const p = clampP(args.p)
 
@@ -243,7 +261,7 @@ export function applyBandFrame(args: {
     for (let i = 0; i < fineIds.length; i++) {
       const from = plan.fineFromColor[i]
       if (!from) continue
-      channels.colorById.set(fineIds[i], mixHex(from, plan.fineBaseColor[i], p))
+      channels.colorById.set(fineIds[i], mixOf(from, plan.fineBaseColor[i], p))
     }
   }
   return q
@@ -307,14 +325,16 @@ export function applyBandEdgeFrame(
   baseLabels: readonly string[],
   stageColor: string,
   p: number,
+  cache?: MixHexCache,
 ): void {
   const w = clampP(p)
+  const mixOf = cache ? cache.mix : mixHex
   for (let i = 0; i < attrs.length; i++) {
     const attr = attrs[i]
     const base = baseColors[i] ?? attr.color
     const label = baseLabels[i] ?? ''
     const dominant = sides[i] === 'coarse' ? w < 0.5 : w >= 0.5
-    attr.color = sides[i] === 'coarse' ? mixHex(base, stageColor, w) : mixHex(stageColor, base, w)
+    attr.color = sides[i] === 'coarse' ? mixOf(base, stageColor, w) : mixOf(stageColor, base, w)
     attr.label = dominant ? label : ''
     attr.forceLabel = dominant && Boolean(label)
   }
@@ -325,8 +345,8 @@ export function applyBandEdgeFrame(
  *  refused and falls through to a camera pan. */
 export function bandWeightOf(id: string, plan: BandPlan, p: number): number {
   const w = clampP(p)
-  if (plan.coarseIds.includes(id)) return 1 - w
-  if (plan.fineIds.includes(id)) return w
+  if (plan.coarseIndexById.has(id)) return 1 - w
+  if (plan.fineIndexById.has(id)) return w
   return 1
 }
 
@@ -342,12 +362,12 @@ export function bandWeightOf(id: string, plan: BandPlan, p: number): number {
  */
 export function bandClickTarget(id: string, plan: BandPlan, p: number): string | null {
   const w = clampP(p)
-  const fineIndex = plan.fineIds.indexOf(id)
-  if (fineIndex >= 0) {
+  const fineIndex = plan.fineIndexById.get(id)
+  if (fineIndex !== undefined) {
     if (w >= 0.5) return id
     const parent = plan.parentIndex[fineIndex]
     return parent >= 0 ? plan.coarseIds[parent] : null
   }
-  if (plan.coarseIds.includes(id)) return w < 0.5 ? id : null
+  if (plan.coarseIndexById.has(id)) return w < 0.5 ? id : null
   return id
 }

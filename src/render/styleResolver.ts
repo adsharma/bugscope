@@ -109,22 +109,78 @@ export interface StyleResolver {
    *  consumes this so there is exactly ONE size authority: the plan (Part 3) names a second
    *  copy of this rule the drift hazard that makes a node pick at a size it is not drawn at. */
   sizeOf(id: string): number
+  /**
+   * Drop the STATIC per-node memo (display name + base colour). See `createStyleResolver`: the
+   * memo is validated against GraphNode object identity, so every data change invalidates itself;
+   * this exists for the one thing identity cannot see — the display-name/colour FUNCTIONS changing
+   * their minds about an unchanged node (a display-column pick, a palette or theme swap). The
+   * app calls it from the style effect, whose dependency list is exactly those props.
+   */
+  resetStatics(): void
 }
 
-/** The resolver factory. `deps` members are read LIVE at every resolve (the caller's refs back
- *  the lookups), so ONE resolver instance tracks every transition/band/focus change. */
+/** What is STATIC about a node for as long as its data and the styling functions hold still.
+ *  Memoized per id and validated against the GraphNode object itself. */
+interface NodeStatics {
+  node: GraphNode
+  displayName: string
+  baseColor: string
+}
+
+/**
+ * The resolver factory. `deps` members are read LIVE at every resolve (the caller's refs back
+ * the lookups), so ONE resolver instance tracks every transition/band/focus change.
+ *
+ * THE STATIC/DYNAMIC SPLIT (the hot-path diet, T4). `resolveInto` runs for every node on every
+ * rendered frame, and two of the things it computed were not per-frame facts at all:
+ *
+ *   * `getNodeDisplayName(node)` — a property lookup through `node.properties?.[column]` plus a
+ *     `.trim()`, per node per frame, for a string that changes only when the data or the chosen
+ *     display column does; and
+ *   * `getNodeColor(node)` — which, in this app, BUILDS A TEMPLATE STRING (`${label}:${community}`)
+ *     to key a palette map. Fifteen thousand string allocations per frame, which is one of the two
+ *     things putting a Minor GC inside the frame on the flame chart.
+ *
+ * Both are now memoized per node id in `statics`, validated against the GraphNode OBJECT: a swap
+ * hands over new node objects, so the memo invalidates itself with no epoch, no version counter
+ * and nothing to keep in sync. `resetStatics()` covers the remaining case (the styling functions
+ * themselves changing). What is left in the per-frame path is the genuinely dynamic overlay — the
+ * transition/band size and colour channels, the label competition's verdict, focus — plus array
+ * reads.
+ *
+ * THIS IS STILL THE ONE AUTHORITY. Nothing about WHAT a node looks like moved anywhere; the
+ * ownership order (transition, then band, then the plateau lookup) is untouched. Only the question
+ * "must this be recomputed?" got an answer.
+ */
 export function createStyleResolver(deps: StyleResolverDeps): StyleResolver {
+  const statics = new Map<string, NodeStatics>()
+
+  /** The memo, refreshed only when the id is new or its node object was replaced. */
+  const staticsOf = (id: string, graphNode: GraphNode): NodeStatics => {
+    const held = statics.get(id)
+    if (held && held.node === graphNode) return held
+    const next: NodeStatics = {
+      node: graphNode,
+      displayName: deps.getNodeDisplayName(graphNode),
+      baseColor: nodeDisplayColor(graphNode, deps.getNodeColor),
+    }
+    statics.set(id, next)
+    return next
+  }
+
   // The shared per-node resolution — the nodeReducer body (GraphView.tsx:1516-1545).
   const resolve = (input: StyleResolverInput, out: ResolvedNodeDisplay): ResolvedNodeDisplay => {
     const { id, x, y, nodeType } = input
     const graphNode = deps.lookupNode(id)
-    const displayName = graphNode ? deps.getNodeDisplayName(graphNode) : ''
+    const nodeStatics = graphNode ? staticsOf(id, graphNode) : null
+    const displayName = nodeStatics ? nodeStatics.displayName : ''
     // SIZE: the shared resolution (effectiveNodeSize — also the picking path's authority).
     const size = effectiveNodeSize(id, graphNode, deps.sizeOf, deps.getNodeSize)
     const hidden = size <= TRANSITION_HIDE_BELOW
+    const newlyExpanded = deps.isNewlyExpanded(id)
     const labelled = Boolean(graphNode) && !hidden && (
       (graphNode !== undefined && isExpanderNode(graphNode))
-      || deps.isNewlyExpanded(id)
+      || newlyExpanded
       || deps.getFocusedNodeId() === id
       || deps.hasForcedLabel(id)
     )
@@ -132,11 +188,10 @@ export function createStyleResolver(deps: StyleResolverDeps): StyleResolver {
     out.y = y
     out.nodeType = nodeType
     out.size = size
-    out.color = deps.colorOf(id)
-      ?? (graphNode ? nodeDisplayColor(graphNode, deps.getNodeColor) : UNKNOWN_NODE_COLOR)
+    out.color = deps.colorOf(id) ?? (nodeStatics ? nodeStatics.baseColor : UNKNOWN_NODE_COLOR)
     out.label = labelled ? displayName : ''
     out.hoverLabel = displayName
-    out.isNewlyExpanded = deps.isNewlyExpanded(id)
+    out.isNewlyExpanded = newlyExpanded
     out.hidden = hidden
     out.forceLabel = labelled
     return out
@@ -151,6 +206,9 @@ export function createStyleResolver(deps: StyleResolverDeps): StyleResolver {
     },
     sizeOf(id) {
       return effectiveNodeSize(id, deps.lookupNode(id), deps.sizeOf, deps.getNodeSize)
+    },
+    resetStatics() {
+      statics.clear()
     },
   }
 }

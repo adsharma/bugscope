@@ -74,6 +74,23 @@ function coords(x: number, y: number, raw = {}): MouseCoordsLike {
 function emitMove(x: number, y: number) {
   mouseCaptor.emit('mousemove', coords(x, y))
 }
+/**
+ * ONE FRAME of the app's loop, for the hover machine: the pointer the dispatcher recorded on the
+ * last move, resolved through the pick double, handed to `resolveHover`. This is verbatim what
+ * GraphView.frame() does at step 0.5 — including the node-beats-edge short circuit, which is why
+ * the pick never even asks for an edge under a node hit.
+ */
+function frame(target: InteractionDispatcher = dispatcher, pick = pickCache) {
+  const pointer = target.getPointer()
+  if (!pointer) return
+  const node = pick.nodeAt(pointer.x, pointer.y)
+  target.resolveHover(node, node ? null : pick.edgeAt(pointer.x, pointer.y))
+}
+/** A pointer move plus the frame that resolves it — the new shape of "hover here". */
+function hoverAt(x: number, y: number) {
+  emitMove(x, y)
+  frame()
+}
 function emitClick(x: number, y: number) {
   mouseCaptor.emit('click', coords(x, y))
 }
@@ -105,20 +122,52 @@ describe('InteractionDispatcher — node>edge>stage precedence (sigma.ts:506-524
 
 describe('InteractionDispatcher — hover state machine (sigma.ts:419-447)', () => {
   it('entering a node emits enterNode and sets hoveredNode', () => {
-    emitMove(10, 10)
+    hoverAt(10, 10)
     expect(spies.enterNode).toHaveBeenCalledTimes(1)
     expect(dispatcher.hoveredNode).toBe('n1')
   })
 
   it('hovering the same node again does not re-emit enterNode', () => {
-    emitMove(10, 10)
-    emitMove(11, 11)
+    hoverAt(10, 10)
+    hoverAt(11, 11)
     expect(spies.enterNode).toHaveBeenCalledTimes(1)
   })
 
-  it('moving off the node emits leaveNode and clears hoveredNode', () => {
+  it('the pointer is recorded without resolving anything — no pick runs in the event', () => {
+    pickCache.nodeAt.mockClear()
+    pickCache.edgeAt.mockClear()
     emitMove(10, 10)
-    emitMove(50, 50)
+    emitMove(11, 11)
+    emitMove(12, 12)
+    // THE POINT OF T1: three pointer events, zero hit tests. The old handleMove ran a full node
+    // scan AND a full edge scan inside every one of them.
+    expect(pickCache.nodeAt).not.toHaveBeenCalled()
+    expect(pickCache.edgeAt).not.toHaveBeenCalled()
+    expect(dispatcher.getPointer()).toEqual({ x: 12, y: 12, seen: true, moved: true })
+    expect(spies.enterNode).not.toHaveBeenCalled()
+    // ...and one frame resolves the LATEST position, once.
+    frame()
+    expect(pickCache.nodeAt).toHaveBeenCalledTimes(1)
+    expect(spies.enterNode).toHaveBeenCalledTimes(1)
+  })
+
+  it('a repeated pointer position is not a move: no wake, no re-resolve', () => {
+    const moved = vi.fn()
+    const quiet = new InteractionDispatcher(mouseCaptor, pickCache as never, () => {}, undefined, moved)
+    mouseCaptor.emit('mousemove', coords(10, 10))
+    mouseCaptor.emit('mousemove', coords(10, 10))
+    expect(moved).toHaveBeenCalledTimes(1)
+    expect(quiet.pointerMoved).toBe(true)
+    quiet.resolveHover(null, null)
+    // resolveHover consumes the moved flag: a parked loop must not be held awake by a frame that
+    // found nothing.
+    expect(quiet.pointerMoved).toBe(false)
+    quiet.kill()
+  })
+
+  it('moving off the node emits leaveNode and clears hoveredNode', () => {
+    hoverAt(10, 10)
+    hoverAt(50, 50)
     expect(spies.leaveNode).toHaveBeenCalledTimes(1)
     expect(dispatcher.hoveredNode).toBeNull()
   })
@@ -127,8 +176,8 @@ describe('InteractionDispatcher — hover state machine (sigma.ts:419-447)', () 
     // Force n1 -> n2: make nodeAt return n1 at (10,10) then n2 at (11,11)
     pickCache.nodeAt.mockReset()
     pickCache.nodeAt.mockImplementation((x: number) => (x < 10.5 ? 'n1' : 'n2'))
-    emitMove(10, 10) // hover n1
-    emitMove(11, 11) // hover n2 directly
+    hoverAt(10, 10) // hover n1
+    hoverAt(11, 11) // hover n2 directly
     expect(spies.leaveNode).toHaveBeenCalledTimes(1)
     expect((spies.leaveNode.mock.calls[0][0] as SigmaNodeEventPayload).node).toBe('n1')
     expect(spies.enterNode).toHaveBeenCalledTimes(2)
@@ -136,25 +185,25 @@ describe('InteractionDispatcher — hover state machine (sigma.ts:419-447)', () 
   })
 
   it('edge is suppressed while a node is hovered, and republishes once the node leaves (sigma.ts:441)', () => {
-    emitMove(10, 10) // on node
+    hoverAt(10, 10) // on node
     expect(spies.enterEdge).not.toHaveBeenCalled()
     expect(dispatcher.hoveredNode).toBe('n1')
     // Move to an edge-only position -> the node-leave branch returns that frame (like the fork),
     // so the edge only republishes on the FOLLOWING move.
     pickCache.nodeAt.mockImplementation(() => null)
-    emitMove(10, 20) // leaveNode this frame
+    hoverAt(10, 20) // leaveNode this frame
     expect(spies.leaveNode).toHaveBeenCalledTimes(1)
     expect(spies.enterEdge).not.toHaveBeenCalled()
-    emitMove(10, 20) // next frame: edge takes over
+    frame() // next frame: edge takes over
     expect(spies.enterEdge).toHaveBeenCalledTimes(1)
     expect((spies.enterEdge.mock.calls[0][0] as SigmaEdgeEventPayload).edge).toBe('e1')
     expect(dispatcher.hoveredEdge).toBe('e1')
   })
 
   it('entering an edge emits enterEdge; leaving it emits leaveEdge', () => {
-    emitMove(10, 20)
+    hoverAt(10, 20)
     expect(spies.enterEdge).toHaveBeenCalledTimes(1)
-    emitMove(50, 50)
+    hoverAt(50, 50)
     expect(spies.leaveEdge).toHaveBeenCalledTimes(1)
   })
 })
@@ -170,6 +219,20 @@ describe('InteractionDispatcher — stage enter/leave + moveBody', () => {
     expect(spies.leaveNode).toHaveBeenCalledTimes(1)
     expect(spies.leaveEdge).toHaveBeenCalledTimes(1)
     expect(spies.leaveStage).toHaveBeenCalled()
+  })
+
+  it('mouseleave retires the recorded pointer so the frame stops picking', () => {
+    // With hover resolving in the FRAME, a pointer left at its last on-stage coordinate would have
+    // the very next frame re-enter the node this leave just left, with the cursor off the canvas.
+    // (The hover tests above leave the module-level double re-mocked; restore the canonical shape.)
+    pickCache.nodeAt.mockImplementation((x: number, y: number) => (Math.abs(x - 10) < 5 && Math.abs(y - 10) < 5 ? 'n1' : null))
+    hoverAt(10, 10)
+    expect(dispatcher.hoveredNode).toBe('n1')
+    mouseCaptor.emit('mouseleave', coords(10, 10))
+    expect(dispatcher.getPointer()).toBeNull()
+    spies.enterNode.mockClear()
+    frame()
+    expect(spies.enterNode).not.toHaveBeenCalled()
   })
 
   it('moveBody relays every body move (sigma.ts:450-460, the mousemovebody gate)', () => {
@@ -211,29 +274,45 @@ describe('InteractionDispatcher — touch wiring (sigma.ts:545-551)', () => {
 
   it('touchmove drives the hover machine (touchmove -> handleMove)', () => {
     touchCaptor.emit('touchmove', getMouseCoords({ clientX: 10, clientY: 10 } as unknown as MouseEvent, container) as unknown as TouchCoordsLike)
+    frame(tdispatcher)
     expect(tspies.enterNode).toHaveBeenCalledTimes(1)
   })
 })
 
 describe('sigmaDefaultPrevented ordering (Part 2)', () => {
-  it('hover emits BEFORE the flag check; a prevented hover stops the camera pan (mouse.ts:246-255)', () => {
+  // WHAT T1 CHANGED HERE, deliberately. The fork emitted its hover INSIDE the mousemove, ahead of
+  // the captor's `sigmaDefaultPrevented` check, so an `enterNode` listener could veto the camera
+  // pan. Hover now resolves in the FRAME, after the captor has finished with the event, so it
+  // cannot — and does not need to: this app never vetoed from a hover handler. The veto it DOES
+  // rely on (suppressing the pan for the length of a node drag) is issued from `moveBody`, which
+  // is still an event-time emission on the captor's own `mousemovebody`, still ahead of the flag
+  // check. That is what this test now pins.
+  it('moveBody emits BEFORE the flag check; a prevented moveBody stops the camera pan (mouse.ts:246-255)', () => {
     const panSpy = vi.spyOn(camera, 'setState')
-    // Force every pointer position onto a node so the dispatcher emits a hover for the move.
-    pickCache.nodeAt.mockReset()
-    pickCache.nodeAt.mockImplementation(() => 'n1')
-    // A hover listener that prevents sigma default.
-    dispatcher.on('enterNode', (p: SigmaNodeEventPayload) => p.event.preventSigmaDefault())
+    dispatcher.on('moveBody', (p: SigmaNodeEventPayload) => p.event.preventSigmaDefault())
 
     const target = container as unknown as EventTarget
     const src = (x: number): Partial<MouseEvent> => ({ button: 0, clientX: x, clientY: x, target, composedPath: () => [target], preventDefault: vi.fn(), stopPropagation: vi.fn() })
     // Arm the drag with a container mousedown.
     mouseCaptor.handleDown(src(100) as MouseEvent)
-    // A dragging mousemove over the (now-surely-)hovered node.
+    // A dragging mousemove.
     mouseCaptor.handleMove(src(110) as MouseEvent)
-    // Hover must have emitted first ...
-    expect(spies.enterNode).toHaveBeenCalledTimes(1)
-    expect((spies.enterNode.mock.calls[0][0] as SigmaNodeEventPayload).event.sigmaDefaultPrevented).toBe(true)
+    // moveBody must have emitted first ...
+    expect(spies.moveBody).toHaveBeenCalledTimes(1)
+    expect((spies.moveBody.mock.calls[0][0] as SigmaNodeEventPayload).event.sigmaDefaultPrevented).toBe(true)
     // ... and because it was prevented, the pan (setState) must NOT have run.
     expect(panSpy).not.toHaveBeenCalled()
+  })
+
+  it('the hover machine still emits for a dragging move, one frame later', () => {
+    pickCache.nodeAt.mockReset()
+    pickCache.nodeAt.mockImplementation(() => 'n1')
+    const target = container as unknown as EventTarget
+    const src = (x: number): Partial<MouseEvent> => ({ button: 0, clientX: x, clientY: x, target, composedPath: () => [target], preventDefault: vi.fn(), stopPropagation: vi.fn() })
+    mouseCaptor.handleDown(src(100) as MouseEvent)
+    mouseCaptor.handleMove(src(110) as MouseEvent)
+    expect(spies.enterNode).not.toHaveBeenCalled()
+    frame()
+    expect(spies.enterNode).toHaveBeenCalledTimes(1)
   })
 })

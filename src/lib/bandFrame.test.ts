@@ -100,6 +100,19 @@ describe('buildBandPlan', () => {
     expect([...plan.parentIndex]).toEqual([0, 0, 0, 1, 1, 1])
   })
 
+  it('indexes both strata by id — the membership tests are lookups, not scans (T5)', () => {
+    const { plan } = fixtureBand()
+    // The two maps must be exact restatements of the two arrays, or the midpoint law changes its
+    // answers. (They exist because `bandWeightOf` runs from the drag's moveBody handler, once per
+    // mousemove, and `Array.includes` over 15,000 ids there is a linear scan inside an event.)
+    expect(plan.coarseIndexById.size).toBe(plan.coarseIds.length)
+    expect(plan.fineIndexById.size).toBe(plan.fineIds.length)
+    plan.coarseIds.forEach((id, index) => expect(plan.coarseIndexById.get(id)).toBe(index))
+    plan.fineIds.forEach((id, index) => expect(plan.fineIndexById.get(id)).toBe(index))
+    expect(plan.coarseIndexById.has('not-in-this-band')).toBe(false)
+    expect(plan.fineIndexById.has('not-in-this-band')).toBe(false)
+  })
+
   it('resolves the expander of a leaf band through its parent node to that node cluster', () => {
     const source = normalizeGraphData(buildClusteredGraphFixture())
     const levels = source.clusterLevels ?? []

@@ -4,6 +4,7 @@
 // the state it was ported from and are deliberately not re-verified against upstream drift.
 import type { GraphNode, NormalizedGraphLink } from '../types/graph.ts'
 import { mixHex } from './colorMix.ts'
+import type { MixHexCache } from './colorMix.ts'
 import type { BBox, MutablePosition } from './forceSeam.ts'
 import type { KeyedTweenLayer, ReconcileOpts, TweenTarget } from './sage/field/lod/keyedTween.ts'
 
@@ -249,17 +250,21 @@ export function applyEdgeFrame(
   baseColors: readonly string[],
   stageColor: string,
   mix: number,
+  /** The bounded (from, to, bucket) memo — see colorMix.createMixHexCache. Optional: without it
+   *  every edge re-parses two hex strings and builds a third, every frame. */
+  cache?: MixHexCache,
 ): void {
+  const mixOf = cache ? cache.mix : mixHex
   for (let i = 0; i < attrs.length; i++) {
     const kind = kinds[i]
     if (kind === 'both') continue
     const attr = attrs[i]
     const base = baseColors[i] ?? attr.color
     if (kind === 'enter') {
-      attr.color = mixHex(stageColor, base, mix)
+      attr.color = mixOf(stageColor, base, mix)
       continue
     }
-    attr.color = mixHex(base, stageColor, mix)
+    attr.color = mixOf(base, stageColor, mix)
     // An edge on its way out keeps no label: the label is a claim about a relationship that is no
     // longer in the picture, and it would be drawn at full strength over the incoming one.
     attr.label = ''
@@ -321,8 +326,10 @@ export function applyColorFrame(
   fades: readonly ColorFade[],
   colorById: Map<string, string>,
   mix: number,
+  cache?: MixHexCache,
 ): void {
-  for (const fade of fades) colorById.set(fade.id, mixHex(fade.from, fade.to, mix))
+  const mixOf = cache ? cache.mix : mixHex
+  for (const fade of fades) colorById.set(fade.id, mixOf(fade.from, fade.to, mix))
 }
 
 /** One node of the INCOMING picture that was not in the outgoing one: a birth. */

@@ -230,12 +230,19 @@ function App() {
     linkDistance: graphViewMode === 'schema' ? 150 : 40,
   }), [graphViewMode])
 
+  // A MAP, NOT A PLAIN OBJECT (the hot-path diet, T5). This is a 15,000-to-50,000-key dictionary
+  // built by assigning string keys one at a time, which is the textbook way to force a V8 object
+  // out of its fast hidden-class path and into DICTIONARY MODE — every later `degrees[id]` read
+  // then goes through a hash lookup on a megamorphic shape rather than a Map's own hash. `getNodeSize`
+  // reads it, and `getNodeSize` is the plateau branch of the style authority: every node, every
+  // rendered frame that is not fully memoized. The memo is per swap (warm, not hot) either way,
+  // but the READS are hot, and `Map.get` is the cheap one.
   const nodeDegree = useMemo(() => {
-    const degrees: Record<string, number> = {}
-    displayedGraphData.nodes.forEach(n => degrees[n.id] = 0)
+    const degrees = new Map<string, number>()
+    displayedGraphData.nodes.forEach(n => degrees.set(n.id, 0))
     displayedGraphData.links.forEach(link => {
-      degrees[link.source] = (degrees[link.source] || 0) + 1
-      degrees[link.target] = (degrees[link.target] || 0) + 1
+      degrees.set(link.source, (degrees.get(link.source) ?? 0) + 1)
+      degrees.set(link.target, (degrees.get(link.target) ?? 0) + 1)
     })
     return degrees
   }, [displayedGraphData])
@@ -249,7 +256,7 @@ function App() {
     let max = 1
     displayedGraphData.nodes.forEach(node => {
       if (isClusterNode(node)) return
-      const degree = nodeDegree[node.id] || 0
+      const degree = nodeDegree.get(node.id) ?? 0
       if (degree > max) max = degree
     })
     return max
@@ -270,7 +277,7 @@ function App() {
     if (node.expansionKind === 'cluster') {
       return Math.min(34, 5 + Math.sqrt(node.hiddenCount || 1) * 3)
     }
-    const degree = nodeDegree[node.id] || 0
+    const degree = nodeDegree.get(node.id) ?? 0
     return 4 + (degree / maxDegree) * 12
   }, [nodeDegree, maxDegree])
 

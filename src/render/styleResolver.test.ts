@@ -224,6 +224,64 @@ describe('StyleResolver', () => {
   })
 })
 
+describe('the static per-node memo (the hot-path diet, T4)', () => {
+  function memoHarness() {
+    const latest = baseLatest()
+    let nameCalls = 0
+    let colorCalls = 0
+    const live = new Map(nodes)
+    const resolver = createStyleResolver({
+      lookupNode: id => live.get(id),
+      getNodeDisplayName: n => { nameCalls += 1; return latest.getNodeDisplayName(n) },
+      getNodeSize: n => latest.getNodeSize(n),
+      getNodeColor: n => { colorCalls += 1; return latest.getNodeColor(n) },
+      colorOf: () => undefined,
+      sizeOf: () => undefined,
+      hasForcedLabel: () => false,
+      isNewlyExpanded: () => false,
+      getFocusedNodeId: () => null,
+    })
+    const out = {} as ResolvedNodeDisplay
+    const run = () => resolver.resolveInto({ id: 'n1', x: 0, y: 0, nodeType: 'leaf' }, out)
+    return { resolver, run, live, counts: () => ({ nameCalls, colorCalls }) }
+  }
+
+  it('resolves the display name and base colour ONCE across many frames', () => {
+    const h = memoHarness()
+    const first = { ...h.run() }
+    for (let frame = 0; frame < 20; frame++) h.run()
+    expect(h.counts()).toEqual({ nameCalls: 1, colorCalls: 1 })
+    // ...and every frame still answers exactly what the first one did.
+    expect({ ...h.run() }).toEqual(first)
+  })
+
+  it('a replaced GraphNode object invalidates the memo by itself — no epoch, nothing to keep in sync', () => {
+    const h = memoHarness()
+    h.run()
+    h.live.set('n1', node('n1', { name: 'Renamed' }))
+    expect(h.run().hoverLabel).toBe('Renamed')
+    expect(h.counts().nameCalls).toBe(2)
+  })
+
+  it('resetStatics() covers the case identity cannot see: the styling functions changing their minds', () => {
+    const h = memoHarness()
+    h.run()
+    expect(h.counts().nameCalls).toBe(1)
+    h.resolver.resetStatics()
+    h.run()
+    expect(h.counts().nameCalls).toBe(2)
+  })
+
+  it('an unknown node still falls back without poisoning the memo', () => {
+    const h = memoHarness()
+    const out = {} as ResolvedNodeDisplay
+    const r = h.resolver.resolveInto({ id: 'nope', x: 0, y: 0, nodeType: 'leaf' }, out)
+    expect(r.color).toBe(UNKNOWN_NODE_COLOR)
+    expect(r.hoverLabel).toBe('')
+    expect(h.counts()).toEqual({ nameCalls: 0, colorCalls: 0 })
+  })
+})
+
 describe('effectiveNodeSize export', () => {
   it('resolves tween -> band -> plateau -> fallback with the same precedence as the fork', () => {
     const n = node('n1', { name: 'x' })
