@@ -56,6 +56,10 @@ export class PickMirror {
   filled = false
   /** True once SIZES have been filled for the current positions. See `fill`. */
   sizesFilled = false
+  /** True while `positions` is an ADOPTED (display-cache-owned) array the mirror must not write. */
+  private adoptedPositions = false
+  /** True while `sizes` is an adopted array. Cleared independently — the halves reallocate apart. */
+  private adoptedSizes = false
 
   /**
    * Refill the mirrors from the live surface — the ONE Map-per-node loop of the frame.
@@ -76,7 +80,13 @@ export class PickMirror {
     }
     const ids = surface.ids
     const n = ids.length
-    if (this.positions.length < n * 2) this.positions = new Float32Array(n * 2)
+    // OWNERSHIP GUARD: after adoptCache the held array IS the display cache's — the mirror must
+    // never write it (paintOverlays reads it). A compute-on-miss fill reallocates an owned buffer
+    // first; the donated array's length is never the trigger, the adoption flag is.
+    if (this.adoptedPositions || this.positions.length < n * 2) {
+      this.positions = new Float32Array(n * 2)
+      this.adoptedPositions = false
+    }
     const positions = this.positions
     const attrsById = surface.attrsById
     for (let i = 0; i < n; i++) {
@@ -101,7 +111,11 @@ export class PickMirror {
   fillSizes(sizeOf: (id: string) => number): void {
     const ids = this.ids
     const n = this.count
-    if (this.sizes.length < n) this.sizes = new Float32Array(n)
+    // Same ownership guard as fill(): a donated pickSizes array is the pipeline's to write, not ours.
+    if (this.adoptedSizes || this.sizes.length < n) {
+      this.sizes = new Float32Array(n)
+      this.adoptedSizes = false
+    }
     const sizes = this.sizes
     for (let i = 0; i < n; i++) sizes[i] = sizeOf(ids[i])
     this.sizesFilled = true
@@ -114,6 +128,55 @@ export class PickMirror {
     this.surface = null
     this.count = 0
     this.ids = []
+  }
+
+  /**
+   * THE STEADY-FRAME ADOPT (the P0/P1 hot-path cut): adopt the display cache's arrays directly
+   * instead of the O(n) `fill` Map-lookup pass + the O(n) `fillSizes` `sizeOf` sweep.
+   *
+   * SAFE ONLY BECAUSE OF THE P0 IDENTITY: for every displayed surface (plain, band, union — see
+   * GraphView's setFlexSurface + the swap effect) the surface's `ids` order IS the display cache's
+   * node order, so slot `i` names the same node in both. `positions` (raw world x,y) and
+   * `pickSizes` (hidden already collapsed to 0, the pick's `<= 0 means never hit` convention) are
+   * therefore ALIASED by reference — O(1), no per-node work. The pipeline wrote `pickSizes` beside
+   * `sizes` in its one node pass, so there is no second size authority and no drift.
+   *
+   * `count` is clamped to the surface length (the stale-tail rule: a cache ahead of the surface in
+   * a commit window must not scan nodes the surface does not name). The identity holds in commit
+   * windows in BOTH directions because of the union-prefix property: unionNodes builds every
+   * incoming node in its own order and appends the exiting tail, and GraphStore preserves
+   * insertion order — so incoming order is always a PREFIX of union order, and the count clamp
+   * pairs slots correctly whether surface=final/cache=union or surface=union/cache=incoming.
+   *
+   * OWNERSHIP: the adopted arrays belong to the display cache — the mirror never writes them.
+   * Any later fill/fillSizes reallocates owned buffers first (the adopted flags), so a
+   * compute-on-miss can never write through into paintable state. Callers re-adopt EVERY frame
+   * because `cache.ensure()` reallocates the arrays when the graph grows; adoption is O(1) so
+   * re-adopting is free. `fill`/`fillSizes` remain for picks arriving OUTSIDE a frame (a click in
+   * a swap's commit window, a pre-first-repaint query) — the same "compute on miss" fallback.
+   */
+  adoptCache(
+    surface: PickMirrorSurface,
+    positions: Float32Array,
+    pickSizes: Float32Array,
+    count: number,
+  ): void {
+    // An empty adopt must not claim coverage: filled=true with count 0 would answer null for
+    // everything AND suppress pickCache's compute-on-miss fallback. (A genuinely empty surface is
+    // already short-circuited upstream; this guards the degenerate call.)
+    if (count <= 0) {
+      this.invalidate()
+      return
+    }
+    this.ids = surface.ids
+    this.positions = positions
+    this.sizes = pickSizes
+    this.adoptedPositions = true
+    this.adoptedSizes = true
+    this.count = Math.min(count, surface.ids.length)
+    this.surface = surface
+    this.filled = true
+    this.sizesFilled = true
   }
 
   /**

@@ -77,6 +77,14 @@ export class NodeDisplayCache {
   count = 0
   positions: Float32Array = new Float32Array(0) // interleaved world x,y
   sizes: Float32Array = new Float32Array(0)
+  /** The PICK-convention size array: `sizes` with hidden already collapsed to 0 (the same rule
+   *  `pickSizeOf` applied — `<= TRANSITION_HIDE_BELOW` becomes 0). Written in the SAME node pass as
+   *  `sizes`, from the SAME `r.size` — one computation, two stores, so no two-authority drift —
+   *  which is what lets the pick mirror adopt it O(1) instead of re-resolving every node's size
+   *  through a second `sizeOf` sweep (the hot-path P1 cut). `sizes` itself keeps its documented
+   *  contract (raw resolved size, hidden included — displayPipeline.test.ts "keeps it in the
+   *  cache"); this is the hidden-zeroed twin the picking scans read. */
+  pickSizes: Float32Array = new Float32Array(0)
   colors: Float32Array = new Float32Array(0) // packed float colors (pre-floatColor'd)
   colorStrings: string[] = []
   labels: string[] = []
@@ -93,6 +101,7 @@ export class NodeDisplayCache {
     // Rebuild each parallel array at the new length, preserving the prefix.
     this.positions = resizeFloat(this.positions, count * 2)
     this.sizes = resizeFloat(this.sizes, count)
+    this.pickSizes = resizeFloat(this.pickSizes, count)
     this.colors = resizeFloat(this.colors, count)
     this.labels = resizeString(this.labels, count)
     this.hoverLabels = resizeString(this.hoverLabels, count)
@@ -188,6 +197,7 @@ export class DisplayPipeline {
       cache.positions[2 * ni + 1] = r.y
       cache.sizes[ni] = r.size
       cache.colors[ni] = floatColor(r.color)
+      cache.pickSizes[ni] = hidden ? 0 : r.size
       cache.colorStrings[ni] = r.color
       cache.labels[ni] = r.label
       cache.hoverLabels[ni] = r.hoverLabel

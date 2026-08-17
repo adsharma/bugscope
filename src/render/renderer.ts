@@ -48,7 +48,7 @@
 
 import { TypedEmitter } from '../input/captorUtils.ts'
 import { Camera } from './camera.ts'
-import { DisplayPipeline, getRenderParams, type PipelineEdgeAttrs, type PipelineNodeAttrs } from './displayPipeline.ts'
+import { DisplayPipeline, getRenderParams, type NodeDisplayCache, type PipelineEdgeAttrs, type PipelineNodeAttrs } from './displayPipeline.ts'
 import type { GlLike } from './glProgram.ts'
 import { ArrowHeadProgram } from './programs/arrowHead.ts'
 import { EdgeBodyProgram } from './programs/edgeBody.ts'
@@ -590,6 +590,18 @@ export class GraphRenderer extends TypedEmitter<RendererEvents> {
 
   getGraph(): RendererGraph {
     return this.graph
+  }
+
+  /** The display cache (returned by reference — zero-alloc) and its LIVE filled node count. The
+   *  hot-path mirror/adopt path reads these post-repaint: the P0 identity (surface order ≡ cache
+   *  node order) is what makes `positions`/`pickSizes` directly aliasable into the pick mirror
+   *  (GraphView adopts it) instead of a per-frame Map-lookup fill + `sizeOf` sweep. */
+  getNodeCache(): NodeDisplayCache {
+    return this.pipeline.nodeCache
+  }
+
+  getNodeCount(): number {
+    return this.pipeline.nodeCount
   }
 
   /** :fp sigma.ts:1798-1821 setGraph — swap the graph and drop hover state the new graph cannot

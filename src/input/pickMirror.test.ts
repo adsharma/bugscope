@@ -106,6 +106,76 @@ describe('PickMirror', () => {
     expect([...out]).toEqual([1, -2, 3, -4])
   })
 
+  it('adoptCache aliases the display cache O(1) — positions + hidden-zeroed pickSizes, by reference', () => {
+    const mirror = new PickMirror()
+    const surface = surfaceOf([['a', 1, 2], ['b', 3, 4], ['c', 5, 6]])
+    const positions = new Float32Array([1, 2, 3, 4, 5, 6])
+    const pickSizes = new Float32Array([11, 7, 0]) // 'c' hidden -> 0 (the pick convention)
+    mirror.adoptCache(surface, positions, pickSizes, 3)
+    expect(mirror.filled).toBe(true)
+    expect(mirror.sizesFilled).toBe(true)
+    expect(mirror.positions).toBe(positions)   // aliased, not copied
+    expect(mirror.sizes).toBe(pickSizes)
+    expect(mirror.count).toBe(3)
+    expect(mirror.ids).toEqual(['a', 'b', 'c'])
+  })
+
+  it('adoptCache clamps count to the surface length (the stale-tail rule)', () => {
+    const mirror = new PickMirror()
+    const surface = surfaceOf([['a', 1, 1], ['b', 2, 2]])
+    mirror.adoptCache(surface, new Float32Array(4), new Float32Array(2), 9) // cache ahead of surface
+    expect(mirror.count).toBe(2)
+  })
+
+  it('a fill after adoptCache reallocates OWNED buffers — the donated (paintable) arrays are never written', () => {
+    // The corruption this pins: adopted arrays ARE the renderer's display cache, which
+    // paintOverlays reads. A surface re-aim (invalidate) followed by a synchronous pick
+    // (click in a swap's commit window) used to fill IN PLACE through the alias.
+    const mirror = new PickMirror()
+    const donatedPositions = new Float32Array([1, 1, 2, 1, 3, 1])
+    const donatedSizes = new Float32Array([5, 5, 5])
+    mirror.adoptCache(surfaceOf([['a', 1, 1], ['b', 2, 1], ['c', 3, 1]]), donatedPositions, donatedSizes, 3)
+    mirror.invalidate()
+    mirror.fill(surfaceOf([['x', 7, 9], ['y', 8, 9]]), () => 4)
+    expect([...donatedPositions]).toEqual([1, 1, 2, 1, 3, 1])
+    expect([...donatedSizes]).toEqual([5, 5, 5])
+    expect(mirror.positions).not.toBe(donatedPositions)
+    expect(mirror.sizes).not.toBe(donatedSizes)
+    expect([...mirror.positions.subarray(0, 4)]).toEqual([7, 9, 8, 9])
+  })
+
+  it('fillSizes after adoptCache reallocates too — the sizes half has its own ownership flag', () => {
+    const mirror = new PickMirror()
+    const donatedSizes = new Float32Array([5, 6])
+    mirror.adoptCache(surfaceOf([['a', 1, 1], ['b', 2, 2]]), new Float32Array(4), donatedSizes, 2)
+    mirror.fillSizes(() => 9)
+    expect([...donatedSizes]).toEqual([5, 6])
+    expect(mirror.sizes).not.toBe(donatedSizes)
+    expect([...mirror.sizes.subarray(0, 2)]).toEqual([9, 9])
+  })
+
+  it('adoptCache with count 0 invalidates instead of claiming coverage', () => {
+    // filled=true over zero entries would answer null for everything AND suppress the
+    // compute-on-miss fallback — a mirror that "covers" nothing must not claim it covers anything.
+    const mirror = new PickMirror()
+    mirror.adoptCache(surfaceOf([['a', 1, 1]]), new Float32Array(2), new Float32Array(1), 0)
+    expect(mirror.filled).toBe(false)
+    expect(mirror.sizesFilled).toBe(false)
+    expect(mirror.surface).toBeNull()
+  })
+
+  it('adoptCache re-adopts across a cache reallocation (grow): the arrays are read fresh each frame', () => {
+    const mirror = new PickMirror()
+    mirror.adoptCache(surfaceOf([['a', 1, 1]]), new Float32Array([1, 1]), new Float32Array([5]), 1)
+    const grown = surfaceOf([['a', 1, 1], ['b', 2, 2]])
+    const grownPositions = new Float32Array([9, 9, 8, 8])
+    const grownSizes = new Float32Array([5, 4])
+    mirror.adoptCache(grown, grownPositions, grownSizes, 2)
+    expect(mirror.positions).toBe(grownPositions)
+    expect(mirror.sizes).toBe(grownSizes)
+    expect(mirror.count).toBe(2)
+  })
+
   it('writeFlexPositions refuses a surface it does not describe (the caller then refills itself)', () => {
     const mirror = new PickMirror()
     const surface = surfaceOf([['a', 1, 2]])

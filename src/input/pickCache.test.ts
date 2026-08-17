@@ -172,6 +172,45 @@ describe('PickCache — the frame mirrors and the edge grid', () => {
     expect(still.edge).toBe(moving.edge)
   })
 
+  it('adoptMirror — the P1 O(1) steady path — aliases the cache and answers identically to the O(n) fill', () => {
+    // getSurface must return a STABLE surface object for adoption to hold (in the app it is
+    // flexSurfaceRef.current, a stable ref); a fresh literal per call would look like a swap.
+    const surface = { ids: ['n1', 'n2', 'n3'], attrsById: new Map() as Map<string, { x: number; y: number }> }
+    const cache = new PickCache({
+      getSurface: () => surface,
+      sizeOf: () => 1,
+      getFrame: simpleFrame,
+      getGraph: () => makeGraph(),
+      epsilon: 1,
+    })
+    cache.bump()
+    const positions = new Float32Array([1, 1, 2, 1, 3, 1]) // n1,n2,n3 world coords
+    const pickSizes = new Float32Array([1, 1, 1])
+    cache.adoptMirror(surface, positions, pickSizes, 3, false)
+    expect(cache.mirror.positions).toBe(positions) // aliased, not copied — O(1)
+    expect(cache.mirror.sizes).toBe(pickSizes)
+    expect(cache.mirror.filled).toBe(true)
+    expect(cache.mirror.sizesFilled).toBe(true)
+    const { px, py } = proj(2, 1) // on n2
+    expect(cache.pick(px, py).node).toBe('n2')
+    // Same answer as the O(n) refill path, so the O(1) adoption is a drop-in.
+    const refilled = makeCache()
+    refilled.bump()
+    expect(cache.pick(px, py)).toEqual(refilled.pick(px, py))
+  })
+
+  it('adoptMirror honours hidden-zeroed pickSizes: a hidden node is never hit at its own position', () => {
+    const surface = { ids: ['n1', 'n2', 'n3'], attrsById: new Map() as Map<string, { x: number; y: number }> }
+    const cache = new PickCache({ getSurface: () => surface, sizeOf: () => 1, getFrame: simpleFrame, getGraph: () => makeGraph(), epsilon: 1 })
+    cache.bump()
+    // n2 parked far from n1/n3 and hidden (pickSizes 0).
+    const positions = new Float32Array([1, 1, 100, 100, 200, 200])
+    const pickSizes = new Float32Array([1, 0, 1])
+    cache.adoptMirror(surface, positions, pickSizes, 3, false)
+    const { px, py } = proj(100, 100)
+    expect(cache.pick(px, py).node).toBeNull()
+  })
+
   it('a size-less fill still answers: the pick fills the sizes on demand, once', () => {
     const cache = makeCache()
     cache.bump()

@@ -73,8 +73,8 @@ import { viewportAffine } from '../render/viewTransform.ts'
 import { createStyleResolver } from '../render/styleResolver.ts'
 import type { StyleResolver } from '../render/styleResolver.ts'
 import { GraphRenderer } from '../render/renderer.ts'
-import { FIT_DURATION_MS, STAGE_PADDING } from '../render/settings.ts'
-import { MouseCaptor } from '../input/mouseCaptor.ts'
+import { FIT_DURATION_MS, STAGE_PADDING, WHEEL_ZOOMING_RATIO } from '../render/settings.ts'
+import { DEFAULT_MOUSE_SETTINGS, MouseCaptor } from '../input/mouseCaptor.ts'
 import type { CaptorPort } from '../input/mouseCaptor.ts'
 import { TouchCaptor } from '../input/touchCaptor.ts'
 import { InteractionDispatcher } from '../input/interactionDispatcher.ts'
@@ -133,6 +133,10 @@ interface GraphViewProps {
   bandSpec?: BandGeometry | null
   /** Every camera move, with whether it is mid-animation (a settling zoom, our own fit). */
   onCameraRatio?: (ratio: number, animating: boolean) => void
+  /** The one reactive zoom-scrub knob: per-notch ratio. Applied to the wheel captor via its
+   *  `setSettings` seam; the cluster ladder consumes the same value through useZoomGranularity, so
+   *  whoever drives this drives both. Defaults to the feel-seam pin. */
+  wheelNotch?: number
   getNodeDisplayName: (node: GraphNode) => string
   getNodeColor: (node: GraphNode) => string
   getNodeSize: (node: GraphNode) => number
@@ -402,7 +406,7 @@ interface FlexSurface {
   basisMul: Float32Array | undefined
 }
 
-export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, pictureKey, genealogy, birthAnchor, bandSpec, onCameraRatio, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: GraphViewProps) {
+export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, pictureKey, genealogy, birthAnchor, bandSpec, onCameraRatio, wheelNotch, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: GraphViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const rendererRef = useRef<GraphRenderer | null>(null)
   // The hover state machine (src/input/interactionDispatcher.ts) asked for a highlights repaint.
@@ -469,6 +473,9 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
   //     the `raf.before` precompute hook and its one-pending guard are gone with it.
   const pickCacheRef = useRef<PickCache | null>(null)
   const dispatcherRef = useRef<InteractionDispatcher | null>(null)
+  // The wheel captor, so the reactive zoom notch can reach it through its `setSettings` seam
+  // (the captor is built once in the construction effect; settings changes MUST not rebuild it).
+  const mouseCaptorRef = useRef<MouseCaptor | null>(null)
   // THE ONE STYLING AUTHORITY, reachable from the style effect: its static per-node memo (display
   // name + base colour) is keyed on GraphNode identity, which cannot see the styling FUNCTIONS
   // changing their minds about an unchanged node. The style effect drops the memo for exactly that.
@@ -751,16 +758,30 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     })
     if (!affine) return false
 
-    // The screen-convention position array. Normally a straight copy out of the pick mirror the
-    // frame filled at step 3.5 (`[x, y * ySign]`, no Map lookup per node); `fillFlexPositions` is
-    // the fallback for the calls that happen OUTSIDE a frame — the seed effect and the style
-    // effect both run this pass before any tick has filled a mirror for the new surface.
-    if (!pickCacheRef.current?.mirror.writeFlexPositions(surface, affine.ySign, surface.pos)) {
+    // The flex positions (P2). STEADY PATH (inside a frame): flex reads the adopted MIRROR's raw
+    // world positions directly — `pos: mirror.positions` aliases the display cache O(1), no
+    // per-node copy — with `sySign: affine.ySign` so its y lands in viewport space exactly as a
+    // pre-flipped `[x, y * ySign]` array did. Used only when the mirror fully covers the surface
+    // (`count === surface.ids.length`): a commit window where the surface is ahead of the cache
+    // falls back, because `fillFlexPositions` parks uncovered nodes far off-screen (they must lose
+    // candidacy) where an aliased stale cache tail would not. FALLBACK (the seed/style effects run
+    // outside a frame, before any adoption): `fillFlexPositions` builds `[x, y * ySign]` into
+    // `surface.pos` and flex uses it with the default `sySign` 1.
+    const mirror = pickCacheRef.current?.mirror
+    const steady = !!mirror && mirror.surface === surface && mirror.count === surface.ids.length
+    let pos = surface.pos
+    let sySign = 1
+    if (steady) {
+      pos = mirror.positions
+      sySign = affine.ySign
+    } else {
       fillFlexPositions(surface.ids, surface.attrsById, affine.ySign, surface.pos)
+      pos = surface.pos
     }
     const flex = getFlexSet()
     flex.step({
-      pos: surface.pos,
+      pos,
+      sySign,
       n: surface.ids.length,
       k: affine.k,
       tx: affine.tx,
@@ -1026,25 +1047,20 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
 
     const atRest = !advanced && latest.layout.isSettled() && !transitionActive
 
-    // --- 3.5 THE PICK MIRRORS ---------------------------------------------------------------
-    // Dense world positions + resolved drawn sizes for the displayed surface, in paint order, so
-    // the NEXT frame's pick is array indexing and nothing else (src/input/pickMirror.ts states the
-    // ordering argument in full). Filled HERE, at the position write, because that is the moment
-    // this frame's coordinates are final and it precedes both the repaint and the label pass —
-    // which now reads its own screen array out of these mirrors instead of doing a second
-    // Map-lookup-per-node refill of its own. One dense pass per frame, where the old shape paid one
-    // for labels plus one per pick.
-    //
-    // `worldMoved` is the edge grid's only input: a frame that moved a coordinate drops the index
-    // and the edge scan falls back to the linear pass it always was; a still frame lets the next
-    // pick build it once and then keep it, through every pan and zoom, until something actually
-    // moves. Hovering a settled graph — the case the flame chart was taken in — is all grid.
-    // The SIZES half is skipped while no pointer is being tracked: nothing will pick this frame,
-    // and resolving every node's drawn size is a third of the fill's cost. The positions half runs
-    // regardless — the label pass below reads it, and reading it is cheaper than the Map-per-node
-    // refill that pass used to do for itself. The frame a pointer first appears on picks against
-    // an un-sized mirror and fills the sizes on demand, once.
-    pickCacheRef.current?.fillMirror(!atRest || bandApplied, Boolean(dispatcher?.getPointer()))
+    // --- 3.5 THE PICK MIRROR — NOW ADOPTED POST-REPAINT (P1), NOT FILLED HERE ------------------
+    // The frame's old step-3.5 `fillMirror` did two O(n) passes: a Map-lookup `attrsById.get(id)`
+    // per node for world positions, and a `sizeOf` resolution per node (`~0.20ms` at 15k while a
+    // pointer is tracked). Both are gone: the pipeline's one node pass (repaint step 6) already
+    // resolved every node's world position and put a hidden-zeroed `pickSizes` in the display cache,
+    // and the P0 identity (surface `ids` order ≡ cache node order — see setFlexSurface and the swap
+    // effect) makes those arrays directly aliasable into the mirror in O(1). The adoption happens
+    // right after the render decision below, SO positions+sizes are this frame's coherent pair and
+    // the label pass (step 7) reads freshly-adopted positions out of the mirror. The next frame's
+    // pick (step 0.5) reads it the same ≤1-frame-stale way it always has. A pick that arrives
+    // outside a frame (swap commit window, pre-first-repaint) still fills on demand via
+    // `mirror.fill`/`fillSizes` — unchanged.
+    // `worldMoved` (the edge-grid gate) is carried into the adoption below, from this same `atRest`
+    // /`bandApplied` pair.
 
     // --- the pinned frame ---
     // FROZEN FOR THE LENGTH OF A DRAG. The drag inverts pointer -> world through this box, so a box
@@ -1128,6 +1144,23 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       renderOwedRef.current = false
       repaint()
     }
+
+    // THE PICK MIRROR ADOPT (P1) — O(1), after the repaint so positions+sizes are this frame's
+    // coherent pair. On the paint-nothing / highlights-only branch the cache holds the last full
+    // repaint's picture, which is correct: those frames move nothing. The pick at the top of the
+    // NEXT frame reads this mirror; a pick landing outside a frame fills on demand. `worldMoved`
+    // gates the edge grid exactly as the old step-3.5 fillMirror did.
+    const renderer = rendererRef.current
+    if (renderer && pickCacheRef.current) {
+      pickCacheRef.current.adoptMirror(
+        flexSurfaceRef.current,
+        renderer.getNodeCache().positions,
+        renderer.getNodeCache().pickSizes,
+        renderer.getNodeCount(),
+        !atRest || bandApplied,
+      )
+    }
+
     // Runs on the cheap path too: it is what keeps a coincident wake honest (a style-effect or
     // resize wake landing on the same tick as a hover still gets its label re-rank, and a
     // changed set forces the full repaint below at the park).
@@ -1719,6 +1752,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // coordinate maths are measured against one box.
     const mouseLayer = renderer.getMouseLayer() as unknown as ContainerLike
     const mouseCaptor = new MouseCaptor(mouseLayer, port)
+    mouseCaptorRef.current = mouseCaptor
     const touchCaptor = new TouchCaptor(mouseLayer, port)
     const dispatcher = new InteractionDispatcher(mouseCaptor, pickCache, () => {
       highlightsDirtyRef.current = true
@@ -2048,6 +2082,22 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // rafKey is a useId value — stable for the component's whole life, listed only to satisfy
     // exhaustive-deps. The effect still runs exactly once per mount.
   }, [rafKey])
+
+  // THE REACTIVE ZOOM NOTCH — the reactive-pattern spike. The wheel captor was built once (above);
+  // its per-notch ratio is now driven from reactive state through the same `setSettings` seam the
+  // fork exposed, WITHOUT rebuilding the captor (which would rebuild the renderer and lose the
+  // camera). Runs on mount AFTER the construction effect (declared after it), so the very first
+  // paint already carries the reactive value. Everything else in MouseSettings stays at the pinned
+  // defaults until we lift it the same way.
+  useEffect(
+    () => {
+      mouseCaptorRef.current?.setSettings({
+        ...DEFAULT_MOUSE_SETTINGS,
+        zoomingRatio: wheelNotch ?? WHEEL_ZOOMING_RATIO,
+      })
+    },
+    [wheelNotch],
+  )
 
   // Style changes are picked up by the next render (the StyleResolver reads the live props ref);
   // a new graph is swapped in through setGraph. Both keep the camera state the user left behind.

@@ -1,4 +1,6 @@
-// Vendored from unstoppable@996723a — packages/field/src/altitude/flex.test.ts — verbatim
+// Vendored from unstoppable@996723a — packages/field/src/altitude/flex.test.ts — deviations:
+// (1) the "P2 EXTENSION" describe block at the bottom covers bugscope's sySign deviation (see
+//     flex.ts header); everything above it is verbatim.
 import { describe, it, expect } from "vitest";
 import { FlexSet, type FlexFrame, type FlexParams } from "./flex";
 import { approach, presence } from "./primitives";
@@ -310,5 +312,46 @@ describe("FlexSet — Phase-1 parent-open gate (disclosure)", () => {
     }
     expect(variant.sideOf(0)).toBe(base.sideOf(0));
     expect(variant.sideOf(1)).toBe(base.sideOf(1));
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// P2 EXTENSION (bugscope, not vendored): `sySign` — the screen-convention Y fold that lets a
+// caller feed flex RAW WORLD positions (GraphView adopting the display cache straight into `pos`,
+// O(1), no per-node copy) while landing on the exact same y axis a pre-flipped `[x, y·ySign]`
+// array produced. Safe because `pos[2i+1]·sySign·k + ty` IS `(y·ySign)·k + ty` — the identical
+// expression, bit-exact for ±1 — asserted below as byte-identical `sideOf` trajectories. (NOT a
+// symmetry claim: the y cull band is asymmetric; a flip without compensating ty changes
+// candidacy and ranking.)
+// ---------------------------------------------------------------------------------------------
+describe("FlexSet — sySign (world-positions Y fold)", () => {
+  // viewport 100×100 centred at (50,50); k=1, tx=ty=0 (the F() fixture) → world coords are screen.
+  const world = new Float32Array([40, 30, 50, 60, 55, 45]); // node0, node1, node2
+  const params = P({ budget: 2 });
+
+  it("raw positions + sySign -1 reproduce the pre-flipped [x, y·ySign] array exactly", () => {
+    const fxFlip = new FlexSet(); fxFlip.resize(3);
+    const fxRaw = new FlexSet(); fxRaw.resize(3);
+    const flipped = new Float32Array([40, -30, 50, -60, 55, -45]); // y·(−1)
+    for (let s = 0; s < 40; s++) {
+      fxFlip.step(F({ pos: flipped, n: 3, params }));
+      fxRaw.step(F({ pos: world, n: 3, params, sySign: -1 }));
+    }
+    for (let i = 0; i < 3; i++) {
+      expect(fxRaw.isLive(i)).toBe(fxFlip.isLive(i));
+      expect(fxRaw.sideOf(i)).toBe(fxFlip.sideOf(i));
+    }
+  });
+
+  it("sySign absent is byte-identical to sySign 1 (the vendored verbatim default)", () => {
+    const base = new FlexSet(); base.resize(3);
+    const one = new FlexSet(); one.resize(3);
+    for (let s = 0; s < 20; s++) {
+      base.step(F({ pos: world, n: 3, params }));
+      one.step(F({ pos: world, n: 3, params, sySign: 1 }));
+    }
+    expect(one.sideOf(0)).toBe(base.sideOf(0));
+    expect(one.sideOf(1)).toBe(base.sideOf(1));
+    expect(one.sideOf(2)).toBe(base.sideOf(2));
   });
 });

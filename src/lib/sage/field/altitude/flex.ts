@@ -1,4 +1,13 @@
-// Vendored from unstoppable@996723a — packages/field/src/altitude/flex.ts — verbatim
+// Vendored from unstoppable@996723a — packages/field/src/altitude/flex.ts — deviations:
+// (1) FlexFrame.sySign?: number — a screen-convention Y multiplier folded into the gather's
+//     projection (`sy = pos[2i+1]·sySign·k + ty`). Absent ⇒ 1, byte-identical to upstream. It
+//     exists so a caller can feed RAW WORLD positions (aliasing a display cache, O(1), no
+//     per-node flip copy) and land on exactly the axis a pre-flipped [x, y·ySign] array with the
+//     SAME ty produced: the two are the SAME EXPRESSION evaluated in the same order — an
+//     algebraic identity, NOT a symmetry argument. (The y cull band [-cullM, h+cullM] is not
+//     symmetric, and sySign=-1 vs 1 over the same positions changes both candidacy and ranking —
+//     probed. The identity is also only bit-exact because ±1 negation is exact in f32.)
+//     UPSTREAM CANDIDATE for unstoppable/packages/field/src/altitude/flex.ts.
 // flex.ts — flex v0: the per-node screen-space allocation competition, lifted
 // three-free out of ShaderField. Given a zoom k and node screen positions, each
 // step resolves ONE allocation (px), rolls its presence, gathers the in-view
@@ -20,6 +29,16 @@ export interface FlexParams {
 
 export interface FlexFrame {
   pos: Float32Array; n: number; k: number; tx: number; ty: number;
+  /** Screen-convention Y multiplier folded into the gather (default 1). flex's projection is
+   *  `sx = pos[2i]·k + tx, sy = pos[2i+1]·k + ty`; a caller feeding RAW WORLD positions (as
+   *  GraphView's hot path does, adopting the display cache straight into `pos` with no per-node
+   *  copy) passes `sySign: affine.ySign` so the y axis lands in viewport space exactly as the
+   *  pre-flipped `[x, y·ySign]` array did. Absent ⇒ 1, byte-identical to the vendored verbatim.
+   *  Why it is safe: `pos[2i+1]·sySign·k + ty` over raw y IS `(y·ySign)·k + ty` over a
+   *  pre-flipped array — the same expression in the same order, bit-exact because ±1 negation is
+   *  exact in f32. It is NOT a symmetry argument: the y cull band [-cullM, h+cullM] is not
+   *  symmetric, and flipping y without compensating ty changes candidacy AND ranking (probed). */
+  sySign?: number;
   width: number; height: number;
   params: FlexParams;
   /** Warmup gate for promotePerFrame staging: true = this index needs NO warmup
@@ -103,7 +122,7 @@ export class FlexSet {
     const sticky = p.sticky ?? STICKY;
     const ease = p.ease ?? SCALE_EASE;
     const cullM = p.cullM ?? CULL_M;
-    const { pos, k, tx, ty, width, height } = f;
+    const { pos, k, tx, ty, width, height, sySign = 1 } = f;
     const n = Math.min(f.n, this.sides.length);
     const bmul = f.basisMul && f.basisMul.length >= n ? f.basisMul : undefined;
     this.perNode = !!bmul;
@@ -148,7 +167,7 @@ export class FlexSet {
       for (let i = 0; i < n; i++) {
         if (bmul && this.targets[i] < 0.5) continue;   // v1: too small to draw at its own basis yet
         if (parentIndex && open && parentIndex[i] >= 0 && parentIndex[i] !== i && open[parentIndex[i]] === 0) continue; // Phase 1: parent closed ⇒ child not a candidate
-        const sx = pos[2 * i] * k + tx, sy = pos[2 * i + 1] * k + ty;
+        const sx = pos[2 * i] * k + tx, sy = pos[2 * i + 1] * sySign * k + ty;
         if (sx < -cullM || sx > width + cullM || sy < -cullM || sy > height + cullM) continue;
         const dx = sx - ccx, dy = sy - ccy;
         let d = dx * dx + dy * dy;

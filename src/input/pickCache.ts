@@ -138,15 +138,47 @@ export class PickCache {
   }
 
   /**
-   * THE FRAME'S MIRROR FILL — called from the position-write step, after this frame's coordinates
-   * are settled and before the repaint.
+   * THE STEADY-FRAME MIRROR ADOPT (the P0/P1 hot-path cut, from GraphView post-repaint): adopt the
+   * display cache's `positions`/`pickSizes` into the mirror O(1) — replacing the frame's old
+   * step-3.5 `fillMirror` Map-lookup fill AND its `sizeOf` sweep — and gate the edge grid on world
+   * movement, exactly as `fillMirror` did. `count` is the cache's live filled node count (clamped to
+   * the surface inside the mirror).
    *
-   * `worldMoved` says whether this frame actually moved any world coordinate. It drives the edge
-   * grid only: a moving world drops the index (the scans fall back to the full linear pass, which
-   * is what they did before this ever existed), and a still world lets the next pick build it.
+   * `worldMoved` says whether this frame actually moved any world coordinate: a moving world drops
+   * the edge grid (the scans fall back to the full linear pass); a still world keeps it so the next
+   * pick can build/reuse it.
    *
-   * `withSizes` false fills positions only — the caller's way of saying "no pointer is being
-   * tracked, nothing will pick this frame". A pick that happens anyway fills them on demand.
+   * `fillMirror` (and `mirror.fill`/`fillSizes`) remain for the O(n) fallback — picks arriving
+   * OUTSIDE a frame (a click inside a swap's commit window, a pre-first-repaint query) and for the
+   * no-pointer/lazy-size behaviours the tests pin.
+   */
+  adoptMirror(
+    surface: FlexSurfaceLike | null,
+    positions: Float32Array,
+    pickSizes: Float32Array,
+    count: number,
+    worldMoved: boolean,
+  ): void {
+    if (!surface) {
+      this.invalidate()
+      return
+    }
+    this.mirror.adoptCache(surface, positions, pickSizes, count)
+    if (worldMoved) {
+      this.grid = null
+      this.worldMoving = true
+    } else {
+      this.worldMoving = false
+    }
+  }
+
+  /**
+   * The O(n) mirror fill (the frame's pre-P1 shape, kept for tests and as the documented fallback):
+   * from the position-write step, after this frame's coordinates are settled and before the repaint.
+   *
+   * `worldMoved` drives the edge grid (see `adoptMirror`). `withSizes` false fills positions only —
+   * the caller's way of saying "no pointer is being tracked, nothing will pick this frame"; a pick
+   * that happens anyway fills them on demand.
    */
   fillMirror(worldMoved: boolean, withSizes = true): void {
     this.mirror.fill(this.args.getSurface(), withSizes ? this.args.sizeOf : null)
