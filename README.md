@@ -106,14 +106,15 @@ a clean world-swap, so switching rungs needs no extra UI:
 | Fixture — Small (25) | 25 | 27 | The hand-written fixture the characterization tests use. Every node is known by name. |
 | Fixture — Medium (500) | 500 (+1 expander) | ~1.2k | Browsable synthetic graph. The one rung that still exercises the expander/paging path. |
 | Fixture — Large (5k) | 5,000 | ~14k | Scrub feel, kernel settle, label competition with real pressure. |
+| Fixture — Thicc (15k) | 15,000 | ~43k | The middle of the stress range: heavy enough to hurt a regression, light enough to iterate on. Built lazily (~50ms) and memoized. |
 | Fixture — Massive (50k) | 50,000 | ~148k | The stress rung. Built lazily on first selection (~170ms, ~26MB heap) and memoized for the session. |
 
-The three synthetic rungs come from `src/fixtures/syntheticGraphs.ts`: a deterministic
+The four synthetic rungs come from `src/fixtures/syntheticGraphs.ts`: a deterministic
 hierarchical planted-partition generator (two cluster levels, preferential attachment
 inside communities so degree has a real tail, a six-word relation vocabulary so
 aggregate edge labels collapse the way they do on real data). It is seeded with the
-vendored PCG — same rung, same graph, every session. Large and massive carry **no**
-expander nodes, so `expand_node` is unreachable from the UI there.
+vendored PCG — same rung, same graph, every session. Every rung above medium carries
+**no** expander nodes, so `expand_node` is unreachable from the UI there.
 
 LLM cluster naming returns `[]` in fixture mode, and the file-picker commands reject
 with a pointer back to the desktop app.

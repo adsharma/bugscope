@@ -6,8 +6,8 @@
 // `generate_handler![...]` list is answered from the fixtures, deterministically —
 // same call, same bytes, every time.
 //
-// The database picker is the SCALE picker here: four fake databases, one per rung of
-// the ladder (25 / 500 / 5,000 / 50,000 nodes). Switching databases is already a
+// The database picker is the SCALE picker here: five fake databases, one per rung of
+// the ladder (25 / 500 / 5,000 / 15,000 / 50,000 nodes). Switching databases is already a
 // clean world-swap in the app, so switching rungs needs no new UI. Every db-scoped
 // command carries `id` (the selected database id) — see src/hooks/useGraphData.ts —
 // and is answered against that rung's fixture.
@@ -50,7 +50,8 @@ export const FIXTURE_DATABASES: Database[] = [
   { id: 0, name: 'Fixture — Small (25)', path: '/fixtures/fixture-small.lbug', relativePath: 'fixtures/fixture-small.lbug' },
   { id: 1, name: 'Fixture — Medium (500)', path: '/fixtures/fixture-medium.lbug', relativePath: 'fixtures/fixture-medium.lbug' },
   { id: 2, name: 'Fixture — Large (5k)', path: '/fixtures/fixture-large.lbug', relativePath: 'fixtures/fixture-large.lbug' },
-  { id: 3, name: 'Fixture — Massive (50k)', path: '/fixtures/fixture-massive.lbug', relativePath: 'fixtures/fixture-massive.lbug' },
+  { id: 3, name: 'Fixture — Thicc (15k)', path: '/fixtures/fixture-thicc.lbug', relativePath: 'fixtures/fixture-thicc.lbug' },
+  { id: 4, name: 'Fixture — Massive (50k)', path: '/fixtures/fixture-massive.lbug', relativePath: 'fixtures/fixture-massive.lbug' },
 ]
 
 const SEARCH_RESULT_LIMIT = 25
@@ -68,7 +69,8 @@ function buildGraphFor(databaseId: number): GraphData {
   switch (databaseId) {
     case 1: return buildSyntheticGraphFixture('medium')
     case 2: return buildSyntheticGraphFixture('large')
-    case 3: return buildSyntheticGraphFixture('massive')
+    case 3: return buildSyntheticGraphFixture('thicc')
+    case 4: return buildSyntheticGraphFixture('massive')
     default: return buildClusteredGraphFixture()
   }
 }
@@ -195,8 +197,8 @@ function neighborhood(databaseId: number, nodeId: string): GraphData {
  * smaller expander, mirroring what expand_node_from_full does in Rust. New nodes are
  * appended, so membership only needs extending — positionally, at every level.
  *
- * Only the small and medium rungs have an expander at all; large and massive have
- * none, so the UI can never reach this path there (useGraphData.handleNodeClick only
+ * Only the small and medium rungs have an expander at all; large, thicc and massive
+ * have none, so the UI can never reach this path there (useGraphData.handleNodeClick only
  * fires expand_node for nodes with `expansionKind === 'node'`). A direct call still
  * gets a real answer instead of a silent no-op: an informative rejection.
  */

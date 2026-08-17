@@ -2,8 +2,8 @@
 //
 // src/fixtures/graphFixtures.ts hand-writes 25 nodes so characterization tests can
 // reason about every one of them. This module does the opposite job: it *generates*
-// graphs big enough to feel the renderer (500 / 5,000 / 50,000 nodes), in the exact
-// shape the Rust backend serializes, so browser fixture mode can put scale behind
+// graphs big enough to feel the renderer (500 / 5,000 / 15,000 / 50,000 nodes), in the
+// exact shape the Rust backend serializes, so browser fixture mode can put scale behind
 // the database picker.
 //
 // Contracts this file honours (see src/graph/clusters.ts and src/types/graph.ts):
@@ -34,7 +34,7 @@ import type {
 import { buildGraphCsr } from '../graph/csr.ts'
 import { makePCG } from '../lib/sage/force/core/prng.ts'
 
-export type SyntheticGraphPreset = 'medium' | 'large' | 'massive'
+export type SyntheticGraphPreset = 'medium' | 'large' | 'thicc' | 'massive'
 
 export interface SyntheticGraphOptions {
   /** PCG seed. Same seed + same knobs => byte-identical graph. */
@@ -53,8 +53,8 @@ export interface SyntheticGraphOptions {
   crossL1EdgesPerNode?: number
   /**
    * Hidden-neighbor count for the single expander node. 0 means no expander at all,
-   * which is what large/massive want: with no expander the UI can never reach
-   * `expand_node` (useGraphData only fires it for `expansionKind === 'node'`).
+   * which is what every rung above medium wants: with no expander the UI can never
+   * reach `expand_node` (useGraphData only fires it for `expansionKind === 'node'`).
    */
   expanderHiddenCount?: number
 }
@@ -85,6 +85,19 @@ export const SYNTHETIC_GRAPH_PRESETS: Record<SyntheticGraphPreset, ResolvedOptio
     intraL0Attachments: 2,
     crossL0EdgesPerNode: 0.7,
     crossL1EdgesPerNode: 0.15,
+    expanderHiddenCount: 0,
+  },
+  // Between large and massive, both in node count and in shape: the counts sit on
+  // the line the two neighbours draw, so the ladder's edges-per-node and
+  // nodes-per-community stay flat as you climb.
+  thicc: {
+    seed: 0x5448,
+    nodeCount: 15_000,
+    level1ClusterCount: 13,
+    level0ClusterCount: 80,
+    intraL0Attachments: 2,
+    crossL0EdgesPerNode: 0.75,
+    crossL1EdgesPerNode: 0.17,
     expanderHiddenCount: 0,
   },
   massive: {

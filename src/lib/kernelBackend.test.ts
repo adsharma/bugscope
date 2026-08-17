@@ -17,12 +17,13 @@ describe('chooseKernelBackend — the size threshold', () => {
     expect(chooseKernelBackend({ nodeCount: WASM_NODE_THRESHOLD - 1, ...AVAILABLE })).toBe('ts-bh')
   })
 
-  it('holds across the fixture ladder: Small/Medium stay on the main thread, Large/Massive do not', () => {
+  it('holds across the fixture ladder: Small/Medium stay on the main thread, Large and up do not', () => {
     // The ladder's real sizes (src/fixtures/syntheticGraphs.ts) — the point of the threshold is
     // that it lands BETWEEN the pictures a person actually switches between.
     expect(chooseKernelBackend({ nodeCount: 25, ...AVAILABLE })).toBe('ts-bh')      // hand fixture
     expect(chooseKernelBackend({ nodeCount: 500, ...AVAILABLE })).toBe('ts-bh')     // medium
     expect(chooseKernelBackend({ nodeCount: 5_000, ...AVAILABLE })).toBe('wasm')    // large
+    expect(chooseKernelBackend({ nodeCount: 15_000, ...AVAILABLE })).toBe('wasm')   // thicc
     expect(chooseKernelBackend({ nodeCount: 50_000, ...AVAILABLE })).toBe('wasm')   // massive
   })
 

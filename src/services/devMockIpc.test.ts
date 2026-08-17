@@ -4,6 +4,8 @@
 // The 5k and 50k rungs are deliberately NOT built here — the ladder's contracts are
 // covered by src/fixtures/syntheticGraphs.test.ts, and this file only needs to prove
 // the routing. Building 50k nodes to assert a route would cost 200ms for nothing.
+// The 15k rung is the one exception: it is the id that moved when Thicc was inserted,
+// so its route is worth ~50ms of generation to pin.
 
 import { describe, expect, it } from 'vitest'
 import { FIXTURE_DATABASES, fixtureGraphFor, mockInvoke } from './devMockIpc.ts'
@@ -12,15 +14,17 @@ import type { Database, GraphData, GraphNode, LlmClusterNameResult } from '../ty
 
 const SMALL = 0
 const MEDIUM = 1
+const THICC = 3
 
 describe('fixture mode — the database ladder', () => {
-  it('serves four databases, ids 0-3, starting on the small rung', async () => {
+  it('serves five databases, ids 0-4, in scale order, starting on the small rung', async () => {
     const databases = await mockInvoke<Database[]>('get_databases')
-    expect(databases.map(database => database.id)).toEqual([0, 1, 2, 3])
+    expect(databases.map(database => database.id)).toEqual([0, 1, 2, 3, 4])
     expect(databases.map(database => database.name)).toEqual([
       'Fixture — Small (25)',
       'Fixture — Medium (500)',
       'Fixture — Large (5k)',
+      'Fixture — Thicc (15k)',
       'Fixture — Massive (50k)',
     ])
     expect(await mockInvoke<number>('get_initial_database_id')).toBe(0)
@@ -35,6 +39,12 @@ describe('fixture mode — the database ladder', () => {
     expect(small.nodes[0].id).not.toBe(medium.nodes[0].id)
   })
 
+  it('routes the renumbered thicc id to the 15k rung', async () => {
+    const thicc = await mockInvoke<GraphData>('get_graph', { id: THICC })
+    expect(thicc.nodes.length).toBe(15_000)
+    expect(thicc).not.toBe(await mockInvoke<GraphData>('get_graph', { id: MEDIUM }))
+  })
+
   it('memoizes each rung, so the same database keeps the same world', async () => {
     const first = await mockInvoke<GraphData>('get_graph', { id: MEDIUM })
     const second = await mockInvoke<GraphData>('get_graph', { id: MEDIUM })
@@ -43,6 +53,8 @@ describe('fixture mode — the database ladder', () => {
     expect(second).toBe(first)
     expect(viaQuery).toBe(first)
     expect(fixtureGraphFor(MEDIUM)).toBe(first)
+    // and the same holds for the rung that was inserted mid-ladder
+    expect(await mockInvoke<GraphData>('get_graph', { id: THICC })).toBe(fixtureGraphFor(THICC))
   })
 
   it('falls back to the small rung for an unknown database id', async () => {
@@ -187,10 +199,13 @@ describe('fixture mode — the rest of the bridge', () => {
 
 describe('fixture mode — the ladder is what the picker offers', () => {
   it('names every rung with its node count', () => {
-    expect(FIXTURE_DATABASES).toHaveLength(4)
+    expect(FIXTURE_DATABASES).toHaveLength(5)
     FIXTURE_DATABASES.forEach(database => {
-      expect(database.name).toMatch(/^Fixture — /)
+      expect(database.name).toMatch(/^Fixture — .+ \(\d+k?\)$/)
       expect(database.relativePath.endsWith('.lbug')).toBe(true)
     })
+    // Ids are positional and unique — the picker's rows can never collide.
+    expect(new Set(FIXTURE_DATABASES.map(database => database.id)).size).toBe(FIXTURE_DATABASES.length)
+    expect(new Set(FIXTURE_DATABASES.map(database => database.path)).size).toBe(FIXTURE_DATABASES.length)
   })
 })

@@ -2,8 +2,8 @@
 // generated content (no snapshots): the graph is allowed to change shape, but the
 // contracts the app reads it through are not.
 //
-// The two big fixtures are built once in beforeAll and shared, so the whole file
-// costs roughly one medium + one large + one massive generation.
+// The big fixtures are built once in beforeAll and shared, so the whole file costs
+// roughly one medium + one large + one thicc + one massive generation.
 
 import { beforeAll, describe, expect, it } from 'vitest'
 import {
@@ -57,12 +57,17 @@ function expectPositionalMembership(graph: GraphData, indexes: number[]) {
 
 let medium: GraphData
 let large: GraphData
+let thicc: GraphData
 let massive: GraphData
+let thiccBuildMs = 0
 let massiveBuildMs = 0
 
 beforeAll(() => {
   medium = buildSyntheticGraphFixture('medium')
   large = buildSyntheticGraphFixture('large')
+  const thiccStarted = performance.now()
+  thicc = buildSyntheticGraphFixture('thicc')
+  thiccBuildMs = performance.now() - thiccStarted
   const started = performance.now()
   massive = buildSyntheticGraphFixture('massive')
   massiveBuildMs = performance.now() - started
@@ -90,13 +95,32 @@ describe('buildSyntheticGraphFixture — preset shape', () => {
   it('emits the requested node counts (plus medium\'s single expander)', () => {
     expect(medium.nodes.length).toBe(SYNTHETIC_GRAPH_PRESETS.medium.nodeCount + 1)
     expect(large.nodes.length).toBe(SYNTHETIC_GRAPH_PRESETS.large.nodeCount)
+    expect(thicc.nodes.length).toBe(SYNTHETIC_GRAPH_PRESETS.thicc.nodeCount)
     expect(massive.nodes.length).toBe(SYNTHETIC_GRAPH_PRESETS.massive.nodeCount)
   })
 
+  it('places thicc between large and massive on every knob of the ladder', () => {
+    const { large: below, thicc: rung, massive: above } = SYNTHETIC_GRAPH_PRESETS
+    expect(rung.nodeCount).toBe(15_000)
+    ;([
+      'nodeCount',
+      'level1ClusterCount',
+      'level0ClusterCount',
+      'crossL0EdgesPerNode',
+      'crossL1EdgesPerNode',
+    ] as const).forEach(knob => {
+      expect(rung[knob]).toBeGreaterThan(below[knob])
+      expect(rung[knob]).toBeLessThan(above[knob])
+    })
+    // Above medium the rungs carry no expander, so expand_node stays unreachable.
+    expect(rung.expanderHiddenCount).toBe(0)
+  })
+
   it('emits two cluster levels with the requested cluster counts', () => {
-    const cases: Array<[GraphData, 'medium' | 'large' | 'massive']> = [
+    const cases: Array<[GraphData, 'medium' | 'large' | 'thicc' | 'massive']> = [
       [medium, 'medium'],
       [large, 'large'],
+      [thicc, 'thicc'],
       [massive, 'massive'],
     ]
     cases.forEach(([graph, preset]) => {
@@ -108,7 +132,7 @@ describe('buildSyntheticGraphFixture — preset shape', () => {
   })
 
   it('wires roughly 2-4 edges per node at every rung', () => {
-    const ratios = [medium, large, massive].map(graph => graph.links.length / graph.nodes.length)
+    const ratios = [medium, large, thicc, massive].map(graph => graph.links.length / graph.nodes.length)
     ratios.forEach(ratio => {
       expect(ratio).toBeGreaterThan(2)
       expect(ratio).toBeLessThan(4)
@@ -128,20 +152,22 @@ describe('buildSyntheticGraphFixture — membership contracts', () => {
     expectPositionalMembership(medium, medium.nodes.map((_, index) => index))
   })
 
-  it('keeps membership positional at 50k (massive, PCG-sampled)', () => {
-    const levels = massive.clusterLevels ?? []
-    levels.forEach(level => expect(level.membership.length).toBe(massive.nodes.length))
+  it('keeps membership positional at 15k and 50k (thicc/massive, PCG-sampled)', () => {
+    ;[thicc, massive].forEach(graph => {
+      const levels = graph.clusterLevels ?? []
+      levels.forEach(level => expect(level.membership.length).toBe(graph.nodes.length))
 
-    const pcg = makePCG(1234)
-    const sample: number[] = []
-    for (let draw = 0; draw < 500; draw += 1) {
-      sample.push(Math.floor(pcg.float01() * massive.nodes.length))
-    }
-    expectPositionalMembership(massive, sample)
+      const pcg = makePCG(1234)
+      const sample: number[] = []
+      for (let draw = 0; draw < 500; draw += 1) {
+        sample.push(Math.floor(pcg.float01() * graph.nodes.length))
+      }
+      expectPositionalMembership(graph, sample)
+    })
   })
 
   it('declares cluster.size as the real member count at both levels', () => {
-    ;[medium, large, massive].forEach(graph => {
+    ;[medium, large, thicc, massive].forEach(graph => {
       ;(graph.clusterLevels ?? []).forEach(level => {
         const counts = new Map<number, number>()
         level.membership.forEach(clusterId => counts.set(clusterId, (counts.get(clusterId) ?? 0) + 1))
@@ -151,7 +177,7 @@ describe('buildSyntheticGraphFixture — membership contracts', () => {
   })
 
   it('gives every level-0 cluster a parent that exists at level 1, and level 1 no parent', () => {
-    ;[medium, large, massive].forEach(graph => {
+    ;[medium, large, thicc, massive].forEach(graph => {
       const [level0, level1] = graph.clusterLevels ?? []
       const level1Ids = new Set(level1.clusters.map(cluster => cluster.clusterId))
       level0.clusters.forEach(cluster => {
@@ -182,13 +208,23 @@ describe('buildSyntheticGraphFixture — node and link integrity', () => {
         expect(node.id).toBe(`t${node.tableId}:${node.rowid}`)
       }
     })
-    // and the massive rung's ids are unique too
-    expect(new Set(massive.nodes.map(node => node.id)).size).toBe(massive.nodes.length)
+    // and the big rungs' ids are unique, well-formed, and still disjoint from the
+    // small fixture — counted rather than asserted per node, which would cost seconds.
+    ;[thicc, massive].forEach(graph => {
+      expect(new Set(graph.nodes.map(node => node.id)).size).toBe(graph.nodes.length)
+      let malformed = 0
+      let collisions = 0
+      graph.nodes.forEach(node => {
+        if (node.id !== `t${node.tableId}:${node.rowid}`) malformed += 1
+        if (smallIds.has(node.id)) collisions += 1
+      })
+      expect({ malformed, collisions }).toEqual({ malformed: 0, collisions: 0 })
+    })
   })
 
   it('resolves every link endpoint to a real node', () => {
     // Counted rather than asserted per link: 150k expect() calls cost seconds.
-    ;[medium, large, massive].forEach(graph => {
+    ;[medium, large, thicc, massive].forEach(graph => {
       const ids = new Set(graph.nodes.map(node => node.id))
       let dangling = 0
       let selfLoops = 0
@@ -214,7 +250,7 @@ describe('buildSyntheticGraphFixture — node and link integrity', () => {
   })
 
   it('grows a hub tail: max degree is more than 3x the median', () => {
-    ;[medium, large, massive].forEach(graph => {
+    ;[medium, large, thicc, massive].forEach(graph => {
       const degrees = degreeByIndex(graph).sort((a, b) => a - b)
       const median = degrees[Math.floor(degrees.length / 2)]
       const max = degrees[degrees.length - 1]
@@ -226,7 +262,7 @@ describe('buildSyntheticGraphFixture — node and link integrity', () => {
 
 describe('buildSyntheticGraphFixture — csr', () => {
   it('emits a csr consistent with the node and link arrays', () => {
-    ;[medium, large, massive].forEach(graph => {
+    ;[medium, large, thicc, massive].forEach(graph => {
       const csr = graph.csr
       expect(csr?.indptr.length).toBe(graph.nodes.length + 1)
       expect(csr?.indices.length).toBe(graph.links.length)
@@ -275,8 +311,8 @@ describe('buildSyntheticGraphFixture — expanders', () => {
     expect(link?.label).toBe('more')
   })
 
-  it('leaves large and massive with no expander at all, so expand_node is unreachable', () => {
-    ;[large, massive].forEach(graph => {
+  it('leaves every rung above medium with no expander at all, so expand_node is unreachable', () => {
+    ;[large, thicc, massive].forEach(graph => {
       expect(findExpanderNode(graph)).toBeUndefined()
       expect(graph.nodes.some(node => node.id.startsWith('__expand__:'))).toBe(false)
     })
@@ -289,6 +325,12 @@ describe('buildSyntheticGraphFixture — cost', () => {
   // quadratic" tripwire, not a benchmark.
   it('builds the 50k rung in well under two seconds', () => {
     expect(massiveBuildMs).toBeLessThan(2000)
+  })
+
+  // ~55ms for 15k nodes / ~43k links. Same tripwire, scaled: the 15k rung costs
+  // roughly a third of the 50k one, which is what linear-in-nodes looks like.
+  it('builds the 15k rung in well under a second', () => {
+    expect(thiccBuildMs).toBeLessThan(1000)
   })
 
   it('rejects impossible option combinations instead of looping', () => {
