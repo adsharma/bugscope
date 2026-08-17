@@ -46,6 +46,18 @@ export interface PictureKey {
    *  crossings are rung changes like any other — the classification does not care which shape the
    *  rung string takes, only whether it moved. */
   rung: string | null
+  /**
+   * ANTIGRAVITY's spawn counter, bumped once per batch of committed hosts (0 out of mode, and 0
+   * forever if nobody ever commits anything).
+   *
+   * It is a COUNTER for the same reason `world` and `expansion` are: a spawn rewrites the node set of
+   * the same picture at the same path and the same rung, so payload identity cannot tell it from an
+   * in-place edit. And it is deliberately ranked BELOW the expansion counter and ABOVE the path, so a
+   * spawn classifies as `incremental` — which is exactly the policy a spawn wants (warm seed, alpha
+   * scaled by the birth fraction, frame preserved, NO re-fit): the newborn ring is a handful of bodies
+   * appearing around a parent the user is looking at, and the camera must not move for it.
+   */
+  disclosure: number
 }
 
 export interface SwapPolicy {
@@ -71,6 +83,7 @@ export function classifySwap(prev: PictureKey | null, next: PictureKey): SwapCla
   if (!prev) return 'fresh'
   if (prev.world !== next.world) return 'fresh'
   if (prev.expansion !== next.expansion) return 'incremental'
+  if (prev.disclosure !== next.disclosure) return 'incremental'
   if (prev.path !== next.path) return 'drill'
   if (prev.rung !== next.rung) return 'morph'
   return 'incremental'

@@ -10,7 +10,7 @@ import {
 import type { PictureKey } from './swapClass.ts'
 
 const key = (over: Partial<PictureKey> = {}): PictureKey => ({
-  world: 1, expansion: 0, path: '', rung: null, ...over,
+  world: 1, expansion: 0, path: '', rung: null, disclosure: 0, ...over,
 })
 
 describe('classifySwap', () => {
@@ -27,6 +27,17 @@ describe('classifySwap', () => {
   it('is incremental for an expansion, even though it rewrites the path', () => {
     expect(classifySwap(key(), key({ expansion: 1 }))).toBe('incremental')
     expect(classifySwap(key({ path: '1:0' }), key({ expansion: 1, path: '' }))).toBe('incremental')
+  })
+
+  it('is incremental for an antigravity spawn, and does NOT outrank an expansion', () => {
+    // A spawn adds a ring of children to the picture the user is looking at: warm seed, no re-fit.
+    expect(classifySwap(key(), key({ disclosure: 1 }))).toBe('incremental')
+    // Ranked below the expansion counter (both answer 'incremental', so this pins the ORDER by
+    // showing a spawn cannot turn a path move into a drill).
+    expect(classifySwap(key(), key({ disclosure: 1, path: '1:0' }))).toBe('incremental')
+    expect(classifySwap(key(), key({ disclosure: 1, rung: 'L1' }))).toBe('incremental')
+    // …and a new world still decides over it.
+    expect(classifySwap(key(), key({ world: 2, disclosure: 1 }))).toBe('fresh')
   })
 
   it('is a drill when only the path moved', () => {

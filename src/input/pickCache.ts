@@ -39,7 +39,7 @@
 //    precedence and the interaction listeners alike), so an edge answer computed under a node hit
 //    was always thrown away. It is no longer computed.
 
-import { pickNodeAt, pickEdgeAt, MIN_EDGE_THICKNESS } from '../lib/cpuPicking.ts'
+import { nearestNodeAt, pickNodeAt, pickEdgeAt, MIN_EDGE_THICKNESS } from '../lib/cpuPicking.ts'
 import type { PickEdgeSpec } from '../lib/cpuPicking.ts'
 import { buildEdgeGrid, queryEdgeGrid } from '../lib/edgeGrid.ts'
 import type { EdgeGrid } from '../lib/edgeGrid.ts'
@@ -210,6 +210,43 @@ export class PickCache {
 
   edgeAt(x: number, y: number): string | null {
     return this.cachedPickAt(x, y).edge
+  }
+
+  /**
+   * The nearest node within `slopPx` of (x, y) — antigravity's "what did that wheel mean?" query
+   * (lib/cpuPicking.ts nearestNodeAt).
+   *
+   * DELIBERATELY UNCACHED. It answers a different question from `pick`, so it must not overwrite the
+   * one held answer the hover machine and the press path both read — and it runs at most once per
+   * wheel EVENT over the frame's already-filled mirror, which is microseconds at this app's scale.
+   * The mirror is filled on demand for the same reason `computePickAt` does it: a wheel can arrive
+   * inside a swap's commit window.
+   */
+  nearestNodeWithin(x: number, y: number, slopPx: number): string | null {
+    if (!(slopPx > 0)) return null
+    const surface = this.args.getSurface()
+    if (!surface || surface.ids.length === 0) return null
+    const frame = this.args.getFrame()
+    if (!frame) return null
+    const affine = viewportAffine(frame)
+    if (!affine) return null
+    const mirror = this.mirror
+    if (!mirror.filled || mirror.surface !== surface) mirror.fill(surface, this.args.sizeOf)
+    else if (!mirror.sizesFilled) mirror.fillSizes(this.args.sizeOf)
+    const hit = nearestNodeAt({
+      px: x,
+      py: y,
+      positions: mirror.positions,
+      ids: mirror.ids,
+      sizes: mirror.sizes,
+      affine,
+      ratio: frame.camera.ratio,
+      count: mirror.count,
+      slopPx,
+    })
+    // The same commit-window guard `pick` applies: an id the renderer's graph does not hold is not a
+    // legal answer for anything downstream.
+    return hit && this.args.getGraph().hasNode(hit) ? hit : null
   }
 
   // --- internals ------------------------------------------------------------------------------

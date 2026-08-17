@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { MIN_EDGE_THICKNESS, pickEdgeAt, pickNodeAt } from './cpuPicking.ts'
+import { MIN_EDGE_THICKNESS, nearestNodeAt, pickEdgeAt, pickNodeAt } from './cpuPicking.ts'
 import type { PickEdgeSpec } from './cpuPicking.ts'
 import type { ViewportAffine } from './labelFlex.ts'
 
@@ -21,6 +21,48 @@ function nodes(...positions: [number, number][]): { positions: Float32Array; ids
 /** Dense size mirror: what the frame writes and both scans index. */
 const sizeAll = (size: number, n = 8) => Float32Array.from({ length: n }, () => size)
 const sizesOf = (...sizes: number[]) => Float32Array.from(sizes)
+
+describe('nearestNodeAt — antigravity\'s "what did that wheel mean?"', () => {
+  it('reaches past a disc by the slop and no further', () => {
+    const { positions, ids } = nodes([0, 0])
+    const base = { positions, ids, sizes: sizeAll(10), affine: IDENTITY, ratio: 1, slopPx: 24 }
+    expect(nearestNodeAt({ ...base, px: 30, py: 0 })).toBe('n0')       // 20px outside a 10px disc
+    expect(nearestNodeAt({ ...base, px: 34, py: 0 })).toBe('n0')       // exactly on the slop edge
+    expect(nearestNodeAt({ ...base, px: 34.001, py: 0 })).toBeNull()
+  })
+
+  it('slop 0 answers nothing at all — the mode\'s "off" setting', () => {
+    const { positions, ids } = nodes([0, 0])
+    expect(nearestNodeAt({
+      px: 0, py: 0, positions, ids, sizes: sizeAll(10), affine: IDENTITY, ratio: 1, slopPx: 0,
+    })).toBeNull()
+  })
+
+  it('measures to the disc EDGE, so a small near node beats a big far one', () => {
+    // n0: radius 20 centred at 0 (edge 20px from the origin side); n1: radius 2 at x=25 (edge at 23).
+    const { positions, ids } = nodes([0, 0], [25, 0])
+    const base = { positions, ids, sizes: sizesOf(20, 2), affine: IDENTITY, ratio: 1, slopPx: 24 }
+    // At x=40: n0's edge is 20px away, n1's is 13px away.
+    expect(nearestNodeAt({ ...base, px: 40, py: 0 })).toBe('n1')
+  })
+
+  it('skips hidden nodes and breaks ties the way pickNodeAt does (last drawn wins)', () => {
+    const { positions, ids } = nodes([0, 0], [0, 0])
+    expect(nearestNodeAt({
+      px: 40, py: 0, positions, ids, sizes: sizesOf(10, 0), affine: IDENTITY, ratio: 1, slopPx: 40,
+    })).toBe('n0')
+    expect(nearestNodeAt({
+      px: 40, py: 0, positions, ids, sizes: sizesOf(10, 10), affine: IDENTITY, ratio: 1, slopPx: 40,
+    })).toBe('n1')
+  })
+
+  it('respects the live count, so a stale mirror tail is never consulted', () => {
+    const { positions, ids } = nodes([0, 0], [5, 0])
+    const base = { positions, ids, sizes: sizeAll(4), affine: IDENTITY, ratio: 1, slopPx: 24 }
+    expect(nearestNodeAt({ ...base, px: 5, py: 0 })).toBe('n1')
+    expect(nearestNodeAt({ ...base, px: 5, py: 0, count: 1 })).toBe('n0')
+  })
+})
 
 describe('pickNodeAt', () => {
   it('hits exactly at the drawn radius boundary and misses just outside', () => {

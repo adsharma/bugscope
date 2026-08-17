@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import {
-  applySeedPlan, createKernelSlots, createLayoutHandle, startKernelBuild,
+  applyPlanParams, applySeedPlan, createKernelSlots, createLayoutHandle, startKernelBuild,
   type KernelBuildInput, type KernelSlots, type SeedPlan,
 } from './useForceLayout.ts'
 import type { ForceKernel, ForceParams, GraphInput } from '../lib/sage/force/core/types.ts'
@@ -263,6 +263,94 @@ describe('applySeedPlan — ONE bulk call, with the per-node loop as the fallbac
     const other: GraphInput = { nodes: [{ id: 'a' }], edges: [] }
     build(slots, k, { offeredPlan: plan([['a', { x: 1, y: 2 }]], 0.3, other) })
     expect(k.log).toEqual(['init:alpha=1'])      // cold start, and NOT the foreign plan's alpha
+  })
+})
+
+describe('applyPlanParams — the dense channel seam (antigravity)', () => {
+  it('assigns present values and DELETES undefined ones', () => {
+    const live: ForceParams = { ...PARAMS, collideMul: new Float32Array([1, 2]) }
+    applyPlanParams(live, { collideRadius: 10, collideMul: undefined })
+    expect(live.collideRadius).toBe(10)
+    // "Absent", not "present and undefined": the kernel's byte-identical reduction is the absent case.
+    expect('collideMul' in live).toBe(false)
+  })
+
+  it('lands on the live params object BEFORE init, so the init copy carries it too', () => {
+    const slots = createKernelSlots()
+    const k = new StubKernel()
+    const live: ForceParams = { ...PARAMS }
+    const radial = { parentIndex: new Int32Array([-1, -1, -1]), angle: new Float32Array(3), strength: 0.6, ring: 1.4 }
+    startKernelBuild(slots, {
+      graphInput: GRAPH, params: live, seed: 1,
+      offeredPlan: { input: GRAPH, positions: new Map(), alpha: 0.3, params: { radial } },
+      createKernel: () => k,
+    })
+    expect(live.radial).toBe(radial)             // identity: the kernel reads this very object
+    expect(k.log[0]).toBe('init:alpha=0.3')      // …and the alpha copy still happened after it
+  })
+
+  it('is not applied when the plan belongs to a different graph', () => {
+    const slots = createKernelSlots()
+    const live: ForceParams = { ...PARAMS }
+    const other: GraphInput = { nodes: [{ id: 'a' }], edges: [] }
+    startKernelBuild(slots, {
+      graphInput: GRAPH, params: live, seed: 1,
+      offeredPlan: { input: other, positions: new Map(), params: { collideRadius: 10 } },
+      createKernel: () => new StubKernel(),
+    })
+    expect(live.collideRadius).toBeUndefined()
+  })
+})
+
+describe('startKernelBuild — backendOverride', () => {
+  it('outranks the QA global', () => {
+    const slots = createKernelSlots()
+    const seen: string[] = []
+    const globals = globalThis as Record<string, unknown>
+    globals.KERNEL_BACKEND_OVERRIDE = 'wasm'
+    try {
+      startKernelBuild(slots, {
+        graphInput: GRAPH, params: { ...PARAMS }, seed: 1, offeredPlan: null,
+        backendOverride: 'ts-bh',
+        createKernel: backend => { seen.push(backend); return new StubKernel() },
+      })
+    } finally {
+      delete globals.KERNEL_BACKEND_OVERRIDE
+    }
+    expect(seen).toEqual(['ts-bh'])
+  })
+
+  it('is absent on every other build (the globals still govern)', () => {
+    const slots = createKernelSlots()
+    const seen: string[] = []
+    startKernelBuild(slots, {
+      graphInput: GRAPH, params: { ...PARAMS }, seed: 1, offeredPlan: null,
+      createKernel: backend => { seen.push(backend); return new StubKernel() },
+    })
+    expect(seen).toEqual(['ts-bh'])              // node has no Worker; wasm is unreachable either way
+  })
+})
+
+describe('createLayoutHandle.wake — the parked-sim wake', () => {
+  it('sets alpha absolutely through the bulk seed, moving nothing', () => {
+    const slots = createKernelSlots()
+    const k = new StubKernel()
+    build(slots, k)
+    const before = Array.from(k.positions())
+    const handle = createLayoutHandle(slots, { ...PARAMS })
+    expect(handle.wake(0.5)).toBe(true)
+    expect(k.seeds).toHaveLength(1)
+    expect(k.seeds[0].alpha).toBe(0.5)
+    expect(k.seeds[0].positions).toEqual(before) // the kernel's own positions, handed back verbatim
+  })
+
+  it('is a no-op with no kernel, and on a backend without the bulk seed', () => {
+    const empty = createKernelSlots()
+    expect(createLayoutHandle(empty, { ...PARAMS }).wake(0.5)).toBe(false)
+
+    const slots = createKernelSlots()
+    build(slots, new StubKernel(false))
+    expect(createLayoutHandle(slots, { ...PARAMS }).wake(0.5)).toBe(false)
   })
 })
 

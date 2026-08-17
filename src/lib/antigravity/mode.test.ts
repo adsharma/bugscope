@@ -1,0 +1,367 @@
+import { describe, it, expect } from 'vitest'
+import type { GraphClusterLevel, NormalizedGraphData } from '../../types/graph.ts'
+import { getClusterNodeId } from '../../graph/clusters.ts'
+import { normalizeGraphData } from '../../graph/normalize.ts'
+import { buildClusteredGraphFixture } from '../../fixtures/graphFixtures.ts'
+import { buildIndex } from '../sage/force/core/graph.ts'
+import { toForceGraphInput } from '../forceSeam.ts'
+import { WHEEL_DELTA_Y_FACTOR } from '../../render/settings.ts'
+import { buildAntigravityGraph } from './graph.ts'
+import { buildParentOrbit, minRingForOrbit, ORBIT_PAD_DEFAULT, type ParentOrbit } from './orbit.ts'
+import { buildAntigravityField, createAntigravityField } from './field.ts'
+import { DISCLOSURE_DEFAULTS } from './disclosure.ts'
+import {
+  ANTIGRAVITY_LAYOUT_PARAMS,
+  ANTIGRAVITY_LEVER_DEFAULTS,
+  antigravityParams,
+  apparentOf,
+  assertModeExclusive,
+  createWheelInbox,
+  effectiveRing,
+  rawWheelUnits,
+  ringDisplacement,
+  roomOf,
+  snapshotRing,
+  syncAntigravityState,
+  toDisclosureLevers,
+  wheelDirection,
+  writeAntigravitySizes,
+  type AntigravityView,
+} from './mode.ts'
+
+// A2's wiring layer. The physics is pinned in well/disclosure and the geometry in orbit/field/graph;
+// what is asserted here is everything the FRAME would otherwise have owned inline — the wheel inbox's
+// clamp-and-chunk contract, the ring floor, the size channel, the two picture signals, and the state
+// carry-over across a graph rebuild (which is the one place q can be silently lost).
+
+const fixture = (): NormalizedGraphData => normalizeGraphData(buildClusteredGraphFixture())
+const levelsOf = (graph: NormalizedGraphData): GraphClusterLevel[] => graph.clusterLevels ?? []
+const L1_A = getClusterNodeId(1, 0)
+
+function ringOf(sizes: number[], parentId = 'p'): ParentOrbit {
+  const ranking = sizes.map((_, i) => `c${i}`)
+  const sizeOf = (id: string) => sizes[ranking.indexOf(id)] ?? 1
+  return buildParentOrbit({ parentId, ranking, sizeOf, capacity: 14, pad: ORBIT_PAD_DEFAULT })
+}
+
+describe('effectiveRing — the global ring floor', () => {
+  it('is the lever when every orbit already clears itself', () => {
+    const orbit = ringOf([1, 1, 1, 1, 1, 1, 1, 1, 1])       // nine even children: ~1.24
+    expect(minRingForOrbit(orbit)).toBeLessThan(1.4)
+    expect(effectiveRing([orbit], 1.4)).toBe(1.4)
+  })
+
+  it('is raised to the WORST orbit — the A1 finding the default ring violates', () => {
+    // A single child needs ~1.7: at the 1.4 default its disc sits inside its host's.
+    const single = ringOf([1])
+    const floor = minRingForOrbit(single)
+    expect(floor).toBeGreaterThan(1.4)
+    expect(effectiveRing([single], 1.4)).toBeCloseTo(floor, 12)
+    // …and one bad orbit lifts the whole picture, because ForceParams.radial.ring is global.
+    expect(effectiveRing([ringOf([1, 1, 1, 1, 1, 1, 1, 1, 1]), single], 1.4)).toBeCloseTo(floor, 12)
+  })
+
+  it('is the lever itself when there is nothing on screen', () => {
+    expect(effectiveRing([], 1.4)).toBe(1.4)
+  })
+})
+
+describe('the wheel unit conversion', () => {
+  it('undoes the captor normalization, back to raw deltaY units', () => {
+    // One ordinary notch: deltaY 100 -> the captor's own delta -> back to 100.
+    expect(rawWheelUnits(100 * WHEEL_DELTA_Y_FACTOR)).toBeCloseTo(100, 9)
+    // Which is the unit disclosure.ts's clamp is denominated in: one notch is under one clamp.
+    expect(rawWheelUnits(100 * WHEEL_DELTA_Y_FACTOR)).toBeLessThan(DISCLOSURE_DEFAULTS.wheelDeltaClamp)
+  })
+
+  it('is unsigned; the direction is the captor\'s own zoom-in convention', () => {
+    expect(rawWheelUnits(-5)).toBeGreaterThan(0)
+    // delta > 0 is the captor's zoom-IN direction (mouseCaptor picks 1/zoomingRatio for it).
+    expect(wheelDirection(1)).toBe(1)
+    expect(wheelDirection(-1)).toBe(-1)
+  })
+})
+
+describe('WheelInbox — record-and-wake for the wheel', () => {
+  const drainLog = (clamp: number, posts: Array<[string, number, 1 | -1]>) => {
+    const inbox = createWheelInbox()
+    for (const [id, magnitude, direction] of posts) inbox.post(id, magnitude, direction, clamp)
+    const log: Array<[string, number, number]> = []
+    inbox.drain(clamp, (id, magnitude, direction) => log.push([id, magnitude, direction]))
+    return { inbox, log }
+  }
+
+  it('starts empty and empties on drain — the frame\'s park veto reads this', () => {
+    const inbox = createWheelInbox()
+    expect(inbox.isEmpty()).toBe(true)
+    inbox.post('a', 50, 1, 120)
+    expect(inbox.isEmpty()).toBe(false)
+    inbox.drain(120, () => {})
+    expect(inbox.isEmpty()).toBe(true)
+  })
+
+  it('CLAMPS PER EVENT but lets several events in one frame add up', () => {
+    // The distinction the whole class exists for: one absurd fling cannot commit…
+    expect(drainLog(120, [['a', 5000, 1]]).log).toEqual([['a', 120, 1]])
+    // …while three ordinary notches in one frame are worth three notches.
+    expect(drainLog(120, [['a', 100, 1], ['a', 100, 1], ['a', 100, 1]]).log)
+      .toEqual([['a', 120, 1], ['a', 120, 1], ['a', 60, 1]])   // 300 total, chunked at the clamp
+  })
+
+  it('nets a mid-frame reversal, and keeps hosts apart', () => {
+    expect(drainLog(120, [['a', 100, 1], ['a', 40, -1]]).log).toEqual([['a', 60, 1]])
+    const { log } = drainLog(120, [['a', 30, 1], ['b', 30, -1]])
+    expect(log).toEqual([['a', 30, 1], ['b', 30, -1]])
+  })
+
+  it('drops a zero (or negative) magnitude rather than creating an entry', () => {
+    const inbox = createWheelInbox()
+    inbox.post('a', 0, 1, 120)
+    expect(inbox.isEmpty()).toBe(true)
+  })
+
+  it('rejects everything at a zero clamp, and cannot spin if one reaches the drain', () => {
+    // post() clamps too, so a zero clamp is "no input allowed" rather than a divide-by-zero.
+    expect(drainLog(0, [['a', 90, 1]]).log).toEqual([])
+    // …and a clamp that changed between the post and the drain still terminates, in one chunk.
+    const inbox = createWheelInbox()
+    inbox.post('a', 90, 1, 120)
+    const log: Array<[string, number]> = []
+    inbox.drain(0, (id, magnitude) => log.push([id, magnitude]))
+    expect(log).toEqual([['a', 90]])
+  })
+
+  it('names the hosts it holds, for the frame\'s per-host signal work', () => {
+    const inbox = createWheelInbox()
+    inbox.post('a', 10, 1, 120)
+    inbox.post('b', 10, 1, 120)
+    expect([...inbox.ids()]).toEqual(['a', 'b'])
+    inbox.clear()
+    expect([...inbox.ids()]).toEqual([])
+  })
+})
+
+describe('writeAntigravitySizes — the style resolver\'s size channel', () => {
+  const orbit = ringOf([1, 1, 1], 'p')
+  const ids = ['c0', 'c1', 'c2', 'other', 'p']         // lexical, i.e. the kernel's own slot order
+  const indexOf = (id: string) => ids.indexOf(id)
+
+  const fieldAt = (q: number) => {
+    const state = { q: () => q, kick: () => 0 }
+    return buildAntigravityField({ count: ids.length, indexOf, orbits: [orbit], state }, createAntigravityField())
+  }
+
+  it('is collideRadius x collideMul — the disk the sim is actually arranging by', () => {
+    const out = writeAntigravitySizes(
+      { orbits: [orbit], field: fieldAt(1), indexOf, collideRadius: 10 },
+      new Map(),
+    )
+    expect(out.get('c0')).toBeCloseTo(10, 9)               // a committed seat claims its own unit disk
+    expect(out.get('p')).toBeCloseTo(10 * orbit.hostS, 4)  // the host, fully packed (f32 channel)
+  })
+
+  it('draws a dormant seat at 0 — hidden, and therefore unpickable', () => {
+    const out = writeAntigravitySizes(
+      { orbits: [orbit], field: fieldAt(0), indexOf, collideRadius: 10 },
+      new Map(),
+    )
+    expect(out.get('c0')).toBe(0)
+    expect(out.get('p')).toBeCloseTo(10, 9)                // …and its host is back to one unit disk
+  })
+
+  it('leaves everything no orbit names ALONE, so the plateau answer still applies', () => {
+    const out = writeAntigravitySizes(
+      { orbits: [orbit], field: fieldAt(1), indexOf, collideRadius: 10 },
+      new Map(),
+    )
+    expect(out.has('other')).toBe(false)
+  })
+
+  it('reuses the map (cleared first) — one channel object for the mode\'s whole life', () => {
+    const held = new Map<string, number>([['stale', 99]])
+    const out = writeAntigravitySizes(
+      { orbits: [orbit], field: fieldAt(1), indexOf, collideRadius: 10 },
+      held,
+    )
+    expect(out).toBe(held)
+    expect(held.has('stale')).toBe(false)
+  })
+})
+
+describe('the two picture signals', () => {
+  it('Â is the host disk\'s radius against a fraction of the short side, clamped', () => {
+    const base = { collideRadius: 10, hostS: 2, width: 800, height: 400 }
+    // radius = 10 * 2 * k px; the reference is 0.5 * 400 = 200px.
+    expect(apparentOf({ ...base, k: 1 })).toBeCloseTo(20 / 200, 9)
+    expect(apparentOf({ ...base, k: 10 })).toBe(1)               // clamped, not 1.0+
+    expect(apparentOf({ ...base, k: 0 })).toBe(0)
+    // A viewport with no area cannot answer.
+    expect(apparentOf({ ...base, k: 1, width: 0, height: 0 })).toBe(0)
+    // The sign of k never matters (the affine's ySign lives elsewhere).
+    expect(apparentOf({ ...base, k: -1 })).toBeCloseTo(20 / 200, 9)
+  })
+
+  it('D̂ is the mean ring displacement over the footprint, and defaults to "plenty"', () => {
+    expect(roomOf(0, 3, 10)).toBe(0)                            // nothing budged: fully crowded
+    expect(roomOf(15, 3, 10)).toBeCloseTo(0.5, 9)
+    expect(roomOf(100, 3, 10)).toBe(1)                          // clamped
+    expect(roomOf(5, 0, 10)).toBe(1)                            // nothing to measure ⇒ no veto
+    expect(roomOf(5, 3, 0)).toBe(1)
+  })
+
+  it('snapshots a ring and measures how far it travelled', () => {
+    const orbit = ringOf([1, 1], 'p')
+    const ids = ['c0', 'c1', 'p']
+    const indexOf = (id: string) => ids.indexOf(id)
+    const before = new Float32Array([0, 0, 10, 0, 5, 5])
+    const snapshot = snapshotRing(orbit, before, indexOf)
+    expect(snapshot.ids).toEqual(['c0', 'c1'])                  // seats only — never the host
+    expect(ringDisplacement(snapshot, before, indexOf)).toEqual({ sum: 0, count: 2 })
+    const after = new Float32Array([3, 4, 10, 0, 5, 5])         // c0 moved 5
+    expect(ringDisplacement(snapshot, after, indexOf)).toEqual({ sum: 5, count: 2 })
+  })
+
+  it('ignores a seat the kernel does not hold, in both halves', () => {
+    const orbit = ringOf([1, 1], 'p')
+    const held = ['c1']
+    const indexOf = (id: string) => held.indexOf(id)
+    const positions = new Float32Array([7, 7])
+    const snapshot = snapshotRing(orbit, positions, indexOf)
+    expect(Number.isNaN(snapshot.at[0])).toBe(true)             // c0 has no slot
+    expect(ringDisplacement(snapshot, positions, indexOf)).toEqual({ sum: 0, count: 1 })
+  })
+})
+
+describe('assertModeExclusive', () => {
+  it('throws only when a band and a disclosure are BOTH live', () => {
+    expect(() => assertModeExclusive(null, null)).not.toThrow()
+    expect(() => assertModeExclusive({}, null)).not.toThrow()
+    expect(() => assertModeExclusive(null, {})).not.toThrow()
+    expect(() => assertModeExclusive({}, {})).toThrow(/cannot both be live/)
+  })
+})
+
+describe('the levers', () => {
+  it('are RELATIVE to the physics module\'s placeholder defaults', () => {
+    expect(toDisclosureLevers(ANTIGRAVITY_LEVER_DEFAULTS)).toEqual({
+      escapeGain: DISCLOSURE_DEFAULTS.escapeGain,
+      kickGain: DISCLOSURE_DEFAULTS.kickGain,
+      apparentEase: 0,
+    })
+    const doubled = toDisclosureLevers({ ...ANTIGRAVITY_LEVER_DEFAULTS, escapeGain: 2, kickGain: 0.5 })
+    expect(doubled.escapeGain).toBeCloseTo(DISCLOSURE_DEFAULTS.escapeGain * 2, 12)
+    expect(doubled.kickGain).toBeCloseTo(DISCLOSURE_DEFAULTS.kickGain * 0.5, 12)
+  })
+
+  it('turn collision ON in mode — the unit every disk and ring radius is measured in', () => {
+    expect(ANTIGRAVITY_LAYOUT_PARAMS.collideRadius).toBeGreaterThan(0)
+  })
+})
+
+describe('syncAntigravityState — the state that outlives a swap', () => {
+  const source = fixture()
+  const levels = levelsOf(source)
+
+  const buildView = (
+    committed: Set<string>,
+    levers = ANTIGRAVITY_LEVER_DEFAULTS,
+  ): { view: AntigravityView; kernelIds: string[] } => {
+    const built = buildAntigravityGraph(source, levels, {
+      committed,
+      capacity: { capacity: levers.orbitCapacity },
+    })
+    const kernelIds = buildIndex(toForceGraphInput(built.graph)).ids
+    return {
+      view: {
+        levers: toDisclosureLevers(levers),
+        orbits: built.orbits,
+        candidateIds: built.candidateIds,
+        ring: effectiveRing(built.orbits, 1.4),
+        collideRadius: ANTIGRAVITY_LAYOUT_PARAMS.collideRadius,
+        wheelStageSlop: 24,
+        dragMode: 'pan',
+        onCommitted: () => {},
+      },
+      kernelIds,
+    }
+  }
+
+  it('sizes the field at the kernel\'s body count, so the frame can never grow it', () => {
+    const { view, kernelIds } = buildView(new Set())
+    const state = syncAntigravityState(null, view, kernelIds)
+    expect(state).not.toBeNull()
+    expect(state!.field.count).toBe(kernelIds.length)
+    expect(state!.field.collideMul.length).toBeGreaterThanOrEqual(kernelIds.length)
+    expect(state!.field.radial.ring).toBeCloseTo(view.ring, 12)
+  })
+
+  it('carries q across a graph rebuild — a gesture survives the swap it caused', () => {
+    const first = buildView(new Set())
+    const state = syncAntigravityState(null, first.view, first.kernelIds)!
+    state.disclosure.setQ(L1_A, 1)
+    // The commit spawns a generation: a new graph, a new kernel, a new dense order.
+    const second = buildView(new Set([L1_A]))
+    const next = syncAntigravityState(state, second.view, second.kernelIds)!
+    expect(next.disclosure).toBe(state.disclosure)          // the very same book of wells
+    expect(next.disclosure.q(L1_A)).toBe(1)
+    expect(next.field.count).toBe(second.kernelIds.length)  // …re-projected onto the new slot order
+    // And the size channel now knows about the newly displayed children.
+    const seat = second.view.orbits.find(orbit => orbit.hostId === L1_A)!.seats[0].id
+    expect(next.sizeById.get(seat)).toBeGreaterThan(0)
+  })
+
+  it('rebuilds the physics on a lever change and re-seeds every committed host', () => {
+    const first = buildView(new Set())
+    const state = syncAntigravityState(null, first.view, first.kernelIds)!
+    state.disclosure.setQ(L1_A, 1)
+    const hotter = buildView(new Set([L1_A]), { ...ANTIGRAVITY_LEVER_DEFAULTS, escapeGain: 3 })
+    const next = syncAntigravityState(state, hotter.view, hotter.kernelIds)!
+    expect(next.disclosure).not.toBe(state.disclosure)      // levers are constructor-only
+    expect(next.disclosure.isCommitted(L1_A)).toBe(true)    // …but a commit is real state
+    expect(next.disclosure.tuning.escapeGain).toBeCloseTo(DISCLOSURE_DEFAULTS.escapeGain * 3, 12)
+  })
+
+  it('keeps the same physics when the lever bag is a fresh object with the same values', () => {
+    const first = buildView(new Set())
+    const state = syncAntigravityState(null, first.view, first.kernelIds)!
+    const again = buildView(new Set())
+    const next = syncAntigravityState(state, again.view, again.kernelIds)!
+    expect(next.disclosure).toBe(state.disclosure)
+  })
+
+  it('drops everything when the mode is off', () => {
+    const { view, kernelIds } = buildView(new Set())
+    const state = syncAntigravityState(null, view, kernelIds)
+    expect(syncAntigravityState(state, null, kernelIds)).toBeNull()
+  })
+})
+
+describe('antigravityParams — publishing and RETRACTING the dense channels', () => {
+  it('publishes the field\'s own arrays, by identity', () => {
+    const source = fixture()
+    const built = buildAntigravityGraph(source, levelsOf(source), { committed: new Set<string>() })
+    const kernelIds = buildIndex(toForceGraphInput(built.graph)).ids
+    const state = syncAntigravityState(null, {
+      levers: {},
+      orbits: built.orbits,
+      candidateIds: built.candidateIds,
+      ring: 1.4,
+      collideRadius: 10,
+      wheelStageSlop: 24,
+      dragMode: 'pan',
+      onCommitted: () => {},
+    }, kernelIds)!
+    const params = antigravityParams(state)
+    expect(params.collideMul).toBe(state.field.collideMul)
+    expect(params.chargeMul).toBe(state.field.chargeMul)
+    expect(params.radial).toBe(state.field.radial)
+  })
+
+  it('retracts by naming every key undefined — applyPlanParams then DELETES them', () => {
+    const params = antigravityParams(null)
+    for (const key of ['collideMul', 'chargeMul', 'radial', 'nodeS'] as const) {
+      expect(key in params).toBe(true)
+      expect(params[key]).toBeUndefined()
+    }
+  })
+})

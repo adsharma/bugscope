@@ -57,6 +57,38 @@ function makeCache(opts: { graph?: PickCacheGraph; sizeOf?: (id: string) => numb
   })
 }
 
+describe('PickCache.nearestNodeWithin — antigravity\'s wheel-over-the-stage query', () => {
+  it('reaches a node the pick misses, without disturbing the held answer', () => {
+    const cache = makeCache()
+    cache.bump()
+    const { px, py } = proj(2, 1)                       // on n2
+    expect(cache.nodeAt(px, py)).toBe('n2')
+    const miss = proj(5, 5)
+    expect(cache.nodeAt(miss.px, miss.py)).toBeNull()   // nothing under the pointer…
+    // …but n3 is the nearest thing to it, and a generous slop finds it. Crucially the HELD answer is
+    // untouched: this query answers a different question and must not poison the hover machine's.
+    const held = cache.current()
+    expect(cache.nearestNodeWithin(miss.px, miss.py, 400)).toBe('n3')
+    expect(cache.current()).toBe(held)
+  })
+
+  it('answers nothing at slop 0, and nothing outside the slop', () => {
+    const cache = makeCache()
+    cache.bump()
+    const on = proj(1, 1)
+    expect(cache.nearestNodeWithin(on.px, on.py, 0)).toBeNull()
+    const far = proj(9, 9)
+    expect(cache.nearestNodeWithin(far.px, far.py, 1)).toBeNull()
+  })
+
+  it('applies the commit-window guard — an id the renderer\'s graph does not hold is not an answer', () => {
+    const cache = makeCache({ graph: makeGraph(['n1', 'n2']) })
+    cache.bump()
+    const at = proj(3, 1)                               // exactly on n3, which the graph lacks
+    expect(cache.nearestNodeWithin(at.px, at.py, 400)).not.toBe('n3')
+  })
+})
+
 describe('PickCache — the once-per-frame generation + freshness window', () => {
   it('answers under a live frame: hits an on-node pixel, misses an empty one', () => {
     const cache = makeCache()

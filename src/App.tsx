@@ -21,6 +21,16 @@ import {
   isExpanderNode,
 } from './graph/clusters.ts'
 import { WHEEL_NOTCH, zoomViewRungKey } from './lib/zoomLadder.ts'
+import { buildAntigravityGraph } from './lib/antigravity/graph.ts'
+import { ANTIGRAVITY_RING_DEFAULT } from './lib/antigravity/field.ts'
+import {
+  ANTIGRAVITY_LAYOUT_PARAMS,
+  ANTIGRAVITY_LEVER_DEFAULTS,
+  ANTIGRAVITY_WHEEL_STAGE_SLOP_PX,
+  effectiveRing,
+  toDisclosureLevers,
+} from './lib/antigravity/mode.ts'
+import type { AntigravityLevers, AntigravityView } from './lib/antigravity/mode.ts'
 import { getNodeDisplayName } from './graph/display.ts'
 import { buildGenealogy } from './graph/genealogy.ts'
 import { expandSchemaSelfLinks, normalizeGraphData } from './graph/normalize.ts'
@@ -139,15 +149,95 @@ function App() {
   // we lift it the same way.
   const [wheelNotch, setWheelNotch] = useState(WHEEL_NOTCH)
 
+  // ANTIGRAVITY MODE (docs: lib/antigravity/*). The wheel stops zooming and starts pushing: every
+  // parent is a bistable well, and pushing one hard enough fans its children onto an orbital ring
+  // around it. It REPLACES the zoom ladder rather than sitting beside it — two mechanisms driven by
+  // the same wheel over the same picture would fight — so the two conjuncts below are the whole
+  // suspension, and nothing in zoomLadder/bandFrame/useZoomGranularity/drillTransition knows the mode
+  // exists.
+  const [antigravityOn, setAntigravityOn] = useState(false)
+  const [antigravityLevers, setAntigravityLevers] = useState<AntigravityLevers>(ANTIGRAVITY_LEVER_DEFAULTS)
+  // WHO HAS COMMITTED, and how many times that set has moved.
+  //
+  // The two travel together because they are one event: a batch of hosts reached q = 1, which spawns a
+  // generation (a new node set) AND has to be classifiable as a swap (lib/swapClass.ts — payload
+  // identity cannot tell a spawn from an in-place edit, so a counter does it).
+  //
+  // MEMBERSHIP IS PERMANENT, and that is the design, not an oversight: re-collapsing a host is
+  // expressed entirely through q (collideMul -> 0 -> radius 0 -> hidden, unpickable, claiming no
+  // space), so a collapse costs NO swap and buildAntigravityGraph's monotone-growth contract — nothing
+  // ever leaves the kernel, so no position ever teleports — holds without a pruner. What that defers
+  // is BOUNDING the total: a long session that opens a hundred hosts keeps a hundred hosts' worth of
+  // bodies. A budget/prune is real work and deliberately separate (see the module header).
+  const [disclosure, setDisclosure] = useState<{ committed: Set<string>; epoch: number }>(
+    () => ({ committed: new Set<string>(), epoch: 0 }),
+  )
+  const handleAntigravityCommitted = useCallback((ids: readonly string[]) => {
+    setDisclosure(prev => {
+      const committed = new Set(prev.committed)
+      let added = false
+      for (const id of ids) {
+        if (committed.has(id)) continue
+        committed.add(id)
+        added = true
+      }
+      return added ? { committed, epoch: prev.epoch + 1 } : prev
+    })
+  }, [])
+
   // Zoom-as-granularity: the camera picks which view of the hierarchy is on screen — a whole
   // level at rest, or a BAND where two adjacent levels crossfade. Only at the ROOT — inside a
   // drill the path already names the level, and the two would fight over it.
+  // Where the mode is legal: the data view, cluster view on (the coarsest level IS the seed picture),
+  // and no drill path (the mode replaces navigation, and a path already names a level).
+  const antigravity = antigravityOn
+    && graphViewMode === 'data'
+    && clusterViewEnabled
+    && clusterLevels.length > 0
+    && visibleClusterPath.length === 0
   const { zoomView, onCameraRatio } = useZoomGranularity({
     clusterLevels,
-    enabled: graphViewMode === 'data' && clusterViewEnabled && visibleClusterPath.length === 0,
+    enabled: graphViewMode === 'data' && clusterViewEnabled && visibleClusterPath.length === 0 && !antigravity,
     notch: wheelNotch,
   })
+  // THE WHOLE IN-MODE PICTURE, in one memo: the graph, the rings the field is built from, the ranking
+  // and packing they were built with. One build, so the graph on screen and the orbits the physics
+  // arranges provably describe the same thing.
+  //
+  // `depth` stays at the module default (3 levels below a node contribute to its packed size): a
+  // parent's footprint has to know how much subtree is behind it or every host would claim a leaf's
+  // disk and the frontier would never make room for anything.
+  const antigravityBuild = useMemo(() => (
+    antigravity
+      ? buildAntigravityGraph(normalizedGraphData, clusterLevels, {
+        committed: disclosure.committed,
+        capacity: { capacity: antigravityLevers.orbitCapacity },
+      })
+      : null
+  ), [antigravity, normalizedGraphData, clusterLevels, disclosure.committed, antigravityLevers.orbitCapacity])
+  // What GraphView needs of the mode. THE RING FLOOR is computed here, once per build: ForceParams'
+  // radial ring is a single global multiple, the orbits on screen disagree about what they need, and
+  // the max is the only value at which none of them draws its seats inside its own host disk (see
+  // mode.ts effectiveRing).
+  const antigravityView = useMemo<AntigravityView | null>(() => (
+    antigravityBuild
+      ? {
+        levers: toDisclosureLevers(antigravityLevers),
+        orbits: antigravityBuild.orbits,
+        candidateIds: antigravityBuild.candidateIds,
+        ring: effectiveRing(antigravityBuild.orbits, ANTIGRAVITY_RING_DEFAULT),
+        collideRadius: ANTIGRAVITY_LAYOUT_PARAMS.collideRadius,
+        wheelStageSlop: ANTIGRAVITY_WHEEL_STAGE_SLOP_PX,
+        dragMode: 'pan',
+        onCommitted: handleAntigravityCommitted,
+      }
+      : null
+  ), [antigravityBuild, antigravityLevers, handleAntigravityCommitted])
   const visibleGraphData = useMemo(() => {
+    // ANTIGRAVITY FIRST, and unconditionally: in mode the picture is the frontier plus every body that
+    // could be disclosed beneath it (dormant ones included — they cost a kernel slot and, at q = 0,
+    // claim no space and repel nobody), which is a different graph from anything the ladder builds.
+    if (antigravityBuild) return antigravityBuild.graph
     if (!clusterViewEnabled || clusterLevels.length === 0) return normalizedGraphData
     if (visibleClusterPath.length === 0) {
       // A band shows TWO whole adjacent levels in one union graph; the renderer's presence
@@ -162,13 +252,14 @@ function App() {
       }
     }
     return buildClusterDrillGraph(normalizedGraphData, clusterLevels, visibleClusterPath)
-  }, [clusterViewEnabled, clusterLevels, normalizedGraphData, visibleClusterPath, zoomView])
+  }, [antigravityBuild, clusterViewEnabled, clusterLevels, normalizedGraphData, visibleClusterPath, zoomView])
   // The band the renderer should be crossfading, or null on every plateau. Gated on exactly the
   // ladder's own suspension rules (data mode + cluster view + empty drill path) plus both levels
   // actually existing, so a stale band view — one commit of a drill click or a hierarchy swap —
   // can never ask the renderer to crossfade a graph that is not a band union.
   const bandSpec = useMemo(() => (
     graphViewMode === 'data'
+    && !antigravity
     && clusterViewEnabled
     && visibleClusterPath.length === 0
     && zoomView.kind === 'band'
@@ -176,7 +267,7 @@ function App() {
     && (zoomView.to < 0 || getClusterLevel(clusterLevels, zoomView.to) !== null)
       ? zoomView
       : null
-  ), [graphViewMode, clusterViewEnabled, visibleClusterPath.length, zoomView, clusterLevels])
+  ), [graphViewMode, antigravity, clusterViewEnabled, visibleClusterPath.length, zoomView, clusterLevels])
   // What is ACTUALLY on screen, which the ladder can move without touching the drill path. During
   // a band it is the COARSER side (the level whose discs are dissolving — the one consumers like
   // the header and the cluster namer should keep treating as current). Null at the leaf rung (no
@@ -203,7 +294,8 @@ function App() {
     expansion: expansionId,
     path: visibleClusterPathKey,
     rung: zoomViewRungKey(zoomView),
-  }), [worldId, expansionId, visibleClusterPathKey, zoomView])
+    disclosure: disclosure.epoch,
+  }), [worldId, expansionId, visibleClusterPathKey, zoomView, disclosure.epoch])
   // Who came from whom, for the transition (graph/genealogy.ts). Built from the SOURCE graph, so it
   // answers for every rung, drill and expansion of it without being rebuilt per picture. The schema
   // view shares the prop and gets empty chains for its own ids, which is the right answer: a schema
@@ -234,9 +326,15 @@ function App() {
   // applyLink in core/forces.ts) carries the schema/data split: schema tables want room for their
   // edge labels, data nodes want to pack tight. Every other parameter stays on the kernel
   // defaults. Memoized: a fresh object each render would reheat the simulation on every render.
-  const layoutParams = useMemo(() => ({
-    linkDistance: graphViewMode === 'schema' ? 150 : 40,
-  }), [graphViewMode])
+  // In ANTIGRAVITY mode three more parameters ride along (mode.ts ANTIGRAVITY_LAYOUT_PARAMS): collision
+  // ON — which is what makes collideMul mean anything at all, since it is the unit every disk and ring
+  // radius is measured in — a softened charge, and a faster alpha decay for the gesture's tail. All
+  // three are in useForceLayout's TUNABLE_KEYS, so they arrive through setParams without a rebuild.
+  const layoutParams = useMemo(() => (
+    antigravity
+      ? { linkDistance: 40, ...ANTIGRAVITY_LAYOUT_PARAMS }
+      : { linkDistance: graphViewMode === 'schema' ? 150 : 40 }
+  ), [graphViewMode, antigravity])
 
   // A MAP, NOT A PLAIN OBJECT (the hot-path diet, T5). This is a 15,000-to-50,000-key dictionary
   // built by assigning string keys one at a time, which is the textbook way to force a V8 object
@@ -310,6 +408,9 @@ function App() {
           setSearchResults([])
           setSearchError(null)
           setFocusedNodeId(null)
+          // Cluster ids (`__cluster__:{L}:{c}`) are per-world, so a committed set from the previous
+          // database would name real hosts in this one and the picture would open pre-disclosed.
+          setDisclosure({ committed: new Set<string>(), epoch: 0 })
         }}
         onAddDatabase={() => setFilePickerOpen(true)}
         displayColumnOptions={displayColumnOptions}
@@ -358,6 +459,22 @@ function App() {
           darkMode={darkMode}
           wheelNotch={wheelNotch}
           onWheelNotchChange={setWheelNotch}
+          antigravity={antigravity}
+          antigravityLevers={antigravityLevers}
+          onAntigravityLeversChange={setAntigravityLevers}
+          onToggleAntigravity={() => {
+            // The mode needs its own footing: the data view, cluster view on, no drill path (see the
+            // `antigravity` gate). Toggling it ON puts the app there rather than silently doing nothing.
+            setAntigravityOn(value => {
+              const next = !value
+              if (next) {
+                setGraphViewMode('data')
+                setClusterViewEnabled(true)
+                setClusterPath([])
+              }
+              return next
+            })
+          }}
           onShowClusters={() => {
             setGraphViewMode('data')
             setClusterViewEnabled(true)
@@ -399,6 +516,7 @@ function App() {
               genealogy={genealogy}
               birthAnchor={graphViewMode === 'schema' ? null : expansionAnchor}
               bandSpec={bandSpec}
+              antigravity={graphViewMode === 'schema' ? null : antigravityView}
               onCameraRatio={onCameraRatio}
               wheelNotch={wheelNotch}
               getNodeDisplayName={getDisplayName}

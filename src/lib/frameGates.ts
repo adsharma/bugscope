@@ -27,6 +27,16 @@ export interface AssemblyGate {
   /** Was a drag reading consumed? The pin lands in the kernel this tick; assembling unconditionally
    *  here costs one frame's pass and removes any dependence on how the kernel reports the pin. */
   dragReading: boolean
+  /**
+   * Did ANTIGRAVITY's disclosure move this tick? (lib/antigravity/disclosure.ts: any well whose q
+   * changed, or a kick that decayed.) A live disclosure re-publishes the SIZE channel — every seat's
+   * drawn radius is `collideRadius·collideMul`, i.e. a direct function of q — and the resolver folds
+   * that channel into every node it visits. The kernel usually moves on the same frames (the gesture
+   * holds alpha warm), so this is normally redundant; it is a field of its own because the two are
+   * genuinely independent: a well can still be travelling on a frame the kernel reports as settled,
+   * and on that frame the sizes on screen are wrong until the pass runs again.
+   */
+  disclosureDirty: boolean
 }
 
 /**
@@ -40,7 +50,7 @@ export interface AssemblyGate {
  * settled graph does no per-node work whatsoever.
  */
 export function shouldAssemble(gate: AssemblyGate): boolean {
-  return gate.worldMoved || gate.labelSetDirty || gate.dragReading
+  return gate.worldMoved || gate.labelSetDirty || gate.dragReading || gate.disclosureDirty
 }
 
 /** What decides whether the label competition re-ranks this tick. */

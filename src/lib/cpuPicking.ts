@@ -128,6 +128,48 @@ export function pickNodeAt(args: PickNodeArgs): string | null {
   return hit
 }
 
+export interface NearestNodeArgs extends PickNodeArgs {
+  /** How far OUTSIDE a node's drawn disk still counts, in viewport px. <= 0 ⇒ nothing ever does. */
+  slopPx: number
+}
+
+/**
+ * The nearest node whose drawn disk is within `slopPx` of (px, py) — a DELIBERATELY forgiving sibling
+ * of `pickNodeAt`, for the one caller that is not answering "what did the user hit?" but "what did the
+ * user mean?": antigravity's wheel over the stage.
+ *
+ * Distance is measured to the disk's EDGE (centre distance minus drawn radius), so a big host and a
+ * small seat compete on how close the pointer is to each of them rather than on how big they are, and
+ * a pointer inside any disk scores <= 0. Hidden nodes (`size <= 0`) are excluded exactly as in
+ * `pickNodeAt`, and ties go to the later node in paint order — the same last-drawn-wins tie-break, so
+ * the two functions never disagree about which of two coincident nodes is "the" one.
+ *
+ * NOT a picking primitive: nothing about hover, clicks or drags may consult it, or the app would grow
+ * a second, looser answer to a question that already has exactly one.
+ */
+export function nearestNodeAt(args: NearestNodeArgs): string | null {
+  const { px, py, positions, ids, sizes, affine, ratio, slopPx } = args
+  if (!(slopPx > 0)) return null
+  const n = args.count ?? ids.length
+  const sizeRatio = sizeRatioOf(ratio)
+  const { k, tx, ty, ySign } = affine
+  const ky = k * ySign
+  let best: string | null = null
+  let bestGap = Infinity
+  for (let i = 0; i < n; i++) {
+    const size = sizes[i]
+    if (size <= 0) continue
+    const dx = positions[2 * i] * k + tx - px
+    const dy = positions[2 * i + 1] * ky + ty - py
+    const gap = Math.sqrt(dx * dx + dy * dy) - size / sizeRatio
+    if (gap <= slopPx && gap <= bestGap) {
+      best = ids[i]
+      bestGap = gap
+    }
+  }
+  return best
+}
+
 /** One displayed edge, endpoints as indices into the node arrays. Built once per picture. */
 export interface PickEdgeSpec {
   /** The sigma edge key (what getEdgeAtPoint returns and enterEdge/leaveEdge carry). */

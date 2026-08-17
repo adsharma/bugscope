@@ -69,6 +69,23 @@ export interface SeedPlan {
   positions: ReadonlyMap<string, MutablePosition>
   /** Initial alpha for this build, replacing the params' own. Omitted ⇒ the caller's alpha. */
   alpha?: number
+  /**
+   * Parameters that belong to the KERNEL rather than to the plan's energy — the per-node array
+   * channels (`collideMul`, `chargeMul`, `radial`, `nodeS`) antigravity mode drives.
+   *
+   * WHY THEY RIDE THE PLAN AND NOT `options.params`. Those channels are DENSE — indexed by the
+   * build's own lexical slot order — so they are only meaningful for one specific GraphInput, which
+   * is exactly the identity the plan already carries. Handing them through `params` would mean a
+   * reactive value whose length can disagree with the kernel it lands on; handing them here means
+   * they are applied to the kernel they were sized for or not at all.
+   *
+   * They are written into the LIVE params object (see `applyPlanParams`) rather than only into the
+   * init copy, so the kernel keeps reading them for its whole life and a later rebuild inherits
+   * them. A key whose value is `undefined` is DELETED — that is how a caller leaving antigravity
+   * mode restores the un-multiplied forms exactly (the kernel's byte-identical reduction is
+   * "absent", not "present and 1").
+   */
+  params?: Partial<ForceParams>
 }
 
 export interface UseForceLayoutOptions {
@@ -113,6 +130,18 @@ export interface UseForceLayoutOptions {
    */
   onReady?: () => void
   /**
+   * Force a backend for this build, ahead of the size threshold AND of the human's QA globals.
+   *
+   * The one production caller is ANTIGRAVITY MODE, and it is not a preference: `applyCollision` and
+   * `applyRadial` — the two forces the whole mode is made of — are CPU-ONLY (the documented
+   * ts-naive/ts-bh boundary in core/types.ts; the wasm worker's Rust Sim implements neither). A mode
+   * whose forces the chosen backend does not run would silently draw a graph with no rings in it, so
+   * the mode names its backend rather than hoping the graph stays under the threshold.
+   *
+   * A change rebuilds the kernel, like `graphInput` and `seed`.
+   */
+  backendOverride?: KernelBackend
+  /**
    * Kernel factory, for tests. Production leaves it undefined and gets the real backends.
    *
    * This is the seam the async-path tests drive: node has no `Worker`, so `chooseKernelBackend`
@@ -139,6 +168,22 @@ export interface ForceLayoutHandle {
   isSettled(): boolean
   /** Re-warm alpha to 1 without rebuilding, so a settled layout re-settles. */
   reheat(): void
+  /**
+   * WAKE A PARKED SIM to an ABSOLUTE alpha, without reheating to 1 and without moving anything.
+   *
+   * `seedPositions(positions(), { alpha })` — the kernel's own positions handed straight back, which
+   * is a no-op on every coordinate by construction, plus the one thing this exists for: alpha set
+   * absolutely. `setParams` cannot express it (it reheats to 1 — a settled picture would reshuffle),
+   * and `setAlphaTarget` cannot either (a sim already below alphaMin is PARKED: it reports settled
+   * and its step loop breaks before it ever reads the target, so nothing would restart it).
+   *
+   * ZEROED VELOCITIES ARE THE PRICE. `seedPositions` zeroes every velocity — harmless on a parked
+   * sim (they are already ~0) and a visible stutter on a moving one, so the intended call site is
+   * "the gesture started and the layout is settled". Callers with a live layout should use
+   * `setAlphaTarget` alone. Returns false when there is no kernel, or a backend without the optional
+   * bulk seed (webgl/webgpu/the Q16 twin).
+   */
+  wake(alpha: number): boolean
   /** Live parameter tuning. Reheats alpha inside the kernel (BarnesHutKernel.setParams). */
   setParams(partial: Partial<ForceParams>): void
   /**
@@ -214,6 +259,26 @@ export function applySeedPlan(k: ForceKernel, plan: SeedPlan): void {
 }
 
 /**
+ * Fold a plan's kernel parameters into the LIVE params object, in place.
+ *
+ * `undefined` means DELETE, not "assign undefined": every array channel in ForceParams documents its
+ * absent case as the byte-identical reduction to the un-multiplied force, and the check the forces
+ * make is a truthiness one (`const cm = p.collideMul`), so either spelling behaves the same today.
+ * Deleting is what keeps that from being a coincidence — the object a non-antigravity kernel is built
+ * from has no such key at all, exactly as it did before the mode existed.
+ *
+ * Exported for the test that pins both halves.
+ */
+export function applyPlanParams(target: ForceParams, patch: Partial<ForceParams>): void {
+  const bag = target as unknown as Record<string, unknown>
+  for (const key of Object.keys(patch)) {
+    const value = (patch as Record<string, unknown>)[key]
+    if (value === undefined) delete bag[key]
+    else bag[key] = value
+  }
+}
+
+/**
  * THE MUTABLE STATE the build routine and the handle share.
  *
  * These were four separate refs. They are one object because the build routine below — the part
@@ -244,6 +309,8 @@ export interface KernelBuildInput {
   seed: number
   /** The plan the consumer left behind, UNFILTERED: the graph-identity check happens here. */
   offeredPlan: SeedPlan | null
+  /** Force a backend, ahead of the size threshold and of the QA globals (see the option). */
+  backendOverride?: KernelBackend
   /** Test seam; production omits it and gets the real backends. */
   createKernel?: (backend: KernelBackend) => ForceKernel
   /** Fired only when the kernel is published from a LATER microtask (see options.onReady). */
@@ -262,7 +329,7 @@ export interface KernelBuildInput {
  * at any point in the build.
  */
 export function startKernelBuild(slots: KernelSlots, input: KernelBuildInput): () => void {
-  const { graphInput, params, seed, offeredPlan, createKernel, onAsyncReady } = input
+  const { graphInput, params, seed, offeredPlan, backendOverride, createKernel, onAsyncReady } = input
 
   const token = ++slots.token
   slots.busy = false                              // drop the guard from the kernel being torn down
@@ -285,6 +352,12 @@ export function startKernelBuild(slots: KernelSlots, input: KernelBuildInput): (
     })
   }
 
+  // THE PLAN'S KERNEL PARAMETERS, applied to the LIVE params object BEFORE init reads it (see
+  // SeedPlan.params). Dense per-node channels are only meaningful for the graph they were sized for,
+  // which is precisely the identity check above, so this is the one place they can be applied
+  // safely — and it is before `initParams` below, so the init copy carries them too.
+  if (plan?.params) applyPlanParams(params, plan.params)
+
   // Superseded by THIS build's own teardown (unmount, or a rebuild about to start). The token
   // covers the other direction — a newer build that already started — so between them a late
   // publish() can never install a kernel the component has moved on from.
@@ -294,10 +367,15 @@ export function startKernelBuild(slots: KernelSlots, input: KernelBuildInput): (
   // src/lib/kernelBackend.ts). The QA override is read HERE, at build time, so a human can set
   // `globalThis.KERNEL_BACKEND_OVERRIDE = 'wasm'` in the console and have the very next database
   // switch honour it, with no reload.
+  //
+  // A CALLER'S `backendOverride` OUTRANKS THE HUMAN'S. It is not a preference — it is a caller saying
+  // "the forces I need only exist on this backend" (antigravity's CPU-only collision + radial), and a
+  // console flag that could turn those forces off would turn the mode into a wrong picture rather
+  // than a slow one. The globals still govern every other build, untouched.
   const backend = chooseKernelBackend({
     nodeCount: graphInput.nodes.length,
     ...detectKernelSupport(),
-    override: normalizeKernelBackendOverride(
+    override: backendOverride ?? normalizeKernelBackendOverride(
       (globalThis as Record<string, unknown>)[KERNEL_BACKEND_OVERRIDE_KEY]
       ?? import.meta.env.VITE_KERNEL_BACKEND_OVERRIDE,
     ),
@@ -419,6 +497,16 @@ export function createLayoutHandle(slots: KernelSlots, params: ForceParams): For
       slots.kernel?.setParams?.({})
     },
 
+    wake(alpha) {
+      const k = slots.kernel
+      if (!k?.seedPositions) return false
+      // `positions()` is a COPY on every backend that implements it this way (barnesHut builds an
+      // interleaved out-array per call), so this never hands the kernel its own live buffer; and even
+      // if it did, writing each coordinate onto itself is the identity.
+      k.seedPositions(k.positions(), { alpha })
+      return true
+    },
+
     setParams(partial) {
       Object.assign(params, partial)
       slots.kernel?.setParams?.(partial)          // re-warms alpha inside the kernel
@@ -451,7 +539,7 @@ export function createLayoutHandle(slots: KernelSlots, params: ForceParams): For
 }
 
 export function useForceLayout({
-  graphInput, params, seed = 1, seedPlanRef, onReady, createKernel,
+  graphInput, params, seed = 1, seedPlanRef, onReady, backendOverride, createKernel,
 }: UseForceLayoutOptions): ForceLayoutHandle {
   // CREATED ONCE, for the component's whole lifetime — `useState` with a lazy initializer rather
   // than `useRef`, because both objects are read inside `useMemo`/`useEffect` bodies and reading a
@@ -482,12 +570,14 @@ export function useForceLayout({
     params: liveParams,
     seed,
     offeredPlan: seedPlanRef?.current ?? null,
+    backendOverride,
     createKernel: createKernelRef.current,
     onAsyncReady: () => onReadyRef.current?.(),
   }),
   // The two callback mirrors are refs — stable for the component's lifetime — and are listed only
-  // to satisfy exhaustive-deps. Neither can trigger a rebuild.
-  [graphInput, seed, seedPlanRef, onReadyRef, createKernelRef, slots, liveParams])
+  // to satisfy exhaustive-deps. Neither can trigger a rebuild. `backendOverride` genuinely does:
+  // entering or leaving antigravity mode changes which forces exist, which is a new kernel.
+  [graphInput, seed, seedPlanRef, backendOverride, onReadyRef, createKernelRef, slots, liveParams])
 
   // Live param tuning. Field-wise comparison so a fresh `params` literal each render does not
   // reheat the sim; only a value that really moved calls setParams (which re-warms alpha to 1).

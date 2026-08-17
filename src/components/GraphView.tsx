@@ -22,6 +22,23 @@ import {
   fillBandCoarseTargets,
 } from '../lib/bandFrame.ts'
 import type { BandChannels, BandEdgeSide, BandGeometry, BandPlan } from '../lib/bandFrame.ts'
+import {
+  ANTIGRAVITY_GESTURE_ALPHA,
+  ANTIGRAVITY_GESTURE_ALPHA_TARGET,
+  antigravityParams,
+  apparentOf,
+  assertModeExclusive,
+  createWheelInbox,
+  rawWheelUnits,
+  ringDisplacement,
+  roomOf,
+  snapshotRing,
+  syncAntigravityState,
+  wheelDirection,
+  writeAntigravitySizes,
+} from '../lib/antigravity/mode.ts'
+import type { ActiveAntigravity, AntigravityView } from '../lib/antigravity/mode.ts'
+import { buildAntigravityField } from '../lib/antigravity/field.ts'
 import type { BBox, MutablePosition } from '../lib/forceSeam.ts'
 import { bboxCovers, cloneBBox, positionsBBox, toBandForceInput, toForceGraphInput, writeBBoxFromExtent, writePositions } from '../lib/forceSeam.ts'
 import { classifySwap, swapPolicy } from '../lib/swapClass.ts'
@@ -79,6 +96,7 @@ import { DEFAULT_MOUSE_SETTINGS, MouseCaptor } from '../input/mouseCaptor.ts'
 import type { CaptorPort } from '../input/mouseCaptor.ts'
 import { TouchCaptor } from '../input/touchCaptor.ts'
 import { InteractionDispatcher } from '../input/interactionDispatcher.ts'
+import type { SigmaBaseEventPayload } from '../input/interactionDispatcher.ts'
 import { PickCache } from '../input/pickCache.ts'
 import type { ContainerLike } from '../input/captorUtils.ts'
 
@@ -132,6 +150,17 @@ interface GraphViewProps {
    * every visual channel of the crossfade.
    */
   bandSpec?: BandGeometry | null
+  /**
+   * ANTIGRAVITY MODE, or null for every picture this app drew before the mode existed
+   * (lib/antigravity/mode.ts AntigravityView).
+   *
+   * Non-null means: the wheel over a node is a DISCLOSURE gesture rather than a camera zoom, the whole
+   * zoom ladder is suspended (App's two conjuncts — a band and a disclosure may never coexist, and
+   * `assertModeExclusive` says so out loud), the kernel runs the CPU-only collision + radial forces,
+   * and the drawn size of every ring body comes from the mode's own channel. Null restores all of it
+   * byte for byte: the dense params are DELETED from the kernel's params, not zeroed.
+   */
+  antigravity?: AntigravityView | null
   /** Every camera move, with whether it is mid-animation (a settling zoom, our own fit). */
   onCameraRatio?: (ratio: number, animating: boolean) => void
   /** The one reactive zoom-scrub knob: per-notch ratio. Applied to the wheel captor via its
@@ -168,6 +197,11 @@ function nodeDisplayColor(node: GraphNode, getNodeColor: (node: GraphNode) => st
 // Deterministic layout: the same graph always lands in the same arrangement (Halton init +
 // seeded PCG inside the kernel — no Math.random anywhere in the sim).
 const FORCE_SEED = 42
+
+// One 60Hz frame in milliseconds. The antigravity wells are stepped in FRAME-TIMES (see
+// lib/antigravity/well.ts on why the barrier must not be a function of the refresh rate), so the
+// frame's measured delta is divided by this to say how many well steps a long frame owes.
+const FRAME_MS = 1000 / 60
 
 // The kernel's own link rest length (useForceLayout's DEFAULT_PARAMS), for the caller that does not
 // override it. Only the birth-ring radius reads this — it is a fraction of the natural node spacing,
@@ -415,7 +449,7 @@ interface FlexSurface {
   basisMul: Float32Array | undefined
 }
 
-export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, pictureKey, genealogy, birthAnchor, bandSpec, onCameraRatio, wheelNotch, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: GraphViewProps) {
+export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, pictureKey, genealogy, birthAnchor, bandSpec, antigravity, onCameraRatio, wheelNotch, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: GraphViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const rendererRef = useRef<GraphRenderer | null>(null)
   // The hover state machine (src/input/interactionDispatcher.ts) asked for a highlights repaint.
@@ -522,6 +556,14 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
   // bandSpec, nulled for every picture that does not; the camera handler and the frame loop are
   // its only other writers (targetP / the applied channels).
   const bandRef = useRef<ActiveBand | null>(null)
+  // ANTIGRAVITY's live state (lib/antigravity/mode.ts ActiveAntigravity): the book of wells, the dense
+  // field they drive, the size channel and the gesture's energy bit. Written by the swap layout effect
+  // (which is also where its arrays are published into the kernel's params, through the seed plan) and
+  // by the frame; null on every non-antigravity path. MUTUALLY EXCLUSIVE with bandRef — asserted.
+  const antigravityRef = useRef<ActiveAntigravity | null>(null)
+  // The wheel's own inbox, in the same record-and-wake shape as the camera and drag inboxes: the
+  // dispatch handler clamps one event and adds it to its host's total, the frame drains the lot.
+  const wheelInboxRef = useRef(createWheelInbox())
   const prevBundleRef = useRef<RenderedBundle | null>(null)
   const flexSurfaceRef = useRef<FlexSurface | null>(null)
   const labelIdsRef = useRef<Set<string>>(new Set())
@@ -581,8 +623,15 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
   // exactly the renders it always did — one async build, one extra render.
   const [kernelEpoch, setKernelEpoch] = useState(0)
   const handleKernelReady = useCallback(() => setKernelEpoch(epoch => epoch + 1), [])
+  // ANTIGRAVITY PINS THE BACKEND. `applyCollision` and `applyRadial` — the exclusion disks and the
+  // orbital rings, i.e. the entire mode — are CPU-only (the documented ts-naive/ts-bh boundary in
+  // core/types.ts; the wasm worker's Rust Sim implements neither), so in-mode the kernel choice is not
+  // the size threshold's to make. Out of mode this is undefined and the threshold + the human's QA
+  // globals decide exactly as before.
+  const kernelBackendOverride = antigravity ? ('ts-bh' as const) : undefined
   const layout = useForceLayout({
     graphInput: layoutGraphInput, params: layoutParams, seed: FORCE_SEED, seedPlanRef,
+    backendOverride: kernelBackendOverride,
     onReady: handleKernelReady,
   })
 
@@ -604,6 +653,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     nodesById,
     attrsById,
     layout,
+    antigravity,
     labelBudget,
     focusedNodeId,
     newlyExpandedNodeIds,
@@ -622,6 +672,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       nodesById,
       attrsById,
       layout,
+      antigravity,
       labelBudget,
       focusedNodeId,
       newlyExpandedNodeIds,
@@ -633,7 +684,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       onNodeClick,
       onCameraRatio,
     }
-  }, [graph, nodesById, attrsById, layout, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, getNodeDisplayName, getNodeColor, getNodeSize, onNodeClick, onCameraRatio])
+  }, [graph, nodesById, attrsById, layout, antigravity, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, getNodeDisplayName, getNodeColor, getNodeSize, onNodeClick, onCameraRatio])
 
   // Pin (or re-pin) the normalization frame. Before the renderer exists this only records the
   // box; the construction effect applies whatever is recorded.
@@ -967,6 +1018,148 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     return true
   }, [getTweenLayer, finishTransition])
 
+  // What the antigravity step reports back to the frame. A frozen singleton for the (overwhelmingly
+  // common) no-mode case, so a plateau frame allocates nothing for a mode it is not in.
+  const antigravityIdle = useMemo(() => ({ dirty: false, live: false }), [])
+  // Scratch for the wheel drain: the hosts that received input this frame, in drain order. Reused —
+  // `drain` emits a host's chunks contiguously, so "differs from the last one pushed" is a complete
+  // dedup.
+  const wheelTouchedRef = useRef<string[]>([])
+
+  /**
+   * ONE FRAME OF ANTIGRAVITY — steps 1.5 of the frame, between the inboxes and `layout.tick()`.
+   *
+   * THE ORDER IS THE DESIGN, and it is why this runs BEFORE the tick:
+   *
+   *   1. the wheel inbox: wake the sim if the gesture just started, drain the clamped deltas into the
+   *      wells, and hand each touched host its two picture-derived signals (Â, D̂);
+   *   2. `stepDisclosure` — the wells advance, kicks decay, and the park guarantee reports `anyLive`;
+   *   3. re-project the field onto the LIVE kernel slot order and refresh the size channel. The kernel
+   *      reads `params.collideMul/chargeMul/radial` fresh every step and holds the very arrays this
+   *      writes, so publishing IS writing them — no setParams, no reheat;
+   *   4. the deferred commit (see ActiveAntigravity.pendingCommits);
+   *   5. the energy tail: everything parked ⇒ hand alpha back to 0 and let the kernel cool.
+   *
+   * Step 3 before the tick means the forces this tick integrates are the forces this frame's q
+   * describes — a frame late and the picture would always be chasing the gesture by one frame.
+   */
+  const stepAntigravity = useCallback((dtMs: number): { dirty: boolean; live: boolean } => {
+    const ag = antigravityRef.current
+    if (!ag) return antigravityIdle
+    const latest = latestPropsRef.current
+    const layout = latest.layout
+    const view = ag.view
+    const inbox = wheelInboxRef.current
+    const indexOf = (id: string) => layout.indexOf(id)
+
+    // --- 1. the wheel -------------------------------------------------------------------------
+    if (!inbox.isEmpty()) {
+      // ENERGY, GESTURE START. `wake` is only legal on a PARKED sim (it zeroes velocities, which is a
+      // visible stutter on a moving layout) — and only a parked sim needs it, because a sim below
+      // alphaMin never reads its alphaTarget again. A layout still settling just gets the target.
+      if (!ag.warm) {
+        if (layout.isSettled()) layout.wake(ANTIGRAVITY_GESTURE_ALPHA)
+        layout.setAlphaTarget(ANTIGRAVITY_GESTURE_ALPHA_TARGET)
+        ag.warm = true
+      }
+      const touched = wheelTouchedRef.current
+      touched.length = 0
+      inbox.drain(ag.disclosure.tuning.wheelDeltaClamp, (id, magnitude, direction) => {
+        if (touched[touched.length - 1] !== id) touched.push(id)
+        ag.disclosure.injectWheel(id, magnitude, { direction })
+      })
+      // THE TWO PICTURE SIGNALS, applied after the drain because `setSignals` only speaks to an entry
+      // that exists and the drain is what creates it. Neither is read until `stepDisclosure` evaluates
+      // the barrier below, so this order costs nothing.
+      const positions = layout.readPositions()
+      const frame = rendererRef.current?.getViewFrame() ?? null
+      const affine = frame ? viewportAffine(frame) : null
+      const width = frame?.dimensions.width ?? 0
+      const height = frame?.dimensions.height ?? 0
+      for (const id of touched) {
+        const orbit = ag.orbitOf.get(id)
+        if (!orbit) continue
+        const apparent = affine
+          ? apparentOf({ collideRadius: view.collideRadius, hostS: orbit.hostS, k: affine.k, width, height })
+          : 0
+        let room = 1
+        if (positions) {
+          let snapshot = ag.rooms.get(id)
+          if (!snapshot) {
+            snapshot = snapshotRing(orbit, positions, indexOf)
+            ag.rooms.set(id, snapshot)
+          }
+          const moved = ringDisplacement(snapshot, positions, indexOf)
+          room = roomOf(moved.sum, moved.count, view.collideRadius * orbit.hostS)
+        }
+        ag.disclosure.setSignals(id, { apparent, room })
+      }
+    }
+
+    // --- 2. the wells -------------------------------------------------------------------------
+    // FRAME-TIMES, not milliseconds: the well is frame-quantized on purpose (a barrier that moved with
+    // the refresh rate would be a different product on a 120Hz display), so a long frame is absorbed by
+    // substeps. `dtMs` is already clamped to 64 by the frame, i.e. at most the module's 4 substeps.
+    const step = ag.disclosure.stepDisclosure(dtMs / FRAME_MS)
+
+    // --- 3. the field + the size channel ------------------------------------------------------
+    // Rebuilt when q moved, when anything is still live (a decaying kick moves chargeMul with nothing
+    // else changing), and on the ONE frame after the last live one — that frame is where a kick's final
+    // decay to exactly 0 lands, and it has to reach the arrays like any other change.
+    // A kernel with no bodies has no slots to project onto, and rebuilding against it would EMPTY the
+    // size channel for a frame — every ring body popping to its plateau size and back. Unreachable on
+    // the pinned ts-bh backend (its build is synchronous), guarded because the cost of the guard is one
+    // comparison and the cost of being wrong is a visible flash.
+    const changed = (step.moved.length > 0 || step.anyLive || ag.wasLive) && layout.ids.length > 0
+    ag.wasLive = step.anyLive
+    let dirty = false
+    if (changed) {
+      buildAntigravityField({
+        count: layout.ids.length,
+        indexOf,
+        orbits: view.orbits,
+        state: ag.disclosure,
+        ring: view.ring,
+      }, ag.field)
+      writeAntigravitySizes(
+        { orbits: view.orbits, field: ag.field, indexOf, collideRadius: view.collideRadius },
+        ag.sizeById,
+      )
+      // THE GROW GUARD. The field was built at exactly this kernel's body count (syncAntigravityState),
+      // and a kernel's count cannot change without a rebuild — so `grow` can never fire here and the
+      // arrays the kernel holds can never go stale. If that ever stops being true, say so and re-publish
+      // rather than draw a picture the sim is not computing.
+      const published = ag.published
+      if (published && (published.collideMul !== ag.field.collideMul || published.chargeMul !== ag.field.chargeMul)) {
+        console.error('[GraphView] antigravity field grew inside a kernel — re-publishing')
+        layout.setParams(antigravityParams(ag))
+        ag.published = { collideMul: ag.field.collideMul, chargeMul: ag.field.chargeMul }
+      }
+      dirty = true
+    }
+
+    // --- 4. the deferred commit ---------------------------------------------------------------
+    // `step.committed` is a REUSED array, so anything kept out of it is copied out.
+    for (const id of step.committed) {
+      if (!ag.pendingCommits.includes(id)) ag.pendingCommits.push(id)
+    }
+    // A collapsed host's gesture is over; its room snapshot describes a gesture nobody is making.
+    for (const id of step.collapsed) ag.rooms.delete(id)
+    if (!step.anyLive && ag.pendingCommits.length > 0) {
+      const batch = ag.pendingCommits.slice()
+      ag.pendingCommits.length = 0
+      for (const id of batch) ag.rooms.delete(id)
+      view.onCommitted(batch)
+    }
+
+    // --- 5. the energy tail -------------------------------------------------------------------
+    if (!step.anyLive && ag.warm) {
+      layout.setAlphaTarget(0)
+      ag.warm = false
+    }
+    return { dirty, live: step.anyLive }
+  }, [antigravityIdle])
+
   // NODE ORDER -> KERNEL SLOT, memoized on the (graph, ids) pair that defines it. This is the ONE
   // Map-per-node crossing of the dense-index seam that the app still pays — and it pays it once per
   // SWAP, not once per frame, which is the whole point: `writePositions` paid it 15,000 times a
@@ -1111,6 +1304,11 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     const dragReading = dragInboxRef.current.take()
     if (dragReading) applyDragMoveRef.current?.(dragReading)
 
+    // --- 1.5 ANTIGRAVITY: the wheel inbox, the wells, the field --------------------------------
+    // Before the tick, so this tick integrates the forces this frame's q describes (see
+    // stepAntigravity). A no-op — one ref read — on every non-antigravity frame.
+    const disclosure = stepAntigravity(dtMs)
+
     const advanced = latest.layout.tick()
     const positions = latest.layout.readPositions()
 
@@ -1189,7 +1387,12 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     const worldMoved = !atRest || bandApplied
     let extent = null as ReturnType<GraphRenderer['assembleFrame']>
     let assembled = false
-    if (renderer && shouldAssemble({ worldMoved, labelSetDirty: labelSetDirtyRef.current, dragReading: !!dragReading })) {
+    if (renderer && shouldAssemble({
+      worldMoved,
+      labelSetDirty: labelSetDirtyRef.current,
+      dragReading: !!dragReading,
+      disclosureDirty: disclosure.dirty,
+    })) {
       extent = renderer.assembleFrame(
         denseOk ? positions : null,
         denseOk ? slotMapFor(renderer.getGraph(), latest.layout.ids) : null,
@@ -1256,7 +1459,12 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // the apply above; it exists for the sliver where targetP moved after this frame's position
     // pass.
     const bandClean = !band || band.targetP === band.p
-    const settled = atRest && !bboxEaseRef.current && bandClean
+    // A LIVE DISCLOSURE holds the loop open on its own, for the same reason a transition does: the
+    // wells are still moving pixels. Normally redundant — the gesture holds alpha warm, so `atRest` is
+    // already false — but the two are independent state machines and the park test must not depend on
+    // one of them to speak for the other (a well travelling over a kernel that happened to cool would
+    // freeze mid-peek, which is precisely the state the park guarantee exists to reach on its own).
+    const settled = atRest && !bboxEaseRef.current && bandClean && !disclosure.live
 
     // THE RENDER DECISION. Normally the frame's one repaint(). The exception — the HIGHLIGHTS-
     // ONLY CHEAP PATH — fires when the highlight flag was this tick's ONLY dirty work: no camera
@@ -1342,6 +1550,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // instead of a park stranding it. The highlight flag and a pending owed render veto
     // identically.
     if (settled && cameraInboxRef.current.isEmpty() && dragInboxRef.current.isEmpty()
+      && wheelInboxRef.current.isEmpty()
       && !highlightsDirtyRef.current && !renderOwedRef.current) {
       // Parked: alpha is below alphaMin and the frame has landed, so nothing will move again until
       // a reheat — or, mid-band, until the camera writes a new targetP and wakes the loop. Drop
@@ -1352,7 +1561,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       parkLoop()
       if (labelsChanged && painted) repaint()
     }
-  }, [repaint, paintFrame, renderHighlightsOnly, parkLoop, applyBBox, aimBBox, applyBandNow, slotMapFor, runLabelPass, stepTransition, fitViewToGraph])
+  }, [repaint, paintFrame, renderHighlightsOnly, parkLoop, applyBBox, aimBBox, applyBandNow, slotMapFor, runLabelPass, stepTransition, stepAntigravity, fitViewToGraph])
 
   const startLoop = useCallback(() => {
     loopRunningRef.current = true
@@ -1490,6 +1699,22 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       }
     }
 
+    // ANTIGRAVITY, re-projected onto the incoming build. This is the SAME layout effect that owns the
+    // seed plan, and it has to be: the mode's three dense channels are indexed by the incoming kernel's
+    // own lexical slot order, so they can only be published through the plan (whose graph identity is
+    // the check that they belong to the kernel they land on) and only from here, before the passive
+    // build effect of this commit runs. q itself is id-keyed and simply carries over — a swap does not
+    // change what a node is, so a gesture in flight survives the rebuild it caused.
+    const nextAntigravity = syncAntigravityState(antigravityRef.current, antigravity ?? null, kernelIds)
+    antigravityRef.current = nextAntigravity
+    const antigravityPlanParams = antigravityParams(nextAntigravity)
+    if (nextAntigravity) {
+      nextAntigravity.published = {
+        collideMul: nextAntigravity.field.collideMul,
+        chargeMul: nextAntigravity.field.chargeMul,
+      }
+    }
+
     // The first picture of this mount: nothing to inherit from, so the kernel keeps its own cold
     // Halton start and the frame is seeded outright.
     if (!prev) {
@@ -1497,6 +1722,14 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       fitPendingRef.current = true
       layer.clear()
       bandRef.current = buildBand(incomingIds.length)
+      assertModeExclusive(bandRef.current, antigravityRef.current)
+      // No positions and no alpha — the cold Halton start, unchanged — but the mode's channels still
+      // have to reach the kernel that is about to be built, so the plan exists purely to carry them.
+      seedPlanRef.current = {
+        input: layoutGraphInput,
+        positions: new Map(),
+        params: antigravityPlanParams,
+      }
       setFlexSurface(incomingIds, attrsById, bandRef.current?.basisMul)
       return
     }
@@ -1568,6 +1801,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
         })
         : new Map(),
       alpha: policy.alpha,
+      params: antigravityPlanParams,
     }
 
     const { nodes: unionNodeList, exitingIds } = unionNodes(graphData.nodes, outgoing)
@@ -1580,6 +1814,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     const hardSwap = kind === 'fresh' || exitingIds.length === 0
     const nextBand = buildBand(hardSwap ? incomingIds.length : unionNodeList.length)
     bandRef.current = nextBand
+    assertModeExclusive(nextBand, antigravityRef.current)
 
     if (import.meta.env.DEV) {
       console.debug('[GraphView] swap', {
@@ -1701,7 +1936,25 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       for (let i = 0; i < unionNodeList.length; i++) basisMul[i] = attrsById.has(unionNodeList[i].id) ? 1 : 0
     }
     setFlexSurface(unionNodeList.map(node => node.id), union.attrsById, basisMul)
-  }, [graph, graphData, nodesById, attrsById, edgeAttrs, pictureKey, genealogy, birthAnchor, bandSpec, layout, layoutGraphInput, layoutParams, darkMode, getNodeSize, getNodeColor, getEdgeColor, getTweenLayer, setFlexSurface, applyBandNow])
+  }, [graph, graphData, nodesById, attrsById, edgeAttrs, pictureKey, genealogy, birthAnchor, bandSpec, antigravity, layout, layoutGraphInput, layoutParams, darkMode, getNodeSize, getNodeColor, getEdgeColor, getTweenLayer, setFlexSurface, applyBandNow])
+
+  // THE LEVERS, WITHOUT A SWAP. The effect above owns every antigravity build that arrives with a new
+  // graph — which is most of them, because capacity and the committed set both change the picture. The
+  // one case it cannot see is the other kind of lever: escapeGain, kickGain and apparentEase change how
+  // the WELLS behave and nothing about what is on screen, so App's graph memo deliberately does not
+  // depend on them and there is no swap to hang the rebuild on.
+  //
+  // Declared after the swap effect, so on a commit that does both this finds `view` already current and
+  // is a single ref comparison. The physics takes its levers in the constructor, so this is where a
+  // `Disclosure` is replaced (and every committed host re-seeded into the new one — see
+  // syncAntigravityState); the field is rebuilt in place, arrays and all, so nothing has to be
+  // re-published into the kernel.
+  useLayoutEffect(() => {
+    const ag = antigravityRef.current
+    if (!antigravity || !ag || ag.view === antigravity) return
+    antigravityRef.current = syncAntigravityState(ag, antigravity, layout.ids)
+    wakeLoop()
+  }, [antigravity, layout, wakeLoop])
 
   // Seed + pin + start, on mount and on every graph change. Declared AFTER useForceLayout, so
   // the kernel for this graph is already built and `layout.ids` already matches it; declared
@@ -1761,6 +2014,7 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // reads the same objects the handlers posted to (react-hooks/exhaustive-deps).
     const cameraInbox = cameraInboxRef.current
     const dragInbox = dragInboxRef.current
+    const wheelInbox = wheelInboxRef.current
 
     if (import.meta.env.DEV) {
       rendererConstructionCount += 1
@@ -1782,7 +2036,17 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       // arrives in its parent's colour, a ghost leaves in its successor's; each band child fades
       // parent -> own as p rises. Only nodes whose colour is actually in flight are in either map.
       colorOf: (id) => transitionRef.current?.colorById.get(id) ?? bandRef.current?.channels.colorById.get(id),
-      sizeOf: (id) => transitionRef.current?.sizeById.get(id) ?? bandRef.current?.channels.sizeById.get(id),
+      // SIZE ownership order: transition tween, then the band channel, then ANTIGRAVITY's channel,
+      // then (inside effectiveNodeSize) the plateau answer. A total order over three channels of which
+      // only two can ever be live at once — a band and a disclosure are mutually exclusive by the
+      // isolation contract (assertModeExclusive), so the band/antigravity positions in this chain are
+      // interchangeable and are written in mount order for the reader's sake. Antigravity's own answer
+      // is `collideRadius · collideMul`, i.e. the exclusion disk the sim is actually arranging the
+      // picture by; a dormant seat lands at 0 and is therefore drawn hidden AND unpickable, through the
+      // same TRANSITION_HIDE_BELOW rule a faded-out ghost uses.
+      sizeOf: (id) => transitionRef.current?.sizeById.get(id)
+        ?? bandRef.current?.channels.sizeById.get(id)
+        ?? antigravityRef.current?.sizeById.get(id),
       hasForcedLabel: (id) => labelIdsRef.current.has(id),
       isNewlyExpanded: (id) => latestPropsRef.current.newlyExpandedNodeIds.has(id),
       getFocusedNodeId: () => latestPropsRef.current.focusedNodeId ?? null,
@@ -1961,6 +2225,49 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // dispatcher's own onHighlightDirty callback above) is all the paint side ever gets.
     dispatcher.on('enterNode', ({ node }) => { renderer.setHoveredNode(node) })
     dispatcher.on('leaveNode', () => { renderer.setHoveredNode(null) })
+
+    // --- THE WHEEL, in antigravity mode ------------------------------------------------------
+    // THE SEAM WAS ALREADY THERE. The dispatcher emits wheelNode/wheelEdge/wheelStage with the same
+    // node > edge > stage precedence every other interaction uses, and `preventSigmaDefault()` on the
+    // payload writes through to the captor's OWN coords object (cleanMouseCoords returns the very
+    // object for a mouse event), which `MouseCaptor.handleWheel` checks BEFORE it touches the camera.
+    // So claiming a wheel event for a disclosure is one call, and no captor changes at all.
+    //
+    // The handler is O(1) by the house rule: clamp one event into the inbox and wake the loop. It
+    // resolves nothing, steps nothing and reads no positions — all of that is the frame's (see
+    // stepAntigravity).
+    const onAntigravityWheel = (node: string | null, payload: SigmaBaseEventPayload): void => {
+      const view = latestPropsRef.current.antigravity
+      if (!view) return                                  // out of mode the captor keeps its zoom
+      // THE CAMERA ESCAPE HATCH (design D7). ctrl/cmd + wheel is the one gesture that still zooms in
+      // mode — it is the platform's own zoom idiom, and a mode with no way to reframe the picture is a
+      // trap. Pinch and double-click zoom are untouched (they never reach this captor).
+      const original = payload.event.original as { ctrlKey?: boolean; metaKey?: boolean }
+      if (original.ctrlKey || original.metaKey) return
+      const delta = (payload.event as { delta?: number }).delta ?? 0
+      if (!delta) return
+      // A wheel that missed every disk still means something: the nearest node within
+      // `wheelStageSlop` px takes it (ring seats are small and the gaps between them are not, so
+      // requiring a hit would make disclosure a marksmanship test). An EDGE is not a disclosure
+      // target either, so it resolves the same way — the frontier's aggregate edges are drawn right
+      // between the very nodes a wheel there is aimed at.
+      const target = node ?? pickCache.nearestNodeWithin(payload.event.x, payload.event.y, view.wheelStageSlop)
+      // Not a legal target — a leaf, a node with no ring, or empty stage. The event is left alone, so
+      // the captor zooms: the camera is still reachable wherever there is nothing to disclose.
+      if (!target || !view.candidateIds.has(target)) return
+      payload.preventSigmaDefault()
+      wheelInbox.post(
+        target,
+        rawWheelUnits(delta),
+        wheelDirection(delta),
+        // The clamp is the physics' own lever, read live so a lever change takes effect immediately.
+        antigravityRef.current?.disclosure.tuning.wheelDeltaClamp ?? Infinity,
+      )
+      wakeLoopRef.current()
+    }
+    dispatcher.on('wheelNode', payload => { onAntigravityWheel(payload.node, payload) })
+    dispatcher.on('wheelEdge', payload => { onAntigravityWheel(null, payload) })
+    dispatcher.on('wheelStage', payload => { onAntigravityWheel(null, payload) })
 
     // The EDGE half of hover does not go through the highlight flag — it never did: the hovered
     // edge is read by the edge-LABEL painter, and the flag's cheap path was written for the node
@@ -2188,6 +2495,17 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
         endDrag()
         return
       }
+      // ANTIGRAVITY'S DRAG POLICY, expressed with the same pan-fall-through. In mode the WHEEL is the
+      // gesture that means something, and a press-drag's job is to get around the picture: at
+      // dragMode 'pan' (the default) the press ends here WITHOUT preventSigmaDefault, so the captor
+      // takes it and pans. 'node' restores ordinary dragging — a pin, exactly as on a plateau — which
+      // is worth having because dragging a host is the most direct way to see whether its ring
+      // actually tracks it.
+      const antigravityView = latestPropsRef.current.antigravity
+      if (antigravityView && antigravityView.dragMode === 'pan') {
+        endDrag()
+        return
+      }
       // Suppress the camera pan (the captor bails out on sigmaDefaultPrevented right after
       // emitting mousemovebody) and the browser's own text selection / native drag — for EVERY
       // live drag, including a ghost whose pin is about to be rejected. These are EVENT-TIME
@@ -2236,11 +2554,16 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
       // The two flags are mount-level refs for the same reason.
       cameraInbox.take()
       dragInbox.take()
+      // The wheel inbox drains the same way and for the same reason: a StrictMode re-mount reuses the
+      // mount-level ref, and a delta aimed at a host in the killed renderer's picture must not be
+      // injected into the next one's wells.
+      wheelInbox.clear()
       highlightsDirtyRef.current = false
       renderOwedRef.current = false
       applyDragMoveRef.current = null
       transitionRef.current = null
       bandRef.current = null
+      antigravityRef.current = null
       tweenLayerRef.current?.clear()
       // The dispatcher's captor listeners and the captor's DOM listeners must both die with this
       // mount (a StrictMode re-mount must not double-fire).

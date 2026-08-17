@@ -7,7 +7,7 @@ import { shouldAssemble, shouldRunLabelPass, shouldTakeKernelPositions } from '.
 
 describe('shouldAssemble — the dense-work gate', () => {
   const gate = (over: Partial<Parameters<typeof shouldAssemble>[0]> = {}) => ({
-    worldMoved: false, labelSetDirty: false, dragReading: false, ...over,
+    worldMoved: false, labelSetDirty: false, dragReading: false, disclosureDirty: false, ...over,
   })
 
   it('a settled, pointer-only frame does NO dense work', () => {
@@ -30,12 +30,20 @@ describe('shouldAssemble — the dense-work gate', () => {
     expect(shouldAssemble(gate({ dragReading: true }))).toBe(true)
   })
 
-  it('is exactly the OR of its three inputs (no hidden clause)', () => {
+  it('a moved disclosure assembles over a settled kernel — antigravity\'s size channel', () => {
+    // A well still travelling on a frame the kernel calls settled: every seat's drawn radius is
+    // collideRadius·collideMul(q), so the picture on screen is stale until the pass runs again.
+    expect(shouldAssemble(gate({ disclosureDirty: true }))).toBe(true)
+  })
+
+  it('is exactly the OR of its four inputs (no hidden clause)', () => {
     for (const worldMoved of [false, true]) {
       for (const labelSetDirty of [false, true]) {
         for (const dragReading of [false, true]) {
-          expect(shouldAssemble({ worldMoved, labelSetDirty, dragReading }))
-            .toBe(worldMoved || labelSetDirty || dragReading)
+          for (const disclosureDirty of [false, true]) {
+            expect(shouldAssemble({ worldMoved, labelSetDirty, dragReading, disclosureDirty }))
+              .toBe(worldMoved || labelSetDirty || dragReading || disclosureDirty)
+          }
         }
       }
     }
