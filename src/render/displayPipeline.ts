@@ -20,6 +20,11 @@
 //
 // ZERO ALLOC PER FRAME: the display cache and the pipeline scratch struct are grow-only and
 // reused; the only per-frame allocations are the grow steps themselves when the graph grows.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import { floatColor } from './colors.ts'
 import type { GraphStore } from '../graph/graphStore.ts'

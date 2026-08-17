@@ -1,14 +1,36 @@
 # The Sigma-Ectomy — Migration Plan
 
-> Status: SCOPED, not started. Designed 2026-08-16 against tree `4a8ff42` (570 tests green).
-> Decisions are MADE (argued below); phases E1–E6, ~8 focused sessions, app works at every commit.
-> Prime directive: gesture parity is a verbatim port — feel changes stay locked behind the
-> excruciating-detail spec (see the standing order). All feel constants live in `src/render/settings.ts`.
+> **Status: EXECUTED.** Designed 2026-08-16 against `4a8ff42` (570 tests green); executed
+> 2026-08-16/17 over commit range `27bf232..HEAD`. All six phases landed as scoped, plus one
+> unplanned audit fix pass. Final tree: **830 tests / 54 files**, zero sigma in `package.json`,
+> zero `.deps` anywhere, bundle **−148,361 bytes raw / −38,097 gzip (−23.1% / −21.1%)**.
+> The as-built architecture is documented in **`docs/render-architecture.md`**, which supersedes
+> this plan for anything a future session needs to know; this file is preserved as the design
+> record and remains the authority on the Part 2 pinned-gesture table.
+>
+> Prime directive, honoured: gesture parity was a verbatim port — feel changes stay locked behind
+> the excruciating-detail spec (see the standing order). All feel constants live in
+> `src/render/settings.ts`.
+>
+> **Phase ledger**
+>
+> | Phase | Commit | What landed |
+> |---|---|---|
+> | scope | `27bf232` | This plan |
+> | E1 | `1775f66` | Owned `viewTransform` + the `settings.ts` feel seam |
+> | E2 | `972c35a` | `GraphStore` container (sigma renders from ours) |
+> | E3 s1 | `468bfe2` | Owned mouse captor + interaction dispatcher + pickCache |
+> | E3 s2 | `cc6fbd6` | Owned touch captor + dispatcher touch wiring |
+> | E4 s1 | `46c5b16` | Renderer core: glProgram, 3 GLSL programs, displayPipeline, StyleResolver, Camera |
+> | audit | `ca3159b` | Ectomy fix pass — audit findings F1–F8 |
+> | E4 s2 | `17f0c64` | Overlay + `GraphRenderer` façade |
+> | E5 | `b1d721e` | **The cutover** — `GraphRenderer` replaces `Sigma`; all five patches deleted |
+> | E6 | *(this commit)* | **The great deletion** — dep, `.deps`, setup/CI stanzas, renames, citations, docs |
 
 ## Part 0: Verified ground truth
 
 - Exactly one runtime import site: `src/components/SigmaGraphView.tsx:2` via `src/vendor/sigma-runtime.js` (4 lines: re-exports `Sigma` + `IcebugSigmaGraph`).
-- Current bundle: 640,957 bytes. Sigma's compiled ESM footprint ≈ 208KB unminified, **≈90–120KB minified** of the bundle.
+- Current bundle: 640,957 bytes. Sigma's compiled ESM footprint ≈ 208KB unminified, **≈90–120KB minified** of the bundle. *(Measured at E6: the real saving was 148,361 bytes raw — sigma plus the `events` polyfill it dragged in, plus everything the ectomy chose not to port.)*
 - The fork's node/edge programs are **already instanced** (`program.ts:358-367`). The per-frame ceiling is not draw calls (3 instanced draws after the pick retirement); it is `process()` (`sigma.ts:726-869`): per rendered frame, **per node**: `Object.assign({}, attrs)` + fresh reducer result object + `applyNodeDefaults` + labelGrid insert + a `framedGraphToViewport` allocation, then full buffer refill for every node and edge.
 - Also in use beyond the earlier survey: `camera.animatedReset` (fit, `SigmaGraphView.tsx:807`), `captor.isMouseDown` (drag gate `:2094`, pan disarm `:1931`), private `camera.enabled` (`:1875`). `renderer.getCanvases` unused.
 - `IcebugSigmaGraph` builds two Apache-Arrow tables in its constructor (`icebug.ts:165-166, 277-299`) that **nothing reads** — not sigma, not the app. Pure per-swap waste; the owned container drops them.
@@ -86,7 +108,7 @@ New `src/render/` + `src/input/` (pure/node-testable except GL classes, which ta
 - **E3 — captors + dispatcher** *(2 sessions)*: session 1 mouse captor + dispatcher + pickCache extraction — kill sigma's captors on the instance (`getMouseCaptor().kill()`), mount ours on the same element driving sigma's camera; re-point every `renderer.on(...)`; delete the now-dead picking patch bodies. Session 2: touch captor + full gesture QA. **~45-test parity harness** (wheel lattice/drop/no-op, click-after-drag tolerance, inertia vs dragTimeout, dblclick window, prevented-ordering, dispatcher precedence + hover sequences). QA: the excruciating list — wheel at rest/mid-animation/reversal, trackpad scroll + pinch, dblclick, pan+flick, all drag classes, blur, fit disarm, band promote/demote at notch rests.
 - **E4 — renderer core** *(2 sessions)*: session 1 glProgram + 3 programs + displayPipeline + StyleResolver extraction + Camera class; session 2 overlay + renderer façade + floatColor. ~60 node tests (camera oracle, fill vs hand-computed instance records incl. clamped/arrowhead math, grow-only realloc, color cache, overlay selection; recording-stub gl). No pixels yet; app unchanged.
 - **E5 — the cutover** *(1 session, highest risk)*: construct `GraphRenderer`; delete all five patches + renderOwedRef + pick-release block + torn-window commentary + vendor shim; land the swap with the frame's 8-step shape untouched, then delete scaffolding, then full QA (parity screenshots: disc AA, arrowheads at ratio 0.03/1/12, min-thickness, labels light+dark, hover, DPR/monitor-move, resize-while-parked, StrictMode double-mount, flat GL memory across repeated drills). Perf acceptance: frame CPU ≤ old refresh() on a 400-node settling run.
-- **E6 — the great deletion** *(1 session)*: drop the `file:.deps` dep + lockfile; delete the fork stanzas from `scripts/setup.sh:11-22` + `.github/workflows/build.yml` (×3); rename `SigmaGraphView → GraphView`, `drawSigma* → draw*`, CSS `sigma-canvas`; re-cite fork references to the upstream GitHub URL + commit (`.deps` paths die); rewrite `docs/raf-architecture.md → docs/render-architecture.md` with the Part-7 diagram; record the measured bundle delta. Gate: fresh-clone setup + build + test without the fork; `grep -ri sigma` returns only deliberate historical citations.
+- **E6 — the great deletion** *(1 session)* — **DONE**: dropped the `file:.deps` dep + lockfile; deleted the fork stanzas from `scripts/setup.sh` + `.github/workflows/build.yml` (×3, across two jobs); renamed `SigmaGraphView → GraphView`, `drawSigma* → draw*`, `Sigma*Data → *Data`, CSS `sigma-canvas → graph-canvas`, and the six `SIGMA_*` label colours; re-cited every fork reference to `https://github.com/adsharma/sigma.js @ icebug-arrow-graph (a878d4de)` via a per-file header banner (38 files; `.deps` paths gone from `src/`); rewrote `docs/raf-architecture.md → docs/render-architecture.md`. **Carryovers cleared**: `SIGMA_SETTINGS` shelf-ware, `GraphStore extends EventEmitter` + its inert `on`/`removeListener` stubs + the unused `attributes?: G`. **Unplanned but forced**: removing the dep un-resolved node's `events` module (it was only in the bundle as a sigma transitive dep), so `Camera` and `GraphRenderer` moved onto the owned `TypedEmitter` — `src/` now imports no node builtin at all. Gate PASSED: a fresh copy with no `.deps` ran `setup.sh` (10.2s, no clone) → `npm ci` (2.4s) → build → 830 tests green, producing a **byte-identical bundle hash**.
 
 ## Part 5: Risk register (abridged — full mitigations per phase above)
 
@@ -123,7 +145,16 @@ Deleting sigma answers the deferred fork-vs-upstream question as **full divergen
 
 ## Part 9: The prize list
 
-1. All five instance patches die by becoming the implementation. 2. The vendor shim dies. 3. `.deps` dies — setup.sh/CI lose an entire monorepo clone+build (minutes off fresh setup). 4. `process()`'s per-node object churn dies → typed-array writes; bbox eases stop forcing refills. 5. Picking scaffolding never gets ported. 6. 3 GL + 4 canvas → 2 GL + 2 canvas. 7. Bundle −90–120KB (measure in E6). 8. Both torn-transform windows die permanently.
+**All eight claimed, measured at E6** (the full ledger with commentary lives in `docs/render-architecture.md`):
+
+1. All five instance patches died by becoming the implementation. ✅
+2. The vendor shim died. ✅
+3. `.deps` died — setup.sh/CI lost the monorepo clone+build: **−44.9s** of fresh setup (clone 5.0s + `npm ci` 31.5s + fork build 8.4s) and **−827MB** of disk (740MB of it the fork's own `node_modules`). Fresh `npm run setup` is now **10.2s**, entirely native-library downloads. ✅
+4. `process()`'s per-node object churn died → typed-array writes; bbox eases no longer force refills. ✅
+5. Picking scaffolding was never ported — no picking programs, framebuffers, textures, or `a_id`. ✅
+6. 3 GL + 4 canvas → **2 GL + 2 canvas** (+1 mouse div). ✅
+7. Bundle: predicted −90–120KB, **actual −148,361 bytes raw / −38,097 gzip** (640,957 → 492,596 raw; 180,453 → 142,356 gzip; −23.1% / −21.1%). **Beat the estimate.** ✅
+8. Both torn-transform windows died permanently. ✅
 
 ## Part 10: Cut lines
 

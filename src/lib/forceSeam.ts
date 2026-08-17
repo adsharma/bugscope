@@ -1,7 +1,7 @@
 import type { NormalizedGraphData } from '../types/graph.ts'
 import type { GraphInput } from './sage/force/core/types.ts'
 
-// The bugscope <-> @sage/force seam, kept out of SigmaGraphView so it is testable in a node
+// The bugscope <-> @sage/force seam, kept out of GraphView so it is testable in a node
 // environment (importing the sigma root entry evaluates WebGL2RenderingContext at module scope
 // and throws outside a browser).
 //

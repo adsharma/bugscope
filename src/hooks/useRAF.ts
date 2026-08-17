@@ -13,7 +13,7 @@ import { useLatest } from './useLatest.ts'
  * - `id` must be stable and unique per consumer (React's useId is a good source). Changing it
  *   moves the registration atomically within one effect pass.
  *
- * SigmaGraphView deliberately does NOT use this hook: it registers and deregisters dynamically
+ * GraphView deliberately does NOT use this hook: it registers and deregisters dynamically
  * (its frame parks itself by leaving the store). This hook is for consumers whose callback should
  * simply run for the whole mounted life.
  */

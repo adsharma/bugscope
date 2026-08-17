@@ -1,7 +1,7 @@
 // THE ONE COORDINATE AUTHORITY (docs/sigma-ectomy-plan.md E1).
 //
-// Pure, node-testable coordinate math — no React, no DOM, no sigma import. Everything below is
-// a verbatim port from the fork at `.deps/sigma.js/packages/sigma/src/` with `//:fp`-style
+// Pure, node-testable coordinate math — no React, no DOM, no sigma import. Everything below is a
+// verbatim port from the fork with `//:fp`-style
 // citations; the one structural change is that every function that in the fork reads mutable
 // instance state (the camera, the container dimensions, the graph bbox, the stage padding) takes
 // a caller-supplied ViewFrame instead. This is what the plan's risk note calls "strictly more
@@ -9,6 +9,11 @@
 // feeds both halves.
 //
 // Imports only from ./settings.ts — the feel-change seam.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import {
   MAX_CAMERA_RATIO,

@@ -15,6 +15,11 @@
 // container — bindEventHandlers only ever reads captor events and the picking methods — so the
 // constructor takes the captor + pickCache + the highlight-dirty callback. The container is the
 // captor's own concern.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import { cleanMouseCoords, TypedEmitter } from './captorUtils.ts'
 import type { MouseCoordsLike, TouchCoordsLike } from './captorUtils.ts'
@@ -23,7 +28,13 @@ import type { TouchCaptor } from './touchCaptor.ts'
 import type { PickCache } from './pickCache.ts'
 
 // ---------------------------------------------------------------------------------------------
-// Event payload types — the sigma.ts SigmaNodeEventPayload/SigmaEdgeEventPayload shape
+// Event payload types — the sigma.ts SigmaNodeEventPayload/SigmaEdgeEventPayload shape.
+//
+// RETAINED FORK NAMES (E6, deliberate — same rationale as `sigmaDefaultPrevented` in
+// captorUtils.ts): these four type names and the `preventSigmaDefault` member ARE the event
+// contract's vocabulary, shared verbatim by the captors, this dispatcher and every app binding.
+// The fork is gone, but the contract is not, and renaming it would un-anchor the port from the
+// citations that prove it faithful without changing a single byte of behaviour.
 // ---------------------------------------------------------------------------------------------
 
 export interface SigmaBaseEventPayload {
@@ -65,7 +76,7 @@ export interface DispatcherEvents
 
 /**
  * The dispatcher. Owns the hovered node/edge state until the touch captor (session 2) extends it;
- * the `highlight-dirty` notification is the app's repaint hook (in SigmaGraphView that is the
+ * the `highlight-dirty` notification is the app's repaint hook (in GraphView that is the
  * scheduleHighlightedNodesRender redirect: set the flag + wake the loop).
  */
 export class InteractionDispatcher extends TypedEmitter<DispatcherEvents> {
@@ -175,7 +186,7 @@ export class InteractionDispatcher extends TypedEmitter<DispatcherEvents> {
       }
     }
 
-    // Edge events. This app pins enableEdgeEvents: true (SIGMA_SETTINGS in settings.ts), so the
+    // Edge events. This app pinned enableEdgeEvents: true in the fork's settings object, so the
     // fork's `if (this.settings.enableEdgeEvents)` gate (sigma.ts:440) is always open here.
     const edgeToHover = this.hoveredNode ? null : this.pickCache.edgeAt(event.x, event.y)
     if (edgeToHover !== this.hoveredEdge) {

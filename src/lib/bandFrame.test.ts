@@ -21,7 +21,7 @@ import {
 import type { BandChannels, BandPlan } from './bandFrame.ts'
 import { FIXTURE_EXPANDER_ID, buildClusteredGraphFixture } from '../fixtures/graphFixtures.ts'
 
-// NOTE: nothing here may import 'sigma' (or SigmaGraphView, which does). The sigma root entry
+// NOTE: nothing here may import 'sigma' (or GraphView, which does). The sigma root entry
 // evaluates WebGL2RenderingContext at module scope and throws in a node environment.
 
 const STAGE = '#ffffff'
@@ -45,7 +45,7 @@ function colorOf(graphNode: GraphNode): string {
   return '#ff8800'
 }
 
-/** The fixture's level 1 <-> level 0 band, planned exactly the way SigmaGraphView plans it. */
+/** The fixture's level 1 <-> level 0 band, planned exactly the way GraphView plans it. */
 function fixtureBand() {
   const source = normalizeGraphData(buildClusteredGraphFixture())
   const levels = source.clusterLevels ?? []

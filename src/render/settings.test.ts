@@ -1,3 +1,7 @@
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 import { describe, it, expect } from 'vitest'
 import {
   ANTI_ALIASING_FEATHER,
@@ -32,7 +36,6 @@ import {
   MIN_EDGE_THICKNESS,
   NODE_DEFAULT_COLOR,
   NODE_DEFAULT_SIZE,
-  SIGMA_SETTINGS,
   STAGE_PADDING,
   TAP_MOVE_TOLERANCE,
   WHEEL_DELTA_DETAIL_FACTOR,
@@ -125,40 +128,5 @@ describe('the Part 2 gesture constants', () => {
     expect(CAMERA_ANIMATE_DURATION_MS).toBe(150)      // utils/animate.ts:14-17
     expect(CAMERA_ANIMATE_EASING).toBe('quadraticInOut')
     expect(FIT_DURATION_MS).toBe(400)                 // the table's explicit fit override
-  })
-})
-
-describe('the SIGMA_SETTINGS object', () => {
-  it('is frozen, so a mutation attempt fails instead of silently diverging', () => {
-    expect(Object.isFrozen(SIGMA_SETTINGS)).toBe(true)
-    expect(() => { (SIGMA_SETTINGS as { stagePadding: number }).stagePadding = 999 }).toThrow()
-  })
-
-  it('carries every pin into the sigma settings object by reference to the seam', () => {
-    expect(SIGMA_SETTINGS.stagePadding).toBe(STAGE_PADDING)
-    expect(SIGMA_SETTINGS.minEdgeThickness).toBe(MIN_EDGE_THICKNESS)
-    expect(SIGMA_SETTINGS.antiAliasingFeather).toBe(ANTI_ALIASING_FEATHER)
-    expect(SIGMA_SETTINGS.zoomToSizeRatioFunction).toBe(ZOOM_TO_SIZE_RATIO)
-    expect(SIGMA_SETTINGS.minCameraRatio).toBe(MIN_CAMERA_RATIO)
-    expect(SIGMA_SETTINGS.maxCameraRatio).toBe(MAX_CAMERA_RATIO)
-    expect(SIGMA_SETTINGS.labelFont).toBe(LABEL_FONT)
-    expect(SIGMA_SETTINGS.labelSize).toBe(LABEL_SIZE)
-    expect(SIGMA_SETTINGS.edgeLabelSize).toBe(EDGE_LABEL_SIZE)
-    expect(SIGMA_SETTINGS.edgeLabelWeight).toBe(EDGE_LABEL_WEIGHT)
-    expect(SIGMA_SETTINGS.labelRenderedSizeThreshold).toBe(LABEL_RENDERED_SIZE_THRESHOLD)
-  })
-
-  it('is typed: the sigma-facing keys have the sigma settings shapes', () => {
-    // Compile-time shape check: every key the construction site feeds sigma must be present and
-    // typed, and the object must NOT smuggle the React-closing reducer/callback keys.
-    const shape: {
-      minCameraRatio: number
-      stagePadding: number
-      enableEdgeEvents: boolean
-      zoomToSizeRatioFunction: (ratio: number) => number
-      defaultEdgeType: string
-    } = SIGMA_SETTINGS
-    expect(shape).toBe(SIGMA_SETTINGS)
-    expect('nodeReducer' in SIGMA_SETTINGS).toBe(false)
   })
 })

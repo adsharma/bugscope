@@ -23,13 +23,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Checkout Sigma
-        uses: actions/checkout@v4
-        with:
-          repository: adsharma/sigma.js
-          ref: icebug-arrow-graph
-          path: .deps/sigma.js
-
       - name: Install Node.js
         uses: actions/setup-node@v4
         with:
@@ -74,13 +67,6 @@ jobs:
           ref: 'v0.18.1'
           path: ladybug
 
-      - name: Checkout Sigma
-        uses: actions/checkout@v4
-        with:
-          repository: adsharma/sigma.js
-          ref: icebug-arrow-graph
-          path: .deps/sigma.js
-
       - name: Install Node.js
         uses: actions/setup-node@v4
         with:
@@ -118,11 +104,6 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
-
-      - name: Build Sigma package
-        run: |
-          npm ci --prefix .deps/sigma.js
-          npm run build --prefix .deps/sigma.js
 
       - name: Enable pnpm
         run: corepack enable

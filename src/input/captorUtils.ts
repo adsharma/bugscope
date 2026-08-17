@@ -1,5 +1,5 @@
 // Captor util functions + the shared typed event emitter — a verbatim port of the fork's
-// `core/captors/captor.ts` free functions (`.deps/sigma.js/packages/sigma/src/core/captors/captor.ts`).
+// `core/captors/captor.ts` free functions.
 //
 // E3 module rule (docs/sigma-ectomy-plan.md Part 7): `input/*` depends on viewTransform +
 // settings + rafLoop and nothing React, and must not import the browser sigma root or touch the
@@ -10,6 +10,17 @@
 //
 // The only NOTICED type change: the fork's `dom: HTMLElement` parameters become `ContainerLike`
 // (a DOM element satisfies it structurally); everything else is line-for-line.
+//
+// RETAINED FORK NAME (E6, deliberate): `sigmaDefaultPrevented` / `preventSigmaDefault` keep the
+// fork's spelling even though the fork itself is gone. They are not a dependency, they are the
+// EVENT CONTRACT's vocabulary — the flag every captor sets, every dispatcher reads, and whose
+// exact ordering against the hover emit is a pinned parity row (plan Part 2). Renaming them buys
+// nothing and would silently un-anchor the port from the citations that prove it faithful.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import { WHEEL_DELTA_DETAIL_FACTOR, WHEEL_DELTA_Y_FACTOR } from '../render/settings.ts'
 

@@ -24,7 +24,7 @@ interface ZoomGranularityParams {
  * only a vanishing fraction of them mean anything — one React state write per VIEW CHANGE (a
  * plateau or band crossing), zero per camera event, is the whole point. The crossfade progress p
  * inside a band never touches React at all: it is a pure function of the camera ratio, computed
- * per frame inside SigmaGraphView. `zoomView` is therefore the only reactive output, and its base
+ * per frame inside GraphView. `zoomView` is therefore the only reactive output, and its base
  * plateau carries level `null` so App can keep calling the ordinary drill builder there (which
  * produces exactly the same graph as the coarsest ladder rung — see buildClusterLevelGraph) and a
  * dormant ladder changes nothing at all.
@@ -58,7 +58,7 @@ export function useZoomGranularity({ clusterLevels, enabled }: ZoomGranularityPa
    * NOT do is demote a band to a plateau; resolveZoomView holds the band until a reading taken at
    * rest, which is guaranteed for the final `updated` event of any camera animation — originally
    * by the fork (Camera.animate nulled its frame before the final setState), now by our own
-   * camera tween patch (SigmaGraphView's construction effect), which replicates that ordering
+   * camera tween patch (GraphView's construction effect), which replicates that ordering
    * because this demotion gate depends on it.
    */
   const onCameraRatio = useCallback((ratio: number, animating: boolean) => {

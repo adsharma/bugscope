@@ -1,5 +1,5 @@
 // WHAT KIND OF SWAP IS THIS? Every structural change to the displayed graph arrives at
-// SigmaGraphView as the same event — a new graph object — but they are not the same event to the
+// GraphView as the same event — a new graph object — but they are not the same event to the
 // eye, and they want different treatment from the kernel and the camera. This module is that
 // classification, kept pure so the policy table is a table and not a pile of conditions inside a
 // layout effect.

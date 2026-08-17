@@ -5,7 +5,7 @@ import { TRANSITION_HIDE_BELOW } from '../lib/drillTransition.ts'
 import type { GraphNode } from '../types/graph.ts'
 
 // The RESOLVER'S DOMAIN IS "one reference implementation": createStyleResolver deps live read the
-// same channel maps the old inline nodeReducer read (SigmaGraphView.tsx:1512-1546). To PROVE the
+// same channel maps the old inline nodeReducer read (GraphView.tsx:1512-1546). To PROVE the
 // extraction is behavior-identical we keep a copy of the ORIGINAL reducer body here as the
 // reference and assert the resolver matches it across many fixtures/states.
 
@@ -27,7 +27,7 @@ function effectiveNodeSizeRef(
   return tweenSize ?? band?.channels.sizeById.get(id) ?? (graphNode ? getNodeSize(graphNode) : 1)
 }
 
-/** The original inline nodeReducer (SigmaGraphView.tsx:1512-1546), preserved verbatim as the
+/** The original inline nodeReducer (GraphView.tsx:1512-1546), preserved verbatim as the
  *  oracle. */
 function referenceReducer(
   node: string,

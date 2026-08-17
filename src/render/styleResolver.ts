@@ -1,6 +1,6 @@
 // THE ONE STYLING AUTHORITY (docs/sigma-ectomy-plan.md Part 3 + 4, E4 session 1).
 //
-// `createStyleResolver(deps)` extracts the CURRENT `nodeReducer` body (SigmaGraphView.tsx
+// `createStyleResolver(deps)` extracts the CURRENT `nodeReducer` body (GraphView.tsx
 // :1494-1546) into a closure factory, so the SAME resolver drives (a) the live sigma nodeReducer
 // through E4 (re-pointed, behavior-identical — asserted by styleResolver.test.ts) and (b) the new
 // display pipeline from E5. There is exactly one place that turns raw node attributes plus the
@@ -19,6 +19,11 @@
 // The `resolve` object churn is intentional HERE (the sigma nodeReducer hands sigma a fresh object
 // each refresh — that is the parity contract); the display pipeline uses `resolveInto` to write
 // into a reusable record and stay zero-alloc per frame.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import { isExpanderNode } from '../graph/clusters.ts'
 import { TRANSITION_HIDE_BELOW } from '../lib/drillTransition.ts'
@@ -26,20 +31,20 @@ import type { GraphNode } from '../types/graph.ts'
 import { NODE_DEFAULT_COLOR } from './settings.ts'
 
 /** Expanders are the one node kind whose colour is not the palette's to decide; '#999' is what a
- *  node the current lookup cannot resolve falls back to (moved verbatim from SigmaGraphView). */
+ *  node the current lookup cannot resolve falls back to (moved verbatim from GraphView). */
 const EXPANDER_NODE_COLOR = '#f59e0b'
 /** The unknown-node fallback — identical to the fork's defaultNodeColor (settings.ts:118) and to
  *  the app pin NODE_DEFAULT_COLOR. */
 const UNKNOWN_NODE_COLOR = NODE_DEFAULT_COLOR
 
 /** The colour a node is drawn in when nothing is fading it — nodeDisplayColor, moved verbatim
- *  from SigmaGraphView.tsx:175-177. */
+ *  from GraphView.tsx:175-177. */
 function nodeDisplayColor(node: GraphNode, getNodeColor: (node: GraphNode) => string): string {
   return isExpanderNode(node) ? EXPANDER_NODE_COLOR : getNodeColor(node)
 }
 
 /** The EFFECTIVE DRAWN SIZE — the one authority both the resolver and the CPU picking path resolve
- *  through, moved verbatim from SigmaGraphView.tsx effectiveNodeSize (:409-418). `sizeOf` already
+ *  through, moved verbatim from GraphView.tsx effectiveNodeSize (:409-418). `sizeOf` already
  *  folds the transition-then-band channel order; `graphNode` is the caller's already-resolved
  *  lookup. A value <= TRANSITION_HIDE_BELOW is drawn hidden. */
 export function effectiveNodeSize(
@@ -52,7 +57,7 @@ export function effectiveNodeSize(
 }
 
 /** The live channels the resolver consults. All are functions/values supplied by the caller
- *  (SigmaGraphView, or the display pipeline in E5) so the resolver stays free of React state. */
+ *  (GraphView, or the display pipeline in E5) so the resolver stays free of React state. */
 export interface StyleResolverDeps {
   /** Resolve a node id to its GraphNode (the UNION graph's during a transition, the plain
    *  graph's otherwise). */
@@ -100,7 +105,7 @@ export interface StyleResolver {
   /** Resolve into `out` and return it (the pipeline's zero-alloc contract). */
   resolveInto(input: StyleResolverInput, out: ResolvedNodeDisplay): ResolvedNodeDisplay
   /** JUST the effective drawn size for a node id — the SIZE half of `resolve`, without the
-   *  label/colour work or the object churn. The CPU picking path (SigmaGraphView's pickSizeOf)
+   *  label/colour work or the object churn. The CPU picking path (GraphView's pickSizeOf)
    *  consumes this so there is exactly ONE size authority: the plan (Part 3) names a second
    *  copy of this rule the drift hazard that makes a node pick at a size it is not drawn at. */
   sizeOf(id: string): number
@@ -109,7 +114,7 @@ export interface StyleResolver {
 /** The resolver factory. `deps` members are read LIVE at every resolve (the caller's refs back
  *  the lookups), so ONE resolver instance tracks every transition/band/focus change. */
 export function createStyleResolver(deps: StyleResolverDeps): StyleResolver {
-  // The shared per-node resolution — the nodeReducer body (SigmaGraphView.tsx:1516-1545).
+  // The shared per-node resolution — the nodeReducer body (GraphView.tsx:1516-1545).
   const resolve = (input: StyleResolverInput, out: ResolvedNodeDisplay): ResolvedNodeDisplay => {
     const { id, x, y, nodeType } = input
     const graphNode = deps.lookupNode(id)

@@ -1,6 +1,5 @@
-// Mouse captor — a verbatim port of the fork's `core/captors/mouse.ts`
-// (`.deps/sigma.js/packages/sigma/src/core/captors/mouse.ts`, 366 lines), with ONE structural
-// change: the `renderer: Sigma` dependency becomes a narrow injected `CaptorPort`.
+// Mouse captor — a verbatim port of the fork's `core/captors/mouse.ts` (366 lines), with ONE
+// structural change: the `renderer: Sigma` dependency becomes a narrow injected `CaptorPort`.
 //
 // E3 module rule (docs/sigma-ectomy-plan.md Part 7): `input/*` must not import React, the browser
 // sigma root, or the DOM beyond the injected element. It must be node-testable with a stubbed
@@ -14,14 +13,19 @@
 // `getDimensions`/`getStagePadding` are on the port for the touch captor (E3 session 2) and for
 // the owning wiring; the mouse captor itself never reads them.
 //
-// The `hideEdgesOnMove` branch is DROPPED (never enabled — the app pins hideEdgesOnMove: false in
-// src/render/settings.ts SIGMA_SETTINGS, and the plan's Part 3 "Deleted, no successor" list names
+// The `hideEdgesOnMove` branch is DROPPED (never enabled — the app pinned hideEdgesOnMove: false
+// in the fork's settings object, and the plan's Part 3 "Deleted, no successor" list names
 // hideEdges/LabelsOnMove). That removes the release-time refresh-if-hideEdges block
 // (mouse.ts:228-233) and the renderer.getSetting('hideEdgesOnMove') read at mouse.ts:231.
 //
 // The feel constants come from src/render/settings.ts (Part 2 table row citations): every number
 // in this file was previously `this.settings.*` reading SIGMA's DEFAULT_SETTINGS; it now reads
 // the identical pinned constant from the seam.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import {
   DOUBLE_CLICK_ZOOMING_RATIO,
@@ -67,7 +71,7 @@ export interface CameraLike {
   enabledZooming?: boolean
 }
 
-/** The whole surface a captor consumes from its owning renderer. Constructed in SigmaGraphView
+/** The whole surface a captor consumes from its owning renderer. Constructed in GraphView
  *  over the live sigma renderer (delegating viewportToFramedGraph / getViewportZoomedState /
  *  getCamera / getDimensions to the fork's own methods so feel is byte-identical) and, after E5,
  *  over the owned GraphRenderer. */

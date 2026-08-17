@@ -12,7 +12,7 @@ import { buildIndex, buildCSR } from './sage/force/core/graph.ts'
 import type { ForceParams } from './sage/force/core/types.ts'
 import type { GraphNode, NormalizedGraphData } from '../types/graph.ts'
 
-// NOTE: nothing here may import 'sigma' (or SigmaGraphView, which does). The sigma root entry
+// NOTE: nothing here may import 'sigma' (or GraphView, which does). The sigma root entry
 // evaluates WebGL2RenderingContext at module scope and throws in a node environment.
 
 const PARAMS: ForceParams = {

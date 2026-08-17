@@ -3,14 +3,14 @@
 // queries a painter asks (measureText, canvas.width/height), and is handed over through a cast at
 // the call site because the real DOM type has ~100 members no test needs.
 //
-// WHY IT MEASURES TEXT THE WAY IT DOES: `drawSigmaLabel` and `drawSigmaEdgeLabel` size their
+// WHY IT MEASURES TEXT THE WAY IT DOES: `drawLabel` and `drawEdgeLabel` size their
 // boxes from `measureText(...).width`, and the edge painter ELLIPSISES in a `while` loop driven by
 // it (draw.ts:161-166). A stub that answered 0 would make every box degenerate and the ellipsis
 // loop unobservable, so width is a deterministic function of the string: 6px per character. Tests
 // that care about exact geometry compute against the same 6.
 //
 // `canvas.width/height` are the BACKING-STORE dimensions on a real canvas (CSS px x dpr), which
-// is precisely the mismatch drawSigmaLabel's box clamp trips over (draw.ts:64-65 reads them while
+// is precisely the mismatch drawLabel's box clamp trips over (draw.ts:64-65 reads them while
 // x/y are CSS px). The stub therefore takes both, so that pre-existing quirk stays observable
 // instead of being papered over.
 

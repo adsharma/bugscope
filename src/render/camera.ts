@@ -1,10 +1,10 @@
 // THE OWNED CAMERA (docs/sigma-ectomy-plan.md Part 3 + 4, E4 session 1).
 //
-// Verbatim port of the fork's state machine (`.deps/sigma.js/packages/sigma/src/core/camera.ts`)
-// MINUS its own requestAnimationFrame chain; `animate()` IS today's `patchedAnimate`
-// (SigmaGraphView.tsx:1804-1828) made the implementation. The fork's rAF recursion
+// Verbatim port of the fork's state machine (`core/camera.ts`) MINUS its own
+// requestAnimationFrame chain; `animate()` IS today's `patchedAnimate`
+// (GraphView.tsx:1804-1828) made the implementation. The fork's rAF recursion
 // (camera.ts:227/:233) is replaced by a registration on the app's single rAF store (`raf`),
-// exactly as SigmaGraphView already does — so after E5 this class keeps the camera without any
+// exactly as GraphView already does — so after E5 this class keeps the camera without any
 // instance patch.
 //
 // CITATIONS into core/camera.ts:
@@ -20,13 +20,18 @@
 //
 // `isAnimated()` reads the tween flag natively (not the fork's private `nextFrame`). The
 // flag-before-final-setState invariant — the load-bearing guarantee the band demotion relies on
-// (plan Part 2; SigmaGraphView.tsx:1886-1892) — is preserved: `tweenLive` drops BEFORE the final
+// (plan Part 2; GraphView.tsx:1886-1892) — is preserved: `tweenLive` drops BEFORE the final
 // setState so the `updated` that ends an animation arrives at rest.
 //
 // The rAF store is INJECTED (defaults to the app singleton) so node tests drive ticks manually —
 // the same seams rafLoop.test.ts and cameraTween.test.ts use.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
-import { EventEmitter } from 'events'
+import { TypedEmitter } from '../input/captorUtils.ts'
 import { CAMERA_ANIMATE_DEFAULTS, createCameraTween, resolveCameraEasing } from '../lib/cameraTween.ts'
 import { raf, type RafStore } from '../lib/rafLoop.ts'
 import { CAMERA_DEFAULT_MAX_RATIO, CAMERA_DEFAULT_MIN_RATIO } from './settings.ts'
@@ -46,11 +51,17 @@ export interface CameraAnimateOptions {
 /** The 'updated' event payload. */
 export type CameraUpdatedEvent = (state: CameraStateLike) => void
 
+export interface CameraEvents {
+  updated: CameraUpdatedEvent
+}
+
 let cameraSeq = 0
 
-/** The camera class. Extends node's EventEmitter (like GraphStore) so the 'updated' event is
- *  node-testable; the app's cameraInbox subscribes in E5 exactly as it do today. */
-export class Camera extends EventEmitter {
+/** The camera class. Extends the owned `TypedEmitter` (input/captorUtils) so the 'updated' event
+ *  is node-testable and the app's cameraInbox subscribes exactly as it did under sigma. E6 moved
+ *  this off node's `events` module: that import only ever resolved in the browser bundle because
+ *  the deleted sigma dependency dragged in the `events` polyfill. */
+export class Camera extends TypedEmitter<CameraEvents> {
   x = 0.5
   y = 0.5
   angle = 0
@@ -158,7 +169,7 @@ export class Camera extends EventEmitter {
   }
 
   /** The fork's animate (camera.ts:185-239) with the rAF chain replaced by a registration on the
-   *  injected store — the E3 `patchedAnimate` (SigmaGraphView.tsx:1804-1828) made the
+   *  injected store — the E3 `patchedAnimate` (GraphView.tsx:1804-1828) made the
    *  implementation. */
   animate(state: Partial<CameraStateLike>, opts?: Partial<CameraAnimateOptions>, callback?: () => void): void | Promise<void> {
     if (!callback) return new Promise<void>(resolve => { this.animate(state, opts, resolve) })

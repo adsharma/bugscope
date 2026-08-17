@@ -1,4 +1,4 @@
-export interface SigmaLabelData {
+export interface LabelData {
   x: number
   y: number
   size: number
@@ -8,14 +8,14 @@ export interface SigmaLabelData {
   isNewlyExpanded?: boolean
 }
 
-export interface SigmaEdgeLabelData {
+export interface EdgeLabelData {
   key?: string
   label?: string
   size: number
   forceLabel?: boolean
 }
 
-export interface SigmaEdgeLabelNodeData {
+export interface EdgeLabelNodeData {
   x: number
   y: number
   size: number
@@ -42,9 +42,9 @@ export function drawRoundedRect(
   context.closePath()
 }
 
-export function drawSigmaLabel(
+export function drawLabel(
   context: CanvasRenderingContext2D,
-  data: SigmaLabelData,
+  data: LabelData,
   textColor: string,
   backgroundColor: string,
   strongBackground: boolean,
@@ -83,9 +83,9 @@ export function drawSigmaLabel(
   context.restore()
 }
 
-export function drawSigmaNode(
+export function drawNode(
   context: CanvasRenderingContext2D,
-  data: SigmaLabelData,
+  data: LabelData,
   highlighted: boolean,
 ) {
   context.save()
@@ -111,11 +111,11 @@ export function drawSigmaNode(
   context.restore()
 }
 
-export function drawSigmaEdgeLabel(
+export function drawEdgeLabel(
   context: CanvasRenderingContext2D,
-  edgeData: SigmaEdgeLabelData,
-  sourceData: SigmaEdgeLabelNodeData,
-  targetData: SigmaEdgeLabelNodeData,
+  edgeData: EdgeLabelData,
+  sourceData: EdgeLabelNodeData,
+  targetData: EdgeLabelNodeData,
   hoveredEdgeId: string | null,
   alwaysShow: boolean,
   textColor: string,
@@ -132,7 +132,7 @@ export function drawSigmaEdgeLabel(
     const loopRadius = sourceData.size + 18
     const labelX = sourceData.x
     const labelY = sourceData.y - loopRadius - 8
-    drawSigmaEdgeLabelBox(context, edgeData.label, labelX, labelY, 96, textColor, backgroundColor)
+    drawEdgeLabelBox(context, edgeData.label, labelX, labelY, 96, textColor, backgroundColor)
     return
   }
 
@@ -178,7 +178,7 @@ export function drawSigmaEdgeLabel(
   context.restore()
 }
 
-export function drawSigmaEdgeLabelBox(
+export function drawEdgeLabelBox(
   context: CanvasRenderingContext2D,
   text: string,
   centerX: number,

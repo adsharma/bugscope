@@ -8,7 +8,7 @@ import type { MutablePosition } from '../lib/forceSeam.ts'
 // useForceLayout — the React port of @sage/force's `useForce` (packages/force/src/useForce.ts),
 // minus Vue and minus the scheduler. It owns exactly one BarnesHutKernel and hands back an
 // IMPERATIVE handle; it drives no React state and therefore never re-renders its caller.
-// The frame loop lives in the consumer (SigmaGraphView), which is what lets a later phase
+// The frame loop lives in the consumer (GraphView), which is what lets a later phase
 // splice a transition step between `tick()` and the position write.
 //
 // The two guards are ported verbatim in spirit from useForce.ts:66-86 / 106-131:

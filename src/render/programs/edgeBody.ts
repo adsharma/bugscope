@@ -17,6 +17,11 @@
 // UNIFORMS (index.ts:27-35): u_matrix, u_zoomRatio, u_sizeRatio, u_correctionRatio, u_pixelRatio,
 // u_feather, u_minEdgeThickness, u_lengthToThicknessRatio. setUniforms (index.ts:86-99) feeds the
 // lengthToThicknessRatio from the pinned setting EDGE_ARROW_LENGTH_TO_THICKNESS_RATIO.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import { GlProgram, type EdgeEndpointData, type EdgeFillData, type GlProgramDefinition, type RenderParams } from '../glProgram.ts'
 import { floatColor } from '../colors.ts'

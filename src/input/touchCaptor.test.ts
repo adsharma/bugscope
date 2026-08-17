@@ -1,6 +1,11 @@
 // Parity harness for the E3 touch captor — verbatim port of fork core/captors/touch.ts.
 // Covers the Part 2 touch rows: tap tolerance 10px, doubletap 2.2x/200ms/300ms, 1-finger pan,
 // 2-finger pinch (ratio+angle+position), 2->1 restart, and the fork's release semantics.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { TouchCaptor, TOUCH_SETTINGS_KEYS } from './touchCaptor.ts'

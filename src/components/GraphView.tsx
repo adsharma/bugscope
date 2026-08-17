@@ -1,9 +1,13 @@
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react'
 import type { GraphNode, NormalizedGraphData, NormalizedGraphLink } from '../types/graph.ts'
 import { isExpanderNode, parseClusterNodeId } from '../graph/clusters.ts'
 import { graphCsrArrays } from '../graph/csr.ts'
 import { GraphStore } from '../graph/graphStore.ts'
-import { drawSigmaEdgeLabel, drawSigmaLabel, drawSigmaNode } from '../graph/draw.ts'
+import { drawEdgeLabel, drawLabel, drawNode } from '../graph/draw.ts'
 import { resolveBirths, resolveDeaths } from '../graph/genealogy.ts'
 import type { BirthAnchor, Genealogy } from '../graph/genealogy.ts'
 import { useForceLayout } from '../hooks/useForceLayout.ts'
@@ -78,21 +82,21 @@ import type { ContainerLike, MouseCoordsLike } from '../input/captorUtils.ts'
 // What lives in the graph itself: structure and position. Node styling is resolved per frame by
 // the StyleResolver (src/render/styleResolver.ts) instead, so label/color/size/highlight changes
 // no longer rebuild the graph (and therefore no longer rebuild the renderer).
-interface SigmaNodeAttributes extends Record<string, unknown> {
+interface GraphNodeAttributes extends Record<string, unknown> {
   x: number
   y: number
   nodeType: string
 }
 
 // The dynamic half of the edge attributes (mutated in place by transition/band frames).
-interface SigmaEdgeAttributes extends Record<string, unknown> {
+interface GraphEdgeAttributes extends Record<string, unknown> {
   size: number
   color: string
   label: string
   forceLabel: boolean
 }
 
-interface SigmaGraphViewProps {
+interface GraphViewProps {
   graphData: NormalizedGraphData
   /** How many labels the screen-space competition may admit (excluding forced admissions). */
   labelBudget: number
@@ -137,12 +141,12 @@ interface SigmaGraphViewProps {
 // Canvas chrome colors. The theme-independent ones are constants; the two that follow
 // the theme are resolved at draw time from the latest props, so a theme flip never has
 // to rebuild the renderer.
-const SIGMA_LABEL_TEXT_COLOR = '#111827'
-const SIGMA_EXPANDED_TEXT_COLOR = '#111827'
-const SIGMA_EXPANDED_BACKGROUND_COLOR = 'rgba(254, 243, 199, 0.96)'
-const SIGMA_HOVER_TEXT_COLOR = '#111827'
-const SIGMA_HOVER_BACKGROUND_COLOR = 'rgba(255, 255, 255, 0.98)'
-const SIGMA_EDGE_LABEL_TEXT_COLOR = '#111827'
+const LABEL_TEXT_COLOR = '#111827'
+const EXPANDED_TEXT_COLOR = '#111827'
+const EXPANDED_BACKGROUND_COLOR = 'rgba(254, 243, 199, 0.96)'
+const HOVER_TEXT_COLOR = '#111827'
+const HOVER_BACKGROUND_COLOR = 'rgba(255, 255, 255, 0.98)'
+const EDGE_LABEL_TEXT_COLOR = '#111827'
 // Expanders are the one node kind whose colour is not the palette's to decide, and '#999' is what a
 // node the current lookup cannot resolve falls back to. (Moved into src/render/styleResolver.ts
 // with the resolver; UNKNOWN_NODE_COLOR is the styleResolver's own pin.)
@@ -207,11 +211,11 @@ function stageColor(darkMode: boolean) {
   return darkMode ? '#1a1a1a' : '#ffffff'
 }
 
-function sigmaLabelBackgroundColor(darkMode: boolean) {
+function labelBackgroundColor(darkMode: boolean) {
   return darkMode ? 'rgba(248, 250, 252, 0.94)' : 'rgba(255, 255, 255, 0.9)'
 }
 
-function sigmaEdgeLabelBackgroundColor(darkMode: boolean) {
+function edgeLabelBackgroundColor(darkMode: boolean) {
   return darkMode ? 'rgba(248, 250, 252, 0.92)' : 'rgba(255, 255, 255, 0.92)'
 }
 
@@ -219,43 +223,43 @@ function sigmaEdgeLabelBackgroundColor(darkMode: boolean) {
 // renderer is constructed exactly once per mount (the plan's Part 5 StrictMode counter).
 let rendererConstructionCount = 0
 
-interface SigmaGraphBundle {
-  graph: GraphStore<SigmaNodeAttributes, SigmaEdgeAttributes>
+interface GraphBundle {
+  graph: GraphStore<GraphNodeAttributes, GraphEdgeAttributes>
   nodesById: Map<string, GraphNode>
-  attrsById: Map<string, SigmaNodeAttributes>
+  attrsById: Map<string, GraphNodeAttributes>
   /** The edge attribute objects, in LINK order. GraphStore keeps these very objects (it
    *  indexes them back through the CSR's edgeIds), which is what lets a transition frame fade an
    *  edge by mutating one. */
-  edgeAttrs: SigmaEdgeAttributes[]
+  edgeAttrs: GraphEdgeAttributes[]
 }
 
 // One GraphStore plus the two lookups the render path needs. Shared by the per-graphData
 // memo and by the transition's union graph, which is the whole reason it is a function: the union
 // MUST reuse the incoming graph's attribute objects (`reuseAttrs`) so that both graphs move
 // together and the swap at the end of the transition is a no-op visually.
-function buildSigmaGraphBundle(
+function buildGraphBundle(
   data: NormalizedGraphData,
   getEdgeColor: (label: string) => string,
-  reuseAttrs?: Map<string, SigmaNodeAttributes>,
-): SigmaGraphBundle {
+  reuseAttrs?: Map<string, GraphNodeAttributes>,
+): GraphBundle {
   const nodesById = new Map<string, GraphNode>()
   // The live mutation targets. GraphStore keeps these very objects
   // (`nodeAttributes = nodes.map(n => n.attributes)`), so mutating one here is what the
   // next refresh reads.
-  const attrsById = new Map<string, SigmaNodeAttributes>()
+  const attrsById = new Map<string, GraphNodeAttributes>()
   const nodes = data.nodes.map(node => {
     nodesById.set(node.id, node)
     // x/y start at the origin only as a placeholder: the seed effect writes the kernel's
     // deterministic initial layout into these objects before the renderer is constructed (on
     // mount) or swapped onto this graph (on a graph change), so nothing ever paints the
     // collapsed state. A reused object already holds the position it is being drawn at.
-    const attributes: SigmaNodeAttributes = reuseAttrs?.get(node.id) ?? { x: 0, y: 0, nodeType: node.label }
+    const attributes: GraphNodeAttributes = reuseAttrs?.get(node.id) ?? { x: 0, y: 0, nodeType: node.label }
     attrsById.set(node.id, attributes)
     return { key: node.id, attributes }
   })
 
   const edgeCounts = new Map<string, number>()
-  const edgeAttributes: SigmaEdgeAttributes[] = data.links.map(link => {
+  const edgeAttributes: GraphEdgeAttributes[] = data.links.map(link => {
     const edgeLabel = link.label === 'more' ? '' : link.label || ''
     return {
       size: 1.8,
@@ -272,7 +276,7 @@ function buildSigmaGraphBundle(
   })
   const csr = graphCsrArrays(data)
 
-  const graph = new GraphStore<SigmaNodeAttributes, SigmaEdgeAttributes>({
+  const graph = new GraphStore<GraphNodeAttributes, GraphEdgeAttributes>({
     directed: true,
     nodes,
     csr: {
@@ -291,9 +295,9 @@ function buildSigmaGraphBundle(
 // about the picture it is replacing. Held in a ref rather than derived, because the transition has
 // to read the outgoing surface DURING the commit that already produced the incoming one.
 interface RenderedBundle {
-  graph: GraphStore<SigmaNodeAttributes, SigmaEdgeAttributes>
+  graph: GraphStore<GraphNodeAttributes, GraphEdgeAttributes>
   nodesById: Map<string, GraphNode>
-  attrsById: Map<string, SigmaNodeAttributes>
+  attrsById: Map<string, GraphNodeAttributes>
   getNodeSize: (node: GraphNode) => number
   /** The links of the picture this bundle is drawing — the outgoing half of the next union. */
   links: readonly NormalizedGraphLink[]
@@ -301,9 +305,9 @@ interface RenderedBundle {
 
 // A drill in flight. `graph` is on the renderer; `finalGraph` is what replaces it at the end.
 interface ActiveTransition {
-  graph: GraphStore<SigmaNodeAttributes, SigmaEdgeAttributes>
+  graph: GraphStore<GraphNodeAttributes, GraphEdgeAttributes>
   nodesById: Map<string, GraphNode>
-  attrsById: Map<string, SigmaNodeAttributes>
+  attrsById: Map<string, GraphNodeAttributes>
   /** Per-node display size for this frame — the reducer prefers it over getNodeSize. */
   sizeById: Map<string, number>
   /** Per-node display colour for the nodes whose colour is in flight (births and ghosts only). */
@@ -315,7 +319,7 @@ interface ActiveTransition {
   links: NormalizedGraphLink[]
   /** The union's live edge attribute objects, and the two things a frame needs to write them: which
    *  picture each edge belongs to, and the colour it had before any fading started. */
-  edgeAttrs: SigmaEdgeAttributes[]
+  edgeAttrs: GraphEdgeAttributes[]
   edgeKinds: EdgeLifecycle[]
   edgeBaseColors: string[]
   /** Shared 0 -> 1 fade progress for BOTH colour channels: every fade in a swap starts on the same
@@ -329,9 +333,9 @@ interface ActiveTransition {
    *  is a fact about THESE two node sets and must not be re-derived from a later picture. */
   opts: ReconcileOpts
   frames: number
-  finalGraph: GraphStore<SigmaNodeAttributes, SigmaEdgeAttributes>
+  finalGraph: GraphStore<GraphNodeAttributes, GraphEdgeAttributes>
   finalIds: string[]
-  finalAttrsById: Map<string, SigmaNodeAttributes>
+  finalAttrsById: Map<string, GraphNodeAttributes>
 }
 
 // A band in flight: the camera altitude is between two ladder levels and every channel of the
@@ -347,7 +351,7 @@ interface ActiveBand {
   plan: BandPlan
   channels: BandChannels
   /** The band graph's live attribute objects — applyBandFrame writes positions through these. */
-  attrsById: Map<string, SigmaNodeAttributes>
+  attrsById: Map<string, GraphNodeAttributes>
   /** Band id -> index into the flex surface (and `basisMul`). Band nodes occupy the surface's
    *  leading indices in both the plain and the union case, so one map serves both. */
   surfaceIndexOf: (id: string) => number
@@ -357,7 +361,7 @@ interface ActiveBand {
   /** Interleaved displayed positions of the band graph, for the grow-only bbox pin. */
   scratch: Float32Array
   /** The band graph's own edge attribute objects plus everything a frame writes them from. */
-  edgeAttrs: SigmaEdgeAttributes[]
+  edgeAttrs: GraphEdgeAttributes[]
   edgeSides: BandEdgeSide[]
   edgeBaseColors: string[]
   edgeBaseLabels: string[]
@@ -388,7 +392,7 @@ interface CameraReading {
 // What the flex competition runs over: the CURRENTLY DISPLAYED node set in dense index order.
 interface FlexSurface {
   ids: string[]
-  attrsById: Map<string, SigmaNodeAttributes>
+  attrsById: Map<string, GraphNodeAttributes>
   pos: Float32Array
   /** Present only during a transition: 1 for a real node, 0 for a ghost. flex skips any index
    *  whose own allocation rolls under 0.5px, so a 0 multiplier takes ghosts out of candidacy
@@ -396,7 +400,7 @@ interface FlexSurface {
   basisMul: Float32Array | undefined
 }
 
-export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, pictureKey, genealogy, birthAnchor, bandSpec, onCameraRatio, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: SigmaGraphViewProps) {
+export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, pictureKey, genealogy, birthAnchor, bandSpec, onCameraRatio, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: GraphViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const rendererRef = useRef<GraphRenderer | null>(null)
   // The hover state machine (src/input/interactionDispatcher.ts) asked for a highlights repaint.
@@ -526,7 +530,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   // on purpose: an edgeReducer would visit edges in CSR order (grouped by source node),
   // which would change the order the edge palette hands out colors in.
   const { graph, nodesById, attrsById, edgeAttrs } = useMemo(
-    () => buildSigmaGraphBundle(graphData, getEdgeColor),
+    () => buildGraphBundle(graphData, getEdgeColor),
     [graphData, getEdgeColor],
   )
 
@@ -754,7 +758,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
   // sticky set, which is correct: dense indices have just changed meaning.
   const setFlexSurface = useCallback((
     ids: string[],
-    surfaceAttrs: Map<string, SigmaNodeAttributes>,
+    surfaceAttrs: Map<string, GraphNodeAttributes>,
     basisMul: Float32Array | undefined,
   ) => {
     flexSurfaceRef.current = { ids, attrsById: surfaceAttrs, pos: new Float32Array(ids.length * 2), basisMul }
@@ -1279,15 +1283,15 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     bandRef.current = nextBand
 
     if (import.meta.env.DEV) {
-      console.debug('[SigmaGraphView] swap', {
+      console.debug('[GraphView] swap', {
         kind, births: births.size, exits: exitingIds.length, alpha: policy.alpha,
       })
       if (nextBand) {
-        console.debug('[SigmaGraphView] band', {
+        console.debug('[GraphView] band', {
           mounted: true, from: nextBand.geometry.from, to: nextBand.geometry.to, p: nextBand.targetP,
         })
       } else if (prevBand) {
-        console.debug('[SigmaGraphView] band', {
+        console.debug('[GraphView] band', {
           unmounted: true, from: prevBand.geometry.from, to: prevBand.geometry.to, p: prevBand.p,
         })
       }
@@ -1312,7 +1316,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       graphData.links,
       active ? active.links : prev.links,
     )
-    const union = buildSigmaGraphBundle(
+    const union = buildGraphBundle(
       { nodes: unionNodeList, links: unionLinkList },
       getEdgeColor,
       attrsById,
@@ -1457,7 +1461,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
 
     if (import.meta.env.DEV) {
       rendererConstructionCount += 1
-      console.debug('[SigmaGraphView] new GraphRenderer()', { constructions: rendererConstructionCount })
+      console.debug('[GraphView] new GraphRenderer()', { constructions: rendererConstructionCount })
     }
 
     // THE ONE STYLING AUTHORITY (E4 session 1), built once per mount. Its deps read the live refs
@@ -1499,26 +1503,26 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       // a theme flip never has to rebuild the renderer.
       drawEdgeLabel: (context, edgeData, sourceData, targetData) => {
         const latest = latestPropsRef.current
-        drawSigmaEdgeLabel(
+        drawEdgeLabel(
           context,
           edgeData,
           sourceData,
           targetData,
           renderer.getHoveredEdge(),
           latest.alwaysShowEdgeLabels,
-          SIGMA_EDGE_LABEL_TEXT_COLOR,
-          sigmaEdgeLabelBackgroundColor(latest.darkMode),
+          EDGE_LABEL_TEXT_COLOR,
+          edgeLabelBackgroundColor(latest.darkMode),
         )
       },
       drawLabel: (context, data) => {
         const isNewlyExpanded = Boolean(data.isNewlyExpanded)
-        drawSigmaLabel(
+        drawLabel(
           context,
           data,
-          isNewlyExpanded ? SIGMA_EXPANDED_TEXT_COLOR : SIGMA_LABEL_TEXT_COLOR,
+          isNewlyExpanded ? EXPANDED_TEXT_COLOR : LABEL_TEXT_COLOR,
           isNewlyExpanded
-            ? SIGMA_EXPANDED_BACKGROUND_COLOR
-            : sigmaLabelBackgroundColor(latestPropsRef.current.darkMode),
+            ? EXPANDED_BACKGROUND_COLOR
+            : labelBackgroundColor(latestPropsRef.current.darkMode),
           isNewlyExpanded,
         )
       },
@@ -1531,9 +1535,9 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
           label: typeof data.hoverLabel === 'string' && data.hoverLabel ? data.hoverLabel : data.label,
         }
 
-        drawSigmaNode(context, labelData, Boolean(data.isNewlyExpanded))
+        drawNode(context, labelData, Boolean(data.isNewlyExpanded))
 
-        drawSigmaLabel(context, labelData, SIGMA_HOVER_TEXT_COLOR, SIGMA_HOVER_BACKGROUND_COLOR, true)
+        drawLabel(context, labelData, HOVER_TEXT_COLOR, HOVER_BACKGROUND_COLOR, true)
       },
     })
     rendererRef.current = renderer
@@ -1985,5 +1989,5 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     wakeLoop()
   }, [graph, labelBudget, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, getNodeDisplayName, getNodeColor, getNodeSize, wakeLoop])
 
-  return <div ref={containerRef} className="sigma-canvas" />
+  return <div ref={containerRef} className="graph-canvas" />
 }

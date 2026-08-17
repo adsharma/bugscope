@@ -502,7 +502,7 @@ body {
   z-index: 1;
 }
 
-.sigma-canvas {
+.graph-canvas {
   position: absolute;
   inset: 0;
   background-color: var(--bg-primary);

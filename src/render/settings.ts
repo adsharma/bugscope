@@ -5,17 +5,22 @@
 // Everything is frozen, so a consumer that tries to mutate a pin fails at runtime instead of
 // silently diverging from the seam.
 //
-// Values are transcribed from the fork at `.deps/sigma.js/packages/sigma/src/`; each pin cites
+// Values are transcribed from the fork; each pin cites
 // its file:line. The Part 2 parity table in docs/sigma-ectomy-plan.md is the authority on WHAT
 // is pinned; the citations below are the authority on WHERE each value came from.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 // ---------------------------------------------------------------------------------------------
 // Rendering geometry (Part 3 pins)
 // ---------------------------------------------------------------------------------------------
 
 /** The stage padding in CSS px: the gap the fitted graph keeps from the container edges.
- *  Fork: settings.ts:130 `stagePadding: 30`. Consumed by sigma through the settings object
- *  (SIGMA_SETTINGS.stagePadding) and by every owned projection (viewTransform's frame). */
+ *  Fork: settings.ts:130 `stagePadding: 30`. Consumed by every owned projection (viewTransform's
+ *  frame) and by the renderer's zero-size container clamp. */
 export const STAGE_PADDING = 30
 
 /** Floor for drawn edge thickness in screen px — the same floor the edge programs and CPU
@@ -68,7 +73,7 @@ export const NODE_DEFAULT_COLOR = '#999'
 // ---------------------------------------------------------------------------------------------
 
 /** The minimum camera ratio (max zoom-in) — camera.ts:114-132 getBoundedRatio/validateState.
- *  App pin (was inline in SigmaGraphView's sigma settings object: minCameraRatio). */
+ *  App pin (was inline in GraphView's sigma settings object: minCameraRatio). */
 export const MIN_CAMERA_RATIO = 0.03
 
 /** The maximum camera ratio (max zoom-out). App pin (was inline: maxCameraRatio). */
@@ -93,7 +98,7 @@ export const LABEL_WEIGHT = 'normal'
 /** Edge label font family. Fork: settings.ts:126 `edgeLabelFont: "Arial"`. */
 export const EDGE_LABEL_FONT = 'Arial'
 /** Edge label size in px. App override of the fork's 14 (settings.ts:127); was inline in
- *  SigmaGraphView's sigma settings object (edgeLabelSize: 11). */
+ *  GraphView's sigma settings object (edgeLabelSize: 11). */
 export const EDGE_LABEL_SIZE = 11
 /** Edge label weight. App override of the fork's "normal" (settings.ts:128); was inline
  *  (edgeLabelWeight: '600'). */
@@ -204,59 +209,6 @@ export const CAMERA_ANIMATE_DURATION_MS = 150
 export const CAMERA_ANIMATE_EASING = 'quadraticInOut'
 
 /** Zoom-to-fit duration, ms — the app's explicit fit override of the 150ms default (the Part 2
- *  row's parenthetical). Was FIT_DURATION_MS in SigmaGraphView; the camera's animatedReset is
+ *  row's parenthetical). Was FIT_DURATION_MS in GraphView; the camera's animatedReset is
  *  called with this. */
 export const FIT_DURATION_MS = 400
-
-// ---------------------------------------------------------------------------------------------
-// The sigma settings object (Part 3: "sigma constructed from settings constants")
-// ---------------------------------------------------------------------------------------------
-
-/**
- * The static portion of the `new Sigma(...)` settings object, frozen.
- *
- * NO RUNTIME CONSUMERS AS OF E5 — the cutover replaced `new Sigma(...)` with `GraphRenderer`, and
- * every pin this object aggregated is now read directly, by name, by the module that needs it
- * (the captors, the display pipeline, the overlay, the renderer). It survives this phase as the
- * documentary record of what the fork was configured with — several modules still cite it when
- * explaining why a fork branch was dropped ("the app pins hideEdgesOnMove: false") — and as the
- * subject of the settings tests. E6, which deletes the `.deps` fork itself, deletes this too.
- *
- * All keys here match the fork's DEFAULT_SETTINGS (settings.ts:95-167) exactly.
- */
-export const SIGMA_SETTINGS = Object.freeze({
-  // Rendering geometry
-  stagePadding: STAGE_PADDING,
-  minEdgeThickness: MIN_EDGE_THICKNESS,
-  antiAliasingFeather: ANTI_ALIASING_FEATHER,
-  zoomToSizeRatioFunction: ZOOM_TO_SIZE_RATIO,
-  itemSizesReference: 'screen',
-  // Labels
-  labelFont: LABEL_FONT,
-  labelSize: LABEL_SIZE,
-  labelWeight: LABEL_WEIGHT,
-  edgeLabelFont: EDGE_LABEL_FONT,
-  edgeLabelSize: EDGE_LABEL_SIZE,
-  edgeLabelWeight: EDGE_LABEL_WEIGHT,
-  labelRenderedSizeThreshold: LABEL_RENDERED_SIZE_THRESHOLD,
-  // Features the app turns on
-  allowInvalidContainer: true,
-  defaultEdgeType: 'arrow',
-  enableEdgeEvents: true,
-  renderLabels: true,
-  renderEdgeLabels: true,
-  hideEdgesOnMove: false,
-  hideLabelsOnMove: false,
-  labelDensity: 1,
-  labelGridCellSize: 100,
-  autoRescale: true,
-  autoCenter: true,
-  zIndex: false,
-  enableCameraZooming: true,
-  enableCameraPanning: true,
-  enableCameraRotation: true,
-  cameraPanBoundaries: null,
-  // Camera clamps
-  minCameraRatio: MIN_CAMERA_RATIO,
-  maxCameraRatio: MAX_CAMERA_RATIO,
-})

@@ -1,7 +1,11 @@
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 import type { BBox } from './forceSeam.ts'
 
 // The animated fit. A pure reducer over the pinned normalization frame, kept out of
-// SigmaGraphView so it is testable in a node environment (importing the sigma root entry
+// GraphView so it is testable in a node environment (importing the sigma root entry
 // evaluates WebGL2RenderingContext at module scope and throws outside a browser).
 //
 // WHAT THIS REPLACES. `setCustomBBox` is the ONLY thing in this view that changes scale: sigma

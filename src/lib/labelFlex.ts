@@ -1,7 +1,7 @@
 import type { MutablePosition } from './forceSeam.ts'
 import type { FlexParams } from './sage/field/altitude/flex.ts'
 
-// The sigma-side half of the flex label budget, kept out of SigmaGraphView so the arithmetic is
+// The sigma-side half of the flex label budget, kept out of GraphView so the arithmetic is
 // testable in a node environment (importing the sigma root entry evaluates WebGL2RenderingContext
 // at module scope and throws outside a browser).
 //
@@ -61,7 +61,7 @@ import type { ViewportAffine } from '../render/viewTransform.ts'
 
 /** The world→viewport affine — the shape viewTransform's closed form produces and the flex
  *  competition consumes. Owned by src/render/viewTransform.ts; re-exported here so the
- *  historical import paths (cpuPicking, SigmaGraphView, tests) keep working. */
+ *  historical import paths (cpuPicking, GraphView, tests) keep working. */
 export type { ViewportAffine } from '../render/viewTransform.ts'
 
 export interface ProbePoint {
@@ -75,7 +75,7 @@ export interface ProbePoint {
  * with a zero-sized container or an empty bbox produces — the caller then skips the frame instead
  * of feeding NaN into the competition.
  *
- * E1: no runtime caller remains (the probes lived in SigmaGraphView and are replaced by
+ * E1: no runtime caller remains (the probes lived in GraphView and are replaced by
  * viewTransform.viewportAffine). Kept as the TESTING ORACLE — labelFlex.test.ts asserts the
  * closed form and the probe recovery agree within 1e-9.
  */

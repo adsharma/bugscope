@@ -1,7 +1,7 @@
 // The instanced EDGE ARROW HEAD program — the 3-vertex triangle at the target end of each edge
 // (plan Part 3+4, E4 session 1).
 //
-// Fork source: `.deps/sigma.js/packages/sigma/src/rendering/programs/edge-arrow-head/` —
+// Fork source: `rendering/programs/edge-arrow-head/` —
 // VERTEX_SHADER_SOURCE from vert.glsl.ts:1-58, FRAGMENT_SHADER_SOURCE from frag.glsl.ts:1-12, the
 // attribute/uniforms/processVisibleItem body from index.ts:22-84. Ported VERBATIM modulo:
 // `#ifdef PICKING_MODE` stripped, and the `a_id` attribute + `a_id` write (index.ts:79) dropped —
@@ -19,6 +19,11 @@
 // u_lengthToThicknessRatio, u_widenessToThicknessRatio. setUniforms (index.ts:86-97) feeds the
 // length/wideness ratios from the pinned settings (2.5 / 2). extremity is always 'target' (the
 // app pin), so the source/target swap branch (index.ts:54-57) never runs.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import { GlProgram, type EdgeEndpointData, type EdgeFillData, type GlProgramDefinition, type RenderParams } from '../glProgram.ts'
 import { floatColor } from '../colors.ts'

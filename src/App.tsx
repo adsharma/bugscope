@@ -3,7 +3,7 @@ import { FilePickerModal } from './components/FilePickerModal.tsx'
 import { HeaderBar } from './components/HeaderBar.tsx'
 import { QueryBox } from './components/QueryBox.tsx'
 import { Sidebar } from './components/Sidebar.tsx'
-import { SigmaGraphView } from './components/SigmaGraphView.tsx'
+import { GraphView } from './components/GraphView.tsx'
 import { useClusterNavigation } from './hooks/useClusterNavigation.ts'
 import { useDatabases } from './hooks/useDatabases.ts'
 import { useGraphData } from './hooks/useGraphData.ts'
@@ -189,7 +189,7 @@ function App() {
   // in-place rewrite of the same one; the path and the rung are the two navigations.
   //
   // `graphViewMode` is deliberately absent: the data and schema views are separate MOUNTS of
-  // SigmaGraphView (the `key` below), so a mode switch is never a swap for it to classify.
+  // GraphView (the `key` below), so a mode switch is never a swap for it to classify.
   const pictureKey = useMemo(() => ({
     world: worldId,
     expansion: expansionId,
@@ -255,7 +255,7 @@ function App() {
     return max
   }, [displayedGraphData, nodeDegree])
 
-  // How many labels a view may show at once. SigmaGraphView spends this budget on a per-frame
+  // How many labels a view may show at once. GraphView spends this budget on a per-frame
   // screen-space competition.
   const labelBudget = graphViewMode === 'schema' ? 12 : 5
 
@@ -369,7 +369,7 @@ function App() {
               The header already says "Loading…", and the stale picture stays interactive; the
               expansion in-flight guard in useGraphData is what keeps that safe. */}
           {!displayedError && displayedGraphSourceData.nodes.length > 0 && (
-            <SigmaGraphView
+            <GraphView
               key={`${graphViewMode}-sigma`}
               graphData={displayedGraphData}
               labelBudget={labelBudget}

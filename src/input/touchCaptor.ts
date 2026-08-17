@@ -1,6 +1,5 @@
-// Touch captor — a verbatim port of the fork's `core/captors/touch.ts`
-// (`.deps/sigma.js/packages/sigma/src/core/captors/touch.ts`, 324 lines), with the same ONE
-// structural change as the mouse captor: `renderer: Sigma` becomes the injected `CaptorPort`.
+// Touch captor — a verbatim port of the fork's `core/captors/touch.ts` (324 lines), with the same
+// ONE structural change as the mouse captor: `renderer: Sigma` becomes the injected `CaptorPort`.
 //
 // The fork's touch captor touches on the renderer:
 //   - renderer.getCamera()               -> getState / setState / animate / getBoundedRatio
@@ -23,6 +22,11 @@
 //   dragTimeout, inertiaDuration, inertiaRatio, doubleClickTimeout, doubleClickZoomingRatio,
 //   doubleClickZoomingDuration, tapMoveTolerance.
 // The sync of `doubleClickZoomingEasing` rides INERTIA_EASING/DOUBLE_CLICK_ZOOM_EASING.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import {
   DOUBLE_CLICK_TIMEOUT_MS,

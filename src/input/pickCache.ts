@@ -1,5 +1,5 @@
 // The CPU-picking cache + suspension discipline + generation bump, extracted (verbatim behaviour)
-// from SigmaGraphView's mount effect (~:1692-1763) into a reusable, node-testable module.
+// from GraphView's mount effect (~:1692-1763) into a reusable, node-testable module.
 //
 // E3 module rule: input/* depends on viewTransform + settings + rafLoop and nothing React/DOM.
 // This module is purely arithmetic over the injected flex surface + frame + graph.
@@ -9,7 +9,7 @@
 // only: the once-per-generation cache entry, the freshness window (current-or-previous
 // generation), the one-`bump()`-per-frame generation clock, the grow-only positions scratch, the
 // per-graph edge list, and the commit-window hasNode guard. Every one of those lines moved here
-// from SigmaGraphView without changing what it computes.
+// from GraphView without changing what it computes.
 //
 // The `pick-behind-previous-frame` semantics the app relies on come from the freshness window:
 // a query whose cache entry was computed under THIS frame generation OR THE PREVIOUS one
@@ -63,7 +63,7 @@ interface PickCacheEntry {
 }
 
 /**
- * The extraction unit from SigmaGraphView: a `bump()` per frame, `nodeAt/edgeAt` for the
+ * The extraction unit from GraphView: a `bump()` per frame, `nodeAt/edgeAt` for the
  * dispatcher's hover + interaction listeners, and `precompute` for the app's once-per-frame
  * `raf.before` pick hook.
  */
@@ -86,7 +86,7 @@ export class PickCache {
 
   /**
    * Drop the held answer outright — for the one event the generation clock cannot express: the
-   * DISPLAYED SURFACE being re-aimed at a different node set (SigmaGraphView.setFlexSurface). A
+   * DISPLAYED SURFACE being re-aimed at a different node set (GraphView.setFlexSurface). A
    * generation bump means "the picture may have moved"; this means "the cached id may not even
    * exist any more", and it is the only correct response to a surface swap.
    *

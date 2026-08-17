@@ -18,30 +18,35 @@
 //
 //   * The InteractionDispatcher needs a PickCache, and a PickCache needs `getSurface` (the label
 //     flex surface), `sizeOf` (the StyleResolver's), `getFrame` and `getGraph`
-//     (SigmaGraphView.tsx:1653-1670). Three of those four are APP state that has nothing to do
+//     (GraphView.tsx:1653-1670). Three of those four are APP state that has nothing to do
 //     with rendering. Pulling them through the renderer's constructor would make the façade's
 //     signature a funnel for the component's refs — more E5 diff, not less.
 //   * Today those four objects (port, pickCache, captors, dispatcher) are already constructed
-//     ADJACENTLY in SigmaGraphView (:1644-1683) and E3 proved that shape. Leaving them there makes
+//     ADJACENTLY in GraphView (:1644-1683) and E3 proved that shape. Leaving them there makes
 //     the E5 diff for that whole region exactly one line: the element the captors mount on.
 //   * Tests stay honest: the renderer's tests never have to stand up a fake pick surface, and the
 //     captor/dispatcher tests keep their existing pure harness.
 //
 // What the façade DOES provide so the outside wiring stays a one-liner:
 //   * `getMouseLayer()` — the element to mount both captors on (replaces today's
-//     `(renderer as unknown as {elements}).elements.mouse` cast, SigmaGraphView.tsx:1673).
+//     `(renderer as unknown as {elements}).elements.mouse` cast, GraphView.tsx:1673).
 //   * `getCaptorPort()` — a ready CaptorPort backed by the owned Camera + viewTransform (replaces
 //     the port literal at :1645-1650, which today delegates into sigma's own methods).
 //   * `setHoveredNode()` / `setHoveredEdge()` — where the dispatcher's enter/leave listeners write.
 //     This is what KILLS the interim `hoverField.hoveredNode` bridge (:1712-1714): the hover state
 //     lands on the renderer through a public setter instead of a private-field poke.
 //
-// E5 IMPLICATION, stated plainly: SigmaGraphView keeps constructing the port/pickCache/captors/
+// E5 IMPLICATION, stated plainly: GraphView keeps constructing the port/pickCache/captors/
 // dispatcher itself. If a later session wants them inside, the move is mechanical — the façade
 // would grow the four PickCache callbacks as options and hand back the dispatcher.
 // ───────────────────────────────────────────────────────────────────────────────────────────────
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
-import { EventEmitter } from 'events'
+import { TypedEmitter } from '../input/captorUtils.ts'
 import { Camera } from './camera.ts'
 import { DisplayPipeline, getRenderParams, type PipelineEdgeAttrs, type PipelineNodeAttrs } from './displayPipeline.ts'
 import type { GlLike } from './glProgram.ts'
@@ -221,7 +226,14 @@ export function createBrowserEnv(container: HTMLElement): RendererEnv {
 // GraphRenderer
 // ---------------------------------------------------------------------------------------------
 
-export class GraphRenderer extends EventEmitter {
+/** The façade's own events. Emitted on the owned `TypedEmitter` (input/captorUtils) — E6 moved
+ *  this off node's `events` module, which only resolved in the browser bundle because the deleted
+ *  sigma dependency dragged in the `events` polyfill. */
+export interface RendererEvents {
+  resize: () => void
+}
+
+export class GraphRenderer extends TypedEmitter<RendererEvents> {
   private graph: RendererGraph
   private readonly host: RendererHost
   private readonly env: RendererEnv
@@ -346,8 +358,8 @@ export class GraphRenderer extends EventEmitter {
    *
    * Three pieces of fork discipline are ported exactly:
    *   1. THE 1px CLAMP. A zero-sized container becomes 1x1 rather than throwing — the fork's
-   *      `allowInvalidContainer: true` branch (sigma.ts:1988-2002), which this app pins on
-   *      (settings.ts SIGMA_SETTINGS). A React panel measures 0x0 for exactly one commit on
+   *      `allowInvalidContainer: true` branch (sigma.ts:1988-2002), which this app pinned on.
+   *      A React panel measures 0x0 for exactly one commit on
    *      mount; throwing there would be a crash on every mount.
    *   2. THE EARLY RETURN on unchanged dimensions (sigma.ts:2005) — resize runs at the top of
    *      every frame, so the common case must be two integer reads and a compare.
@@ -424,7 +436,7 @@ export class GraphRenderer extends EventEmitter {
    * `setCustomBBox` (sigma.ts:2337-2344). ATOMIC in the sense that matters: the fork's version
    * called `scheduleRender()`, so between the call and the next refresh `getGraphDimensions()`
    * already answered with the NEW box while the buffers still held positions normalised against
-   * the OLD one (the app documented that torn window at SigmaGraphView.tsx:573-579). Here the box
+   * the OLD one (the app documented that torn window at GraphView.tsx:573-579). Here the box
    * is only ever consumed by the next `render()`, and the pipeline writes RAW WORLD positions so
    * there is no second copy of the normalisation to fall out of step with.
    *
@@ -604,7 +616,7 @@ export class GraphRenderer extends EventEmitter {
   }
 
   /** The captor port, backed by the owned Camera and viewTransform. Replaces the E3 port literal
-   *  that delegated into sigma's own methods (SigmaGraphView.tsx:1645-1650). */
+   *  that delegated into sigma's own methods (GraphView.tsx:1645-1650). */
   getCaptorPort(): RendererCaptorPort {
     return {
       getCamera: () => this.camera,

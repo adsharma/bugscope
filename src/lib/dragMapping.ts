@@ -1,3 +1,7 @@
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 import type { BBox } from './forceSeam.ts'
 import {
   createViewportToWorldMapping,
@@ -9,7 +13,7 @@ import {
 import type { CameraStateLike, DimensionsLike, Point } from '../render/viewTransform.ts'
 
 // Pointer -> world for a node drag, computed from a SNAPSHOT of sigma's frame instead of from
-// sigma's live state. Kept out of SigmaGraphView so the arithmetic is testable in a node
+// sigma's live state. Kept out of GraphView so the arithmetic is testable in a node
 // environment (importing the sigma root entry evaluates WebGL2RenderingContext at module scope
 // and throws outside a browser).
 //
@@ -30,7 +34,7 @@ import type { CameraStateLike, DimensionsLike, Point } from '../render/viewTrans
 //
 // Measured on the 25-node fixture: 10x span in ~95 frames, 1e13 in three seconds, and it keeps
 // running with a perfectly stationary pointer. The two halves of the fix are (1) freeze the
-// pinned bbox for the length of the drag (SigmaGraphView skips both the re-pin and the bbox ease
+// pinned bbox for the length of the drag (GraphView skips both the re-pin and the bbox ease
 // while a drag is live) and (2) invert through the snapshot below rather than through live state,
 // so even a bbox that somehow moved cannot move the world point under the pointer.
 //

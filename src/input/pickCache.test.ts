@@ -1,4 +1,4 @@
-// Parity tests for the E3 pickCache — extracted from SigmaGraphView's computePickAt/cachedPickAt.
+// Parity tests for the E3 pickCache — extracted from GraphView's computePickAt/cachedPickAt.
 // Focus: the one-frame freshness window + generation clock, the commit-window hasNode guard, and
 // CSR paint-order edge iteration. Projections are derived from the real viewportAffine so the
 // assertions follow the actual math rather than guessed-pixel assumptions.
@@ -89,7 +89,7 @@ describe('PickCache — the once-per-frame generation + freshness window', () =>
   })
 
   it('invalidate() drops the held answer without touching the generation clock', () => {
-    // A surface re-aim (SigmaGraphView.setFlexSurface) can retire the very id the cache holds, so
+    // A surface re-aim (GraphView.setFlexSurface) can retire the very id the cache holds, so
     // the answer must go even though the generation has not moved. The clock itself must NOT be
     // disturbed: the frame owns it, one bump per tick.
     let ids = ['n1', 'n2', 'n3']

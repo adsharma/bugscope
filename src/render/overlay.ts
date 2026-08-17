@@ -7,19 +7,19 @@
 //
 // WHAT THIS MODULE IS NOT. It does not SELECT which node labels compete — that has been the app's
 // own job since long before the ectomy (labelFlex + FlexSet over viewportAffine, run as step 7 of
-// the frame in SigmaGraphView.runLabelPass), and its verdict reaches here already baked into the
+// the frame in GraphView.runLabelPass), and its verdict reaches here already baked into the
 // StyleResolver's per-node `label`/`forceLabel`. The fork's labelGrid/getLabelsToDisplay is
 // "deleted, no successor" (plan Part 3). What is left is exactly the project-cull-callback loop.
 //
 // HOVER IS 2D-ONLY (plan 1b). The fork paints the hovered node twice: once through the 2D
-// `drawHover` callback (which for this app is drawSigmaNode + drawSigmaLabel — the disc, the amber
+// `drawHover` callback (which for this app is drawNode + drawLabel — the disc, the amber
 // halo, the ring, the label) and then AGAIN as a GL disc on a dedicated `hoverNodes` context
 // (sigma.ts:1205-1231). The second pass is redundant pixels: our 2D callback already paints the
 // same disc at the same place in the same colour. The owned stack drops the `hoverNodes` context
 // entirely; this pass is the whole hover.
 //
 // PAINTERS ARE INJECTED, exactly as sigma took `defaultDrawNodeLabel` / `defaultDrawEdgeLabel` /
-// `defaultDrawNodeHover` from its settings. The app's three closures (SigmaGraphView.tsx
+// `defaultDrawNodeHover` from its settings. The app's three closures (GraphView.tsx
 // :1504-1539) move onto the renderer's options object at E5 unchanged — theme colours keep being
 // resolved AT DRAW TIME from the latest props, so a theme flip still never rebuilds the renderer.
 //
@@ -32,17 +32,22 @@
 // PER NODE — and it is also the projection the upstream label COMPETITION already ranks with, so
 // selection and painting can no longer disagree about where a node is. A null affine (rotated
 // camera, degenerate container) means "no honest projection exists": the pass paints nothing,
-// which is the same answer runLabelPass gives (SigmaGraphView.tsx:748).
+// which is the same answer runLabelPass gives (GraphView.tsx:748).
 //
 // STALE-TAIL HAZARD. The display cache is GROW-ONLY: after a big graph is replaced by a small one
 // its `labels`/`colorStrings` arrays still hold the big graph's tail. Every loop here is bounded
 // by `min(nodeCount, cache.count)` — the live count the pipeline just filled — and NEVER by an
 // array's length. Reading the tail would paint labels for nodes that no longer exist.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import type {
-  SigmaEdgeLabelData,
-  SigmaEdgeLabelNodeData,
-  SigmaLabelData,
+  EdgeLabelData,
+  EdgeLabelNodeData,
+  LabelData,
 } from '../graph/draw.ts'
 import type { NodeDisplayCache } from './displayPipeline.ts'
 import {
@@ -58,17 +63,17 @@ import { scaleSize, viewportAffine, type ViewFrame } from './viewTransform.ts'
 // ---------------------------------------------------------------------------------------------
 
 /** :fp settings.ts `defaultDrawNodeLabel` (drawLabel, sigma.ts:1067-1077). */
-export type NodeLabelPainter = (context: CanvasRenderingContext2D, data: SigmaLabelData) => void
+export type NodeLabelPainter = (context: CanvasRenderingContext2D, data: LabelData) => void
 
 /** :fp settings.ts `defaultDrawNodeHover` (drawHover, sigma.ts:1176-1186). */
-export type NodeHoverPainter = (context: CanvasRenderingContext2D, data: SigmaLabelData) => void
+export type NodeHoverPainter = (context: CanvasRenderingContext2D, data: LabelData) => void
 
 /** :fp settings.ts `defaultDrawEdgeLabel` (drawLabel, sigma.ts:1125-1150). */
 export type EdgeLabelPainter = (
   context: CanvasRenderingContext2D,
-  edge: SigmaEdgeLabelData,
-  source: SigmaEdgeLabelNodeData,
-  target: SigmaEdgeLabelNodeData,
+  edge: EdgeLabelData,
+  source: EdgeLabelNodeData,
+  target: EdgeLabelNodeData,
 ) => void
 
 /** The edge iteration the edge-label pass needs: CSR order, with node-order endpoint indices into
@@ -102,11 +107,11 @@ export interface OverlayPassBase {
 // closures spread into a fresh object), but must not RETAIN it — the next node overwrites it.
 // ---------------------------------------------------------------------------------------------
 
-const labelScratch: SigmaLabelData = { x: 0, y: 0, size: 0, color: '' }
-const hoverScratch: SigmaLabelData = { x: 0, y: 0, size: 0, color: '' }
-const edgeScratch: SigmaEdgeLabelData = { size: 0 }
-const edgeSourceScratch: SigmaEdgeLabelNodeData = { x: 0, y: 0, size: 0 }
-const edgeTargetScratch: SigmaEdgeLabelNodeData = { x: 0, y: 0, size: 0 }
+const labelScratch: LabelData = { x: 0, y: 0, size: 0, color: '' }
+const hoverScratch: LabelData = { x: 0, y: 0, size: 0, color: '' }
+const edgeScratch: EdgeLabelData = { size: 0 }
+const edgeSourceScratch: EdgeLabelNodeData = { x: 0, y: 0, size: 0 }
+const edgeTargetScratch: EdgeLabelNodeData = { x: 0, y: 0, size: 0 }
 
 // ---------------------------------------------------------------------------------------------
 // Pass 1 — node labels (:fp sigma.ts:1007-1082)
@@ -218,8 +223,8 @@ export interface EdgeLabelPassArgs extends OverlayPassBase {
  * (b) is dead in this app: `highlightedNodes` is populated from a node's `highlighted` display
  * attribute (sigma.ts:1385-1386) and the StyleResolver never emits one, so the set is always empty.
  * (c) cannot change a pixel: every edge this app gives a label to is ALSO given `forceLabel: true`
- * at bundle build (SigmaGraphView.tsx:264 `forceLabel: Boolean(edgeLabel)`), so clause (c) can
- * only ever add edges whose label is empty — and `drawSigmaEdgeLabel` returns immediately on
+ * at bundle build (GraphView.tsx:264 `forceLabel: Boolean(edgeLabel)`), so clause (c) can
+ * only ever add edges whose label is empty — and `drawEdgeLabel` returns immediately on
  * `!edgeData.label` (draw.ts:125). Dropping (c) is what lets the LABEL pass stop tracking a
  * `displayedNodeLabels` set at all: nothing downstream reads it.
  *
@@ -228,7 +233,7 @@ export interface EdgeLabelPassArgs extends OverlayPassBase {
  * zeroes its slots), which is the endpoint test below.
  *
  * @returns how many edges were handed to the painter. NOTE this is not how many were PAINTED:
- *   `drawSigmaEdgeLabel` applies its own gate (`alwaysShow || key === hoveredEdgeId`) and its own
+ *   `drawEdgeLabel` applies its own gate (`alwaysShow || key === hoveredEdgeId`) and its own
  *   proximity skip, exactly as it did under sigma.
  */
 export function renderEdgeLabelPass(context: CanvasRenderingContext2D, args: EdgeLabelPassArgs): number {
@@ -298,7 +303,7 @@ export interface HoverPassArgs extends OverlayPassBase {
  * margin cull the label pass applies would be pure cost. Only `hidden` gates it (sigma.ts:1197).
  *
  * `label` AND `hoverLabel` are both handed over: the app's hover closure prefers `hoverLabel`
- * and falls back to `label` (SigmaGraphView.tsx:1530-1533), which is how a node with no promoted
+ * and falls back to `label` (GraphView.tsx:1530-1533), which is how a node with no promoted
  * label still gets a name on hover.
  *
  * @returns whether anything was painted.

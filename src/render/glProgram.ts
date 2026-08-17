@@ -1,6 +1,6 @@
 // THE DISTILLED PROGRAM RUNTIME (docs/sigma-ectomy-plan.md Part 3 + 4, E4 session 1).
 //
-// Fork source for SHAPE: `.deps/sigma.js/packages/sigma/src/rendering/program.ts` (the ANGLE/WebGL2
+// Fork source for SHAPE: `rendering/program.ts` (the ANGLE/WebGL2
 // fallback at :286-292 and :361-366), distilled for our own three programs. What is KEPT: the
 // compile+link of the two GLSL sources, the instance-attribute/c onstant-attribute dichotomy with
 // `vertexAttribDivisor` (WebGL2) or `ANGLE_instanced_arrays` (WebGL1), and the instanced draw via
@@ -25,6 +25,11 @@
 // a recording test stub satisfies it. WebGL2 is detected by the presence of `drawArraysInstanced`
 // (the fork's `instanceof WebGL2RenderingContext` — program.ts:286-292 — cannot run in a node
 // test environment where the browser global is absent).
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 type ExtensionLike = {
   vertexAttribDivisorANGLE?: (loc: number, d: number) => void

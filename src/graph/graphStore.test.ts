@@ -368,7 +368,6 @@ describe('sigma structural compatibility', () => {
     'nodes', 'edges', 'forEachNode', 'forEachEdge', 'filterNodes',
     'hasNode', 'hasEdge', 'source', 'target', 'extremities',
     'getNodeAttributes', 'getNodeAttribute', 'setNodeAttribute', 'getEdgeAttributes',
-    'on', 'removeListener',
   ]
 
   it('exposes every method sigma\'s SigmaGraph interface (and validateGraph) requires', () => {
@@ -400,11 +399,10 @@ describe('sigma structural compatibility', () => {
     expect(threw).toBeNull()
   })
 
-  it('on / removeListener are inert no-op stubs (return this, register nothing)', () => {
-    const graph = build()
-    expect(graph.on('nodeAttributesUpdated', () => {})).toBe(graph)
-    expect(graph.removeListener('nodeAttributesUpdated', () => {})).toBe(graph)
-    // Non-graph events suffice too (the app binds none; the emitter is purely structural).
-    expect(graph.on('anything', () => {})).toBe(graph)
+  it('is NOT an emitter: the inert on / removeListener stubs died with the fork in E6', () => {
+    const graph = build() as unknown as Record<string, unknown>
+    expect(graph.on).toBeUndefined()
+    expect(graph.removeListener).toBeUndefined()
+    expect(graph.emit).toBeUndefined()
   })
 })

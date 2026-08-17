@@ -3,7 +3,12 @@
 // renderer makes goes through it, so the harness below IS the browser as far as these tests are
 // concerned.
 //
-// Fork citations in the assertions point at `.deps/sigma.js/packages/sigma/src/sigma.ts`.
+// Fork citations in the assertions point at `sigma.ts`.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import { describe, it, expect, vi } from 'vitest'
 import { GraphRenderer, LAYER_ORDER, type LayerElementLike, type RendererEnv, type RendererHost } from './renderer.ts'
@@ -16,7 +21,7 @@ import { Camera } from './camera.ts'
 import { createRafLoop } from '../lib/rafLoop.ts'
 import { worldMatrixFromFrame, getViewportZoomedState, viewportToFramedGraph, type BBoxLike } from './viewTransform.ts'
 import type { GraphNode } from '../types/graph.ts'
-import type { SigmaEdgeLabelData, SigmaEdgeLabelNodeData, SigmaLabelData } from '../graph/draw.ts'
+import type { EdgeLabelData, EdgeLabelNodeData, LabelData } from '../graph/draw.ts'
 
 // ---------------------------------------------------------------------------------------------
 // Harness
@@ -138,9 +143,9 @@ const BBOX: BBoxLike = { x: [-100, 100], y: [-100, 100] }
 
 function makeRenderer(harness: ReturnType<typeof makeHarness>, over: { camera?: Camera; graph?: ReturnType<typeof buildGraph> } = {}) {
   const graph = over.graph ?? buildGraph()
-  const labels: SigmaLabelData[] = []
-  const hovers: SigmaLabelData[] = []
-  const edges: Array<{ edge: SigmaEdgeLabelData; source: SigmaEdgeLabelNodeData; target: SigmaEdgeLabelNodeData }> = []
+  const labels: LabelData[] = []
+  const hovers: LabelData[] = []
+  const edges: Array<{ edge: EdgeLabelData; source: EdgeLabelNodeData; target: EdgeLabelNodeData }> = []
   const renderer = new GraphRenderer(graph, harness.host, {
     style: makeResolver(graph),
     drawLabel: (_c, data) => { labels.push({ ...data }) },

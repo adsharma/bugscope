@@ -1,4 +1,4 @@
-// The node-drag state machine, kept out of SigmaGraphView so the decisions are testable in a node
+// The node-drag state machine, kept out of GraphView so the decisions are testable in a node
 // environment (importing the sigma root entry evaluates WebGL2RenderingContext at module scope and
 // throws outside a browser). Two fields and five transitions; the interesting part is which
 // events are allowed to drive them.
@@ -15,6 +15,11 @@
 // TOUCH. A touch drag arrives through the TOUCH captor (touchdown -> downNode, touchmove ->
 // moveBody), and the MOUSE captor's isMouseDown is false throughout. So the button gate applies to
 // mouse-shaped events only: a touch-shaped `original` passes on its own.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 /** The `original` field of a sigma MouseCoords: a DOM MouseEvent for mouse, a TouchEvent for touch. */
 export interface PointerOriginLike {

@@ -1,9 +1,13 @@
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 import type { GraphNode, NormalizedGraphLink } from '../types/graph.ts'
 import { mixHex } from './colorMix.ts'
 import type { BBox, MutablePosition } from './forceSeam.ts'
 import type { KeyedTweenLayer, ReconcileOpts, TweenTarget } from './sage/field/lod/keyedTween.ts'
 
-// The cluster drill/merge transition, kept out of SigmaGraphView so the state machine is testable
+// The cluster drill/merge transition, kept out of GraphView so the state machine is testable
 // in a node environment (importing the sigma root entry evaluates WebGL2RenderingContext at module
 // scope and throws outside a browser).
 //

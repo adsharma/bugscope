@@ -1,5 +1,10 @@
 // Parity harness for the E3 mouse captor — drives the owned MouseCaptor against Part 2 of the
 // sigma-ectomy plan. Each block cites the fork lines it ports (mouse.ts = core/captors/mouse.ts).
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { MouseCaptor, MOUSE_SETTINGS_KEYS } from './mouseCaptor.ts'

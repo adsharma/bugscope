@@ -7,6 +7,11 @@
 //   viewportX = worldX + 400,  viewportY = 300 - worldY
 // at camera home. That matters for the margin-cull boundary tests, which have to land a label at
 // EXACTLY width + X_LABEL_MARGIN with no float slack to argue about.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import { describe, it, expect } from 'vitest'
 import { NodeDisplayCache } from './displayPipeline.ts'
@@ -19,7 +24,7 @@ import {
 } from './overlay.ts'
 import { X_LABEL_MARGIN, Y_LABEL_MARGIN } from './settings.ts'
 import { scaleSize, worldToViewport, type ViewFrame } from './viewTransform.ts'
-import type { SigmaEdgeLabelData, SigmaEdgeLabelNodeData, SigmaLabelData } from '../graph/draw.ts'
+import type { EdgeLabelData, EdgeLabelNodeData, LabelData } from '../graph/draw.ts'
 
 const WIDTH = 800
 const HEIGHT = 600
@@ -73,23 +78,23 @@ function cacheOf(nodes: NodeSpec[], extra: NodeSpec[] = []) {
 
 /** A painter spy. The passes reuse ONE scratch record per pass, so every capture must COPY. */
 function labelSpy() {
-  const seen: SigmaLabelData[] = []
+  const seen: LabelData[] = []
   return {
     seen,
-    draw: (_ctx: CanvasRenderingContext2D, data: SigmaLabelData) => { seen.push({ ...data }) },
+    draw: (_ctx: CanvasRenderingContext2D, data: LabelData) => { seen.push({ ...data }) },
     labels: () => seen.map(d => d.label),
   }
 }
 
 function edgeSpy() {
-  const seen: Array<{ edge: SigmaEdgeLabelData; source: SigmaEdgeLabelNodeData; target: SigmaEdgeLabelNodeData }> = []
+  const seen: Array<{ edge: EdgeLabelData; source: EdgeLabelNodeData; target: EdgeLabelNodeData }> = []
   return {
     seen,
     draw: (
       _ctx: CanvasRenderingContext2D,
-      edge: SigmaEdgeLabelData,
-      source: SigmaEdgeLabelNodeData,
-      target: SigmaEdgeLabelNodeData,
+      edge: EdgeLabelData,
+      source: EdgeLabelNodeData,
+      target: EdgeLabelNodeData,
     ) => { seen.push({ edge: { ...edge }, source: { ...source }, target: { ...target } }) },
     keys: () => seen.map(s => s.edge.key),
   }
@@ -231,7 +236,7 @@ describe('renderLabelPass', () => {
   })
 
   it('drives the real painter end to end (the recording context sees a box and the text)', async () => {
-    const { drawSigmaLabel } = await import('../graph/draw.ts')
+    const { drawLabel } = await import('../graph/draw.ts')
     const view = createRecordingCtx2d()
     const { cache, nodeCount } = cacheOf([{ x: 0, y: 0, size: 10, label: 'hello' }])
 
@@ -239,7 +244,7 @@ describe('renderLabelPass', () => {
       frame: frameAt(),
       cache,
       nodeCount,
-      draw: (ctx, data) => drawSigmaLabel(ctx, data, '#111', '#fff', false),
+      draw: (ctx, data) => drawLabel(ctx, data, '#111', '#fff', false),
     })
 
     expect(view.texts()).toEqual(['hello'])
@@ -404,7 +409,7 @@ describe('renderHoverPass', () => {
   })
 
   it('drives the real hover painter: halo + disc + ring, then the label box', async () => {
-    const { drawSigmaLabel, drawSigmaNode } = await import('../graph/draw.ts')
+    const { drawLabel, drawNode } = await import('../graph/draw.ts')
     const view = createRecordingCtx2d()
     const { cache, nodeCount } = cacheOf([{ x: 0, y: 0, size: 10, hoverLabel: 'Hovered' }])
 
@@ -415,8 +420,8 @@ describe('renderHoverPass', () => {
       hoveredIndex: 0,
       draw: (ctx, data) => {
         const labelData = { ...data, label: data.hoverLabel ?? data.label }
-        drawSigmaNode(ctx, labelData, true)
-        drawSigmaLabel(ctx, labelData, '#111', '#fff', true)
+        drawNode(ctx, labelData, true)
+        drawLabel(ctx, labelData, '#111', '#fff', true)
       },
     })
 

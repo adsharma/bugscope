@@ -80,7 +80,7 @@ export interface RafStore {
    * a post from inside the after-flush itself spills to the next frame (snapshot at flush start).
    *
    * NUANCE, for the app's frame: "end of the frame" is the STORE's end — after the store has
-   * iterated its registrations — not the end of any single callback's body. SigmaGraphView's park
+   * iterated its registrations — not the end of any single callback's body. GraphView's park
    * decision happens INSIDE its frame callback, so an `after` posted by that frame (or by
    * anything it calls, labels and park logic included) still runs this same tick at store level,
    * even on the tick that parks. The loop will not self-stop while the queue is non-empty.

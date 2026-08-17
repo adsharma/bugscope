@@ -1,4 +1,4 @@
-// The p-driven channels of a zoom BAND, kept out of SigmaGraphView so every one of them is
+// The p-driven channels of a zoom BAND, kept out of GraphView so every one of them is
 // testable in a node environment (importing the sigma root entry evaluates WebGL2RenderingContext
 // at module scope and throws outside a browser).
 //

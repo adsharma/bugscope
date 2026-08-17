@@ -1,6 +1,6 @@
 // The instanced NODE DISC program (docs/sigma-ectomy-plan.md Part 3+4, E4 session 1).
 //
-// Fork source: `.deps/sigma.js/packages/sigma/src/rendering/programs/node-circle/` —
+// Fork source: `rendering/programs/node-circle/` —
 // VERTEX_SHADER_SOURCE from vert.glsl.ts:1-38, FRAGMENT_SHADER_SOURCE from frag.glsl.ts:1-35, the
 // attribute/uniforms/processVisibleItem body from index.ts:22-71. Ported VERBATIM modulo the two
 // deliberate picks: the `#ifdef PICKING_MODE` block and the `a_id` attribute are STRIPPED (only
@@ -18,6 +18,11 @@
 // UNIFORMS (index.ts:21): u_sizeRatio, u_correctionRatio, u_matrix. setUniforms (index.ts:56-64)
 // is verbatim: correctionRatio and sizeRatio are floats, u_matrix is the world matrix from
 // viewTransform.worldMatrixFromFrame.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import { GlProgram, type GlProgramDefinition, type RenderParams } from '../glProgram.ts'
 import { floatColor } from '../colors.ts'

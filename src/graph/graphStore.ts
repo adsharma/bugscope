@@ -1,7 +1,11 @@
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 /**
  * GraphStore — the owned graph container (Project Sigma-Ectomy, Phase E2).
  *
- * Replaced `IcebugSigmaGraph` at the construction site (`buildSigmaGraphBundle`) so that sigma
+ * Replaced `IcebugSigmaGraph` at the construction site (`buildGraphBundle`) so that sigma
  * could keep rendering from OUR container through the interim phases. Since E5 the owned
  * `GraphRenderer` is its only consumer, and this is simply the app's graph container.
  *
@@ -10,11 +14,11 @@
  *     constructor (`helium/icebug.ts:165-166, 277-299`) that NOTHING in sigma or the app reads.
  *     Pure per-swap waste; this container builds none.
  *   * Graph-event emission. sigma's constructor bound 10 graph events (`sigma.ts:639-648`) but the
- *     app triggers none of them — every pixel change is driven by the app's own frame calling
- *     `renderer.render()` (see SigmaGraphView). `on` / `removeListener` are therefore inert no-op
- *     stubs, and since E5 nothing observes them at all: the owned renderer subscribes to nothing.
- *     They survive this phase only because the `SigmaGraph` type parity they exist for dies as one
- *     piece with the fork itself, in E6 (with `extends EventEmitter` and the unused `attributes`).
+ *     app triggered none of them — every pixel change is driven by the app's own frame calling
+ *     `renderer.render()` (see GraphView). Through E2–E4 this class carried inert `on` /
+ *     `removeListener` no-op stubs and `extends EventEmitter` purely so sigma's `SigmaGraph` type
+ *     accepted it. E6 deleted all of it along with the fork: the owned renderer subscribes to
+ *     nothing, so the container is not an emitter at all.
  *
  * INVARIANTS.
  *   #1 Retention by reference: `nodeAttributes = nodes.map(n => n.attributes)`. `getNodeAttributes`
@@ -26,20 +30,14 @@
  *   #2 CSR-order edge iteration: `forEachEdge` (and `edges()`) visit edges in CSR array order —
  *      the order the edge program draws in, which is also the order `last-hit-wins` picking runs
  *      in. The palette's per-edge colours depend on this order being stable across the fork and
- *      this container (see SigmaGraphView:1725).
+ *      this container (see GraphView:1725).
  *   #3 Structure is immutable by convention: this class has no add/remove/drop surface. Structural
  *      change = build a new GraphStore and `renderer.setGraph(store)` (the drill path's union
  *      graph relies on exactly this). Only attribute objects (node and edge) are mutable, in place,
  *      by reference.
  *
- * This module intentionally imports no React, no DOM and no sigma code — but it DOES extend node's
- * `EventEmitter` (like the fork's IcebugSigmaGraph does), because sigma's `SigmaGraph` interface
- * is `Pick<EventEmitter, 'on' | 'removeListener'>` and `new Sigma(graph, ...)` type-checks only if
- * the container's `on`/`removeListener` return `this: EventEmitter`. The emitter is inert:
- * GraphStore never calls `emit`, and the app triggers no graph events.
+ * This module imports nothing: no React, no DOM, no node builtins, no renderer code.
  */
-
-import { EventEmitter } from 'events'
 
 export type Attributes = Record<string, unknown>
 
@@ -81,19 +79,16 @@ function readCSRValue(values: CSRArray, index: number): number {
 }
 
 /**
- * The graph container. Still structurally implements the fork's `SigmaGraph<N, E, G>` interface
- * (`.deps/sigma.js/packages/sigma/src/graph.ts`) — the parity that let sigma render from it
- * through E2–E4. Since E5 its only consumer is the owned `GraphRenderer`, whose `RendererGraph`
- * needs a far smaller surface; the leftovers go with the fork in E6.
+ * The graph container. Through E2–E4 it structurally implemented the fork's `SigmaGraph<N, E, G>`
+ * interface (`graph.ts:1-49`) — the parity that let sigma render from it. Since E5 its only
+ * consumer is the owned `GraphRenderer`, whose `RendererGraph` needs a far smaller surface, and E6
+ * deleted the leftovers that existed only for that type (the emitter base, the `on` /
+ * `removeListener` stubs, and the unused graph-attributes slot).
  */
 export class GraphStore<
   N extends Attributes = Attributes,
   E extends Attributes = Attributes,
-  G extends Attributes = Attributes,
-> extends EventEmitter {
-  /** Unused; present for the `SigmaGraph` type parity that dies with the fork in E6. */
-  attributes?: G
-
+> {
   readonly directed: boolean
 
   private readonly nodeOrder: string[]
@@ -109,7 +104,6 @@ export class GraphStore<
   private readonly edgeTargets: Uint32Array
 
   constructor(options: GraphStoreCSROptions<N, E>) {
-    super()
     this.directed = options.directed ?? true
     this.nodeOrder = options.nodes.map(node => node.key)
     this.nodeIndex = new Map(this.nodeOrder.map((key, index) => [key, index]))
@@ -287,26 +281,6 @@ export class GraphStore<
       result.push(this.nodeOrder[readCSRValue(this.indices, ptr)])
     }
     return result
-  }
-
-  /**
-   * Inert emitter stub — see module doc. Sigma's `bindGraphHandlers` subscribed 10 graph events at
-   * construction (`sigma.ts:639-648`); the app triggered none, so it is a no-op that still
-   * satisfies sigma's `SigmaGraph` type and `validateGraph`. Deleted in E6 with that type.
-   */
-  override on(_eventName: string | symbol, _listener: (...args: unknown[]) => void): this {
-    void _eventName
-    void _listener
-    return this
-  }
-
-  /**
-   * Inert emitter stub (counterpart of `on`). Deleted in E6.
-   */
-  override removeListener(_eventName: string | symbol, _listener: (...args: unknown[]) => void): this {
-    void _eventName
-    void _listener
-    return this
   }
 
   private getNodeIndex(node: string): number {

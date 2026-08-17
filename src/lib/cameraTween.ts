@@ -1,7 +1,7 @@
 // The pure math of a camera animation — the interpolation the sigma fork's Camera.animate() does
-// inside its own requestAnimationFrame chain (.deps/sigma.js/packages/sigma/src/core/camera.ts
+// inside its own requestAnimationFrame chain (core/camera.ts
 // :198-228), extracted so the chain itself can be replaced by a registration on the app's single
-// rAF store (Phase 12b). SigmaGraphView's construction effect is the consumer: it instance-patches
+// rAF store (Phase 12b). GraphView's construction effect is the consumer: it instance-patches
 // `camera.animate` to drive this module from `raf.animate`. Kept sigma-free (local structural
 // types, like lib/dragMapping.ts) so it stays testable in the node environment.
 //
@@ -19,6 +19,11 @@
 //   the computed t=1 interpolation (camera.ts:204). step(1) reproduces that.
 // - ZERO ALLOCATION PER STEP: one Partial is allocated per tween and rewritten in place each
 //   step (the consumer's setState reads it synchronously and copies the values).
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import { CAMERA_ANIMATE_DURATION_MS, CAMERA_ANIMATE_EASING } from '../render/settings.ts'
 
@@ -32,7 +37,7 @@ export interface CameraTweenState {
 
 export type CameraEasing = (t01: number) => number
 
-// .deps/sigma.js/packages/sigma/src/utils/easings.ts, verbatim.
+// utils/easings.ts, verbatim.
 export const linear: CameraEasing = k => k
 export const quadraticIn: CameraEasing = k => k * k
 export const quadraticOut: CameraEasing = k => k * (2 - k)

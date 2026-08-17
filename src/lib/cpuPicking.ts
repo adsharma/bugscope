@@ -11,7 +11,7 @@
 // slop, and last-hit-wins instead of nearest-wins, because the contract here is parity with
 // sigma's picking buffer, where the last-drawn item owns the pixel.
 //
-// WHAT THE FORK DOES, and what parity means (verified against .deps/sigma.js/packages/sigma/src):
+// WHAT THE FORK DOES, and what parity means (verified against the fork's packages/sigma/src):
 //
 // - Every Program.render() draws the scene TWICE — once normally, once with `#define
 //   PICKING_MODE` into a picking framebuffer where each item's fragment colour is its ID
@@ -59,6 +59,11 @@
 // closures, allocate nothing, and return a string already interned in the inputs (or null).
 // Callers keep `positions`, `ids`, `edges` and the `sizeOf` closures across queries and refill
 // in place.
+//
+// FORK CITATIONS below (`file.ts:NNN`) point into the sigma.js fork this code was ported from:
+// https://github.com/adsharma/sigma.js @ `icebug-arrow-graph` (a878d4de), paths relative to
+// `packages/sigma/src/`. E6 removed the fork as a dependency; these line numbers are FROZEN at
+// the state it was ported from and are deliberately not re-verified against upstream drift.
 
 import type { ViewportAffine } from '../render/viewTransform.ts'
 import { MIN_EDGE_THICKNESS as SETTINGS_MIN_EDGE_THICKNESS, ZOOM_TO_SIZE_RATIO } from '../render/settings.ts'
