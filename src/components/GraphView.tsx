@@ -32,9 +32,11 @@ import {
   rawWheelUnits,
   ringDisplacement,
   roomOf,
+  shouldPreventDoubleClick,
   snapshotRing,
   syncAntigravityState,
   wheelDirection,
+  wheelDisposition,
   writeAntigravitySizes,
 } from '../lib/antigravity/mode.ts'
 import type { ActiveAntigravity, AntigravityView } from '../lib/antigravity/mode.ts'
@@ -2233,29 +2235,42 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     // object for a mouse event), which `MouseCaptor.handleWheel` checks BEFORE it touches the camera.
     // So claiming a wheel event for a disclosure is one call, and no captor changes at all.
     //
-    // The handler is O(1) by the house rule: clamp one event into the inbox and wake the loop. It
-    // resolves nothing, steps nothing and reads no positions — all of that is the frame's (see
-    // stepAntigravity).
+    // THE WHEEL IS ONE INSTRUMENT IN-MODE. k-zoom is OFF on this path: every in-mode wheel event is
+    // claimed, whether or not a disclosure target resolves. A wheel with a target injects force; a
+    // wheel with none is INERT — no zoom, no force, visibly nothing. That inertness is the teaching
+    // half of the rule. A2 shipped the fall-through instead (no target ⇒ leave it to the captor ⇒
+    // the camera zooms), which made the wheel mean two different things a few px apart and taught
+    // exactly the wrong lesson about what a wheel is for in here. The one survivor is ctrl/cmd +
+    // wheel, the deliberate camera escape hatch (design D7).
+    //
+    // The decision itself is `wheelDisposition` (lib/antigravity/mode.ts) so the matrix is asserted
+    // somewhere; the handler stays O(1) by the house rule — clamp one event into the inbox and wake
+    // the loop. It resolves nothing, steps nothing and reads no positions (that is the frame's job,
+    // see stepAntigravity).
     const onAntigravityWheel = (node: string | null, payload: SigmaBaseEventPayload): void => {
       const view = latestPropsRef.current.antigravity
-      if (!view) return                                  // out of mode the captor keeps its zoom
-      // THE CAMERA ESCAPE HATCH (design D7). ctrl/cmd + wheel is the one gesture that still zooms in
-      // mode — it is the platform's own zoom idiom, and a mode with no way to reframe the picture is a
-      // trap. Pinch and double-click zoom are untouched (they never reach this captor).
       const original = payload.event.original as { ctrlKey?: boolean; metaKey?: boolean }
-      if (original.ctrlKey || original.metaKey) return
+      const cameraModifier = Boolean(original.ctrlKey || original.metaKey)
       const delta = (payload.event as { delta?: number }).delta ?? 0
-      if (!delta) return
       // A wheel that missed every disk still means something: the nearest node within
       // `wheelStageSlop` px takes it (ring seats are small and the gaps between them are not, so
       // requiring a hit would make disclosure a marksmanship test). An EDGE is not a disclosure
       // target either, so it resolves the same way — the frontier's aggregate edges are drawn right
-      // between the very nodes a wheel there is aimed at.
-      const target = node ?? pickCache.nearestNodeWithin(payload.event.x, payload.event.y, view.wheelStageSlop)
-      // Not a legal target — a leaf, a node with no ring, or empty stage. The event is left alone, so
-      // the captor zooms: the camera is still reachable wherever there is nothing to disclose.
-      if (!target || !view.candidateIds.has(target)) return
-      payload.preventSigmaDefault()
+      // between the very nodes a wheel there is aimed at. Resolved ONLY when the disposition could
+      // use it: the fallback is a scan, and the camera cases must not pay for it.
+      let target: string | null = null
+      if (view && !cameraModifier && delta) {
+        const hit = node ?? pickCache.nearestNodeWithin(payload.event.x, payload.event.y, view.wheelStageSlop)
+        if (hit && view.candidateIds.has(hit)) target = hit
+      }
+      const disposition = wheelDisposition({
+        inMode: Boolean(view),
+        cameraModifier,
+        hasTarget: target !== null,
+      })
+      if (disposition === 'camera') return               // out of mode, or the escape hatch: unchanged
+      payload.preventSigmaDefault()                      // in mode the wheel is ours either way
+      if (target === null) return                        // 'inert' — claimed, and deliberately idle
       wheelInbox.post(
         target,
         rawWheelUnits(delta),
@@ -2268,6 +2283,28 @@ export function GraphView({ graphData, labelBudget, focusedNodeId, newlyExpanded
     dispatcher.on('wheelNode', payload => { onAntigravityWheel(payload.node, payload) })
     dispatcher.on('wheelEdge', payload => { onAntigravityWheel(null, payload) })
     dispatcher.on('wheelStage', payload => { onAntigravityWheel(null, payload) })
+
+    // --- DOUBLE-CLICK, in antigravity mode -----------------------------------------------------
+    // Same seam, same shape: `MouseCaptor.handleDoubleClick` emits `doubleClick` and only then checks
+    // `sigmaDefaultPrevented` before its 2.2x/200ms camera animation, so the dispatcher's
+    // doubleClickNode/Edge/Stage payload is an interceptor for it — no captor edit, no settings
+    // toggle to restore on mode exit. In mode the k-zoom is off on the pointer entirely, and unlike
+    // the wheel there is no modifier that spares it (the wheel carries the one escape hatch).
+    //
+    // TOUCH IS OUT OF SCOPE by decree: `doubletap` is relayed through this very same dispatcher
+    // event, and `cleanMouseCoords` writes a prevent straight back onto the touch coords the touch
+    // captor is about to test — so double-tap would be suppressed as collateral. `original` is the
+    // raw event and only a TouchEvent carries `touches`, which is the discriminator.
+    const onAntigravityDoubleClick = (payload: SigmaBaseEventPayload): void => {
+      const prevent = shouldPreventDoubleClick({
+        inMode: Boolean(latestPropsRef.current.antigravity),
+        fromTouch: 'touches' in payload.event.original,
+      })
+      if (prevent) payload.preventSigmaDefault()
+    }
+    dispatcher.on('doubleClickNode', onAntigravityDoubleClick)
+    dispatcher.on('doubleClickEdge', onAntigravityDoubleClick)
+    dispatcher.on('doubleClickStage', onAntigravityDoubleClick)
 
     // The EDGE half of hover does not go through the highlight flag — it never did: the hovered
     // edge is read by the edge-LABEL painter, and the flag's cheap path was written for the node

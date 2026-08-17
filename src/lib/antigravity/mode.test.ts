@@ -21,10 +21,12 @@ import {
   rawWheelUnits,
   ringDisplacement,
   roomOf,
+  shouldPreventDoubleClick,
   snapshotRing,
   syncAntigravityState,
   toDisclosureLevers,
   wheelDirection,
+  wheelDisposition,
   writeAntigravitySizes,
   type AntigravityView,
 } from './mode.ts'
@@ -79,6 +81,54 @@ describe('the wheel unit conversion', () => {
     // delta > 0 is the captor's zoom-IN direction (mouseCaptor picks 1/zoomingRatio for it).
     expect(wheelDirection(1)).toBe(1)
     expect(wheelDirection(-1)).toBe(-1)
+  })
+})
+
+describe('wheelDisposition — the wheel is ONE instrument in-mode', () => {
+  const at = (inMode: boolean, hasTarget: boolean, cameraModifier = false) =>
+    wheelDisposition({ inMode, cameraModifier, hasTarget })
+
+  it('injects when a target resolves, and is INERT when none does — never the camera', () => {
+    expect(at(true, true)).toBe('inject')
+    // The contract A2 did not have: empty stage / a leaf / an edge with no seat nearby is claimed
+    // anyway (preventSigmaDefault) and does nothing. k-zoom is OFF on the wheel path in-mode.
+    expect(at(true, false)).toBe('inert')
+  })
+
+  it('keeps ctrl/cmd + wheel as the one camera escape hatch, target or not', () => {
+    expect(at(true, true, true)).toBe('camera')
+    expect(at(true, false, true)).toBe('camera')
+  })
+
+  it('is the camera for every input out of mode — the pre-mode behaviour, unconditionally', () => {
+    expect(at(false, false)).toBe('camera')
+    expect(at(false, true)).toBe('camera')
+    expect(at(false, true, true)).toBe('camera')
+  })
+
+  it('claims the event in both in-mode dispositions and in neither camera one', () => {
+    // The whole point of the three-way answer: `inject` and `inert` are the same answer for the
+    // captor, which is what makes the wheel mean exactly one thing everywhere inside the mode.
+    const claimed = (d: ReturnType<typeof wheelDisposition>) => d !== 'camera'
+    expect([at(true, true), at(true, false)].map(claimed)).toEqual([true, true])
+    expect([at(true, true, true), at(false, true)].map(claimed)).toEqual([false, false])
+  })
+})
+
+describe('shouldPreventDoubleClick — the OTHER k-zoom on the pointer', () => {
+  it('neutralizes the captor\'s 2.2x double-click zoom in-mode, with no modifier reprieve', () => {
+    expect(shouldPreventDoubleClick({ inMode: true, fromTouch: false })).toBe(true)
+  })
+
+  it('leaves double-tap alone: touch is out of scope for the mode', () => {
+    // Both captors are relayed through the SAME dispatcher event, so this is the only thing keeping
+    // a prevent from writing back onto the touch coords the touch captor is about to test.
+    expect(shouldPreventDoubleClick({ inMode: true, fromTouch: true })).toBe(false)
+  })
+
+  it('is off out of mode', () => {
+    expect(shouldPreventDoubleClick({ inMode: false, fromTouch: false })).toBe(false)
+    expect(shouldPreventDoubleClick({ inMode: false, fromTouch: true })).toBe(false)
   })
 })
 

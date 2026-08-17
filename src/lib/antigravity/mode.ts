@@ -162,6 +162,45 @@ export function wheelDirection(captorDelta: number): 1 | -1 {
 }
 
 /**
+ * WHAT A WHEEL EVENT IS, in mode. Three answers, and the whole point of naming them here is that the
+ * first two are the SAME answer for the captor: `camera` leaves the event alone (the captor zooms),
+ * `inject` and `inert` both claim it (`preventSigmaDefault`) and differ only in whether there is a
+ * host to push.
+ */
+export type WheelDisposition = 'camera' | 'inject' | 'inert'
+
+/**
+ * THE WHEEL IS ONE INSTRUMENT IN-MODE. k-zoom is OFF on the wheel path: in mode the wheel injects
+ * force or it does nothing at all, and "nothing at all" is a taught rule rather than a dead spot —
+ * a wheel over empty stage that silently zoomed the camera would be teaching the opposite one.
+ *
+ * So `hasTarget` decides what the event DOES, never whether the captor gets it back. The single
+ * exception is `cameraModifier` (ctrl/cmd + wheel): the platform's own zoom idiom, kept as the
+ * deliberate escape hatch, because a mode with no way to reframe the picture is a trap.
+ *
+ * Out of mode this is `camera` for every input — the pre-mode behaviour, unconditionally.
+ */
+export function wheelDisposition(input: {
+  inMode: boolean
+  cameraModifier: boolean
+  hasTarget: boolean
+}): WheelDisposition {
+  if (!input.inMode || input.cameraModifier) return 'camera'
+  return input.hasTarget ? 'inject' : 'inert'
+}
+
+/**
+ * DOUBLE-CLICK ZOOM, in mode: neutralized, with no modifier escape hatch (ctrl/cmd + double-click is
+ * not a zoom idiom anywhere, and the wheel already carries the one escape the mode owes the user).
+ *
+ * `fromTouch` is the double-TAP: the same dispatcher event serves both captors, and touch is out of
+ * scope for the mode by decree — pinch and double-tap keep their camera exactly as they had it.
+ */
+export function shouldPreventDoubleClick(input: { inMode: boolean; fromTouch: boolean }): boolean {
+  return input.inMode && !input.fromTouch
+}
+
+/**
  * THE WHEEL INBOX — the frame seam for wheel deltas, in the house's record-and-wake shape.
  *
  * A wheel handler runs inside dispatch, several times per gesture-frame, and everything downstream of
