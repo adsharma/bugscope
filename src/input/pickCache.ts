@@ -50,7 +50,7 @@ export interface PickCacheArgs {
   getFrame: () => ViewFrame | null
   /** The live graph the renderer is showing (its CSR order plus the hasNode guard). */
   getGraph: () => PickCacheGraph
-  /** Cache-searve epsilon in px (default 1 — PICK_EPSILON_PX). */
+  /** Cache-serve epsilon in px (default 1 — PICK_EPSILON_PX). */
   epsilon?: number
 }
 

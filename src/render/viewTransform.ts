@@ -97,7 +97,12 @@ export function translate(m: Float32Array, x: number, y: number): Float32Array {
   return m
 }
 
-/** :fp matrices.ts:32-59 — multiply(a, b) computes a = b · a (post-multiply b after a). */
+/** :fp matrices.ts:32-59 — multiply(a, b) writes the composition into `a` and returns it.
+ *  READ IT AS AN OPERATOR, not as an array product: because multiplyVec2 applies a matrix as a
+ *  ROW-vector product (v·A, matrices.ts:61-69), the result maps a point by applying **b first,
+ *  then a** — i.e. `multiply(a, b)` is `a ∘ b`. This is the convention matrixFromCamera's chain
+ *  depends on (coordinates.ts:52-63: the translate written LAST runs FIRST), and getting it
+ *  backwards is invisible at angle 0 for the LINEAR part — only the translation goes wrong. */
 export function multiply<T extends Float32Array | number[]>(a: T, b: Float32Array | number[]): T {
   const a00 = a[0], a01 = a[1], a02 = a[2]
   const a10 = a[3], a11 = a[4], a12 = a[5]
@@ -286,8 +291,14 @@ export function worldMatrixFromFrame(frame: ViewFrame): Float32Array {
   const { span, cx, cy } = normalizationOf(frame.bbox)
   // N as a column-major 3×3 (translate live in indices 6/7).
   const n = Float32Array.of(1 / span, 0, 0, 0, 1 / span, 0, 0.5 - cx / span, 0.5 - cy / span, 1)
-  // multiply(a, b) computes a = b·a; start a = N so the result is M_framed · N.
-  return multiply(n, m)
+  // ORDER, and why it is this way round: multiplyVec2 applies a matrix as a ROW-vector product
+  // (v·A, matrices.ts:61-69), so `multiply(a, b)` (matrices.ts:32-59) yields the operator a∘b —
+  // b is applied to the point FIRST. That is exactly how matrixFromCamera reads: its successive
+  // `multiply(matrix, X)` calls (coordinates.ts:52-63) APPEND X to the front of the chain, which
+  // is why the translate(-x,-y) written LAST is the transform applied FIRST. So N (world→framed)
+  // must be the SECOND argument to land before M_framed. `m` is freshly allocated, so mutating
+  // it in place is safe.
+  return multiply(m, n)
 }
 
 // ---------------------------------------------------------------------------------------------

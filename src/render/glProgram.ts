@@ -176,6 +176,8 @@ export abstract class GlProgram {
   private readonly uniformLocations: Record<string, unknown> = {}
   private readonly attributeLocations: Record<string, number> = {}
   private readonly extension: ExtensionLike | null
+  /** The constant (per-vertex) data never changes, so it is uploaded on the first render only. */
+  private constantUploaded = false
 
   constructor(gl: GlLike) {
     this.gl = gl
@@ -222,7 +224,10 @@ export abstract class GlProgram {
 
     for (const name of def.UNIFORMS) {
       const loc = gl.getUniformLocation!(program, name)
-      if (loc) this.uniformLocations[name] = loc
+      // EXPLICIT null/undefined check, not truthiness: a real context returns a WebGLUniformLocation
+      // OBJECT (always truthy) but the contract is "null when the uniform was optimised out", and a
+      // stub is free to return any non-null handle — including a falsy-but-valid one (0, '').
+      if (loc !== null && loc !== undefined) this.uniformLocations[name] = loc
     }
     for (const attr of def.ATTRIBUTES) {
       this.attributeLocations[attr.name] = gl.getAttribLocation!(program, attr.name)
@@ -233,7 +238,22 @@ export abstract class GlProgram {
 
     this.instanceBuffer = gl.createBuffer!()
     this.constantBuffer = gl.createBuffer!()
-    this.extension = !isWebGL2(gl) ? (gl.getExtension!('ANGLE_instanced_arrays') ?? null) : null
+    // WebGL1 REQUIRES ANGLE_instanced_arrays — every one of our programs is instanced, so without
+    // it `render()` can only draw nothing. The fork tolerates that (`if (ext)`, program.ts:271-275
+    // and :361-366), which on the Tauri/WKWebView fallback path produces a permanently BLACK canvas
+    // with no error anywhere: the worst possible failure mode. Fail loudly at construction instead.
+    if (isWebGL2(gl)) {
+      this.extension = null
+    } else {
+      const ext = gl.getExtension!('ANGLE_instanced_arrays') ?? null
+      if (!ext || typeof ext.drawArraysInstancedANGLE !== 'function') {
+        throw new Error(
+          'GlProgram: WebGL1 context without the ANGLE_instanced_arrays extension — instanced '
+          + 'rendering is impossible on this context and nothing would ever be drawn.',
+        )
+      }
+      this.extension = ext
+    }
   }
 
   /** The static definition (per-program). */
@@ -283,8 +303,9 @@ export abstract class GlProgram {
       this.gl.bindBuffer!(this.gl.ARRAY_BUFFER!, buffer)
       this.gl.vertexAttribPointer!(location, attr.size, attr.type, attr.normalized || false, strideBytes, offset)
       if (setDivisor) {
+        // `extension` is non-null on every non-WebGL2 context (the constructor throws otherwise).
         if (isWebGL2(this.gl)) this.gl.vertexAttribDivisor!(location, 1)
-        else this.extension?.vertexAttribDivisorANGLE!(location, 1)
+        else this.extension!.vertexAttribDivisorANGLE!(location, 1)
       }
     }
     return attr.size * sizeFactorOf(attr.type)
@@ -298,13 +319,20 @@ export abstract class GlProgram {
 
     gl.useProgram!(this.program)
 
-    // Constant attributes (static buffer, divisor 0).
+    // Constant attributes (static buffer, divisor 0). The attribute POINTERS must be re-bound each
+    // frame (they are context state, and the two buffers alternate), but the DATA is constant for
+    // the program's whole life — the fork re-uploads it on every bindProgram (program.ts:216-221),
+    // which is a pure waste of bus bandwidth per program per frame. Uploaded once here; STATIC_DRAW
+    // is exactly the usage hint that says so.
     gl.bindBuffer!(gl.ARRAY_BUFFER!, this.constantBuffer)
     let offset = 0
     for (const attr of this.constantSpecs) {
       offset += this.bindAttribute(attr, this.constantBuffer, this.constantItemsCount * 4, offset, false)
     }
-    gl.bufferData!(gl.ARRAY_BUFFER!, this.constantArray, gl.STATIC_DRAW!)
+    if (!this.constantUploaded) {
+      gl.bufferData!(gl.ARRAY_BUFFER!, this.constantArray, gl.STATIC_DRAW!)
+      this.constantUploaded = true
+    }
 
     // Instance attributes (dynamic buffer, divisor 1).
     gl.bindBuffer!(gl.ARRAY_BUFFER!, this.instanceBuffer)
@@ -321,7 +349,7 @@ export abstract class GlProgram {
     if (isWebGL2(gl)) {
       gl.drawArraysInstanced!(this.method, 0, this.vertices, this.count)
     } else {
-      this.extension?.drawArraysInstancedANGLE!(this.method, 0, this.vertices, this.count)
+      this.extension!.drawArraysInstancedANGLE!(this.method, 0, this.vertices, this.count)
     }
   }
 

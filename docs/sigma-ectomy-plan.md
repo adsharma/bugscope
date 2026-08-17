@@ -52,7 +52,7 @@ All constants live in `src/render/settings.ts` — the one future seam for feel 
 | Double-click zoom | 2.2×÷, 200ms `quadraticInOut`, about cursor; window `doubleClickTimeout` 300ms | `settings.ts:144-146`; `mouse.ts:117-134, 147-166` |
 | Pan | left-button only; `viewportToFramedGraph` delta via `setState`; preventDefault+stopPropagation on move while down | `mouse.ts:168-186, 256-298` |
 | Pan inertia | on release while `isMoving`: animate to `pos + 3×(pos−prev)`, 200ms `quadraticOut`; `isMoving` expires after `dragTimeout` 100ms | `mouse.ts:204-214, 263-270`; `settings.ts:138-141` |
-| Click-vs-drag | `draggedEvents` per down-move; click suppressed at tolerance **3**; reset deferred (raf one-shot in our port) | `mouse.ts:136-138, 179, 223-234` |
+| Click-vs-drag | `draggedEvents` per down-move; click suppressed at tolerance **3**; reset deferred — the captor keeps the fork's `setTimeout(0)` verbatim (`mouseCaptor.ts:312`), which is the *more* faithful choice and, unlike a raf one-shot, still fires while the render loop is parked (the input-path timer exemption). The APP-level drag `moved` flag is the one that uses the raf one-shot (`SigmaGraphView.tsx:1943-1953`). | `mouse.ts:136-138, 179, 223-234` |
 | mousemove vs mousemovebody | `mousemove` only when target is the container; `mousemovebody` always (document listener) | `mouse.ts:99, 243-253` |
 | `sigmaDefaultPrevented` ordering | hover emit BEFORE the flag check; camera pan AFTER | `mouse.ts:246-255` |
 | Touch | tap tolerance 10px; doubletap = 2.2×/200ms; 1-finger pan, 2-finger pinch (ratio+angle+position), 2→1 restart, inertia as mouse — verbatim | `touch.ts:95-319`; `settings.ts:147` |

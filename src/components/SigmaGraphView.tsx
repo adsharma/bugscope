@@ -378,26 +378,12 @@ interface CameraReading {
   animating: boolean
 }
 
-// The EFFECTIVE DRAWN SIZE of a displayed node — the one authority both the nodeReducer and the
-// CPU picking path resolve through, extracted so they can never disagree. Ownership order is the
-// reducer's: the transition's tween channel while a drill runs (departures shrink away, arrivals
-// grow in), then the band's p-scaled channel, then the plateau answer. `graphNode` is the caller's
-// already-resolved lookup (the union's during a transition, the plain graph's otherwise) — passed
-// in rather than re-derived because the reducer needs the same lookup for name and colour too.
-// A value <= TRANSITION_HIDE_BELOW is drawn hidden (and is unhittable — sigma's node program
-// zeroes a hidden node's slots, so it never reached the picking buffer either).
-function effectiveNodeSize(
-  id: string,
-  graphNode: GraphNode | undefined,
-  transition: ActiveTransition | null,
-  band: ActiveBand | null,
-  getNodeSize: (node: GraphNode) => number,
-): number {
-  const tweenSize = transition ? transition.sizeById.get(id) : undefined
-  return tweenSize
-    ?? band?.channels.sizeById.get(id)
-    ?? (graphNode ? getNodeSize(graphNode) : 1)
-}
+// The EFFECTIVE DRAWN SIZE of a displayed node lives in ONE place only: the style resolver
+// (src/render/styleResolver.ts effectiveNodeSize, reached here through `styleResolver.sizeOf`).
+// A second copy in this file was the plan's named drift hazard — a node picking at a size it is
+// not drawn at — so it is gone. Ownership order (transition tween, then band channel, then the
+// plateau answer) is documented at the authority; a value <= TRANSITION_HIDE_BELOW is drawn
+// hidden and therefore unhittable.
 
 // What the flex competition runs over: the CURRENTLY DISPLAYED node set in dense index order.
 interface FlexSurface {
@@ -1625,8 +1611,9 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     //     record-and-wake input in this file already lives under; stock had its own version
     //     (the picking buffer held the LAST RENDERED frame, quantized to ~2 CSS px by the
     //     downsized buffer, sigma.ts:169)
-    //   - sizes resolve through effectiveNodeSize — the reducer's own authority — so a mid-band
-    //     half-dissolved disc or a mid-drill half-grown newborn picks at the size it is drawn
+    //   - sizes resolve through styleResolver.sizeOf — the reducer's OWN authority, the same call
+    //     the nodeReducer's size half makes — so a mid-band half-dissolved disc or a mid-drill
+    //     half-grown newborn picks at exactly the size it is drawn
     //
     // CACHE-SERVE SEMANTICS: a query within PICK_EPSILON_PX of the cached position whose
     // generation is current-or-previous answers from the cache (O(1)); anything else computes
@@ -1635,10 +1622,7 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // once per frame while the pointer or the camera is moving, so the steady-state cost of a
     // wheel or hover burst is one scan per FRAME instead of one readback per EVENT.
     const pickSizeOf = (id: string): number => {
-      const latest = latestPropsRef.current
-      const transition = transitionRef.current
-      const graphNode = transition ? transition.nodesById.get(id) : latest.nodesById.get(id)
-      const size = effectiveNodeSize(id, graphNode, transition, bandRef.current, latest.getNodeSize)
+      const size = styleResolver.sizeOf(id)
       return size <= TRANSITION_HIDE_BELOW ? 0 : size
     }
 
@@ -1691,9 +1675,9 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // meant, and coordinates are measured against the same box.
     const mouseLayer = (renderer as unknown as { elements: Record<string, HTMLElement> }).elements.mouse
     const mouseCaptor = new MouseCaptor(mouseLayer, port)
-    // Touch binds to the root container (as the fork did — touch.ts constructor takes the same
-    // container sigma hands both captors) so touchstart/touchcancel land on the widest surface.
-    const touchCaptor = new TouchCaptor(renderer.getContainer(), port)
+    // Touch binds to the SAME "mouse" overlay element (sigma.ts:238,240 hands `elements.mouse` to
+    // both captors) — exact parity, and one box for both captors' coordinate math.
+    const touchCaptor = new TouchCaptor(mouseLayer, port)
     const dispatcher = new InteractionDispatcher(mouseCaptor, pickCache, () => {
       highlightsDirtyRef.current = true
       wakeLoopRef.current()
@@ -1718,6 +1702,19 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
     // BEFORE the flag check on :255, and the handler never consults it), so these fire on every
     // mousemove of every drag as well as on plain hover. One frame of latency on a hover highlight
     // is not perceptible; any synchronous work per mousemove is.
+    // THE HOVERED-NODE BRIDGE — INTERIM, DIES AT E5 (the owned-renderer cutover) along with every
+    // other `renderer as unknown as` reach into sigma's internals.
+    // Why it exists: sigma's node highlight is read off its PRIVATE `hoveredNode` field
+    // (renderHighlightedNodes, sigma.ts:1193), and the only writer was its own handleMove
+    // (sigma.ts:426) — which E3s1 removed when it killed sigma's captors. Without this bridge
+    // renderHighlightsOnly() clears the hovers canvas and draws nothing: no amber ring, no hover
+    // label. (Edge-label hover is unaffected — it rides hoveredEdgeRef, not sigma's field.)
+    // The dirty flag + loop wake already fire from the dispatcher's onHighlightDirty callback
+    // above, so these two listeners only have to keep the field in sync. Cast kept local.
+    const hoverField = renderer as unknown as { hoveredNode: string | null }
+    dispatcher.on('enterNode', ({ node }) => { hoverField.hoveredNode = node })
+    dispatcher.on('leaveNode', () => { hoverField.hoveredNode = null })
+
     dispatcher.on('enterEdge', ({ edge }) => {
       hoveredEdgeRef.current = edge
       wakeLoopRef.current()

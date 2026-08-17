@@ -112,6 +112,29 @@ describe('GlProgram GROW-ONLY realloc + recording-stub draw', () => {
     for (const c of divisors) expect(c.args[1]).toBe(1)
   })
 
+  it('THROWS at construction on WebGL1 without ANGLE_instanced_arrays (no silent black canvas)', () => {
+    // Every program here is instanced, so a WebGL1 context lacking the extension can only ever
+    // draw nothing. The fork's `if (ext)` guards (program.ts:271-275, :361-366) turn that into a
+    // black canvas with no error — on the Tauri/WKWebView fallback path that is undebuggable.
+    const rec = createRecordingGl({ webgl2: false, angleInstancedArrays: false })
+    expect(() => new NodeDiscsProgram(rec.gl)).toThrow(/ANGLE_instanced_arrays/)
+    expect(() => new EdgeBodyProgram(rec.gl)).toThrow(/ANGLE_instanced_arrays/)
+    expect(() => new ArrowHeadProgram(rec.gl)).toThrow(/ANGLE_instanced_arrays/)
+  })
+
+  it('uploads the CONSTANT buffer once, not on every render (the instance buffer every frame)', () => {
+    const rec = createRecordingGl()
+    const discs = new NodeDiscsProgram(rec.gl)
+    discs.ensure(1)
+    discs.count = 1
+    discs.render(params)
+    discs.render(params)
+    discs.render(params)
+    const uploads = rec.callsNamed('bufferData')
+    expect(uploads.filter(c => c.args[2] === 0x88e4).length).toBe(1) // STATIC_DRAW: once
+    expect(uploads.filter(c => c.args[2] === 0x88e8).length).toBe(3) // DYNAMIC_DRAW: every frame
+  })
+
   it('throws when compilation/linking fails (like loadShader/loadProgram)', () => {
     const { gl } = createRecordingGl()
     ;(gl.getShaderParameter as () => unknown) = () => false

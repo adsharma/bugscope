@@ -4,6 +4,8 @@
 //   * webgl2 (default): `drawArraysInstanced` present -> the divisor/draw WebGL2 path.
 //   * webgl1: `drawArraysInstanced` absent -> `getExtension('ANGLE_instanced_arrays')` returns a
 //     recording extension.
+//   * webgl1 + `angleInstancedArrays: false`: the extension is unavailable, which a GlProgram must
+//     treat as fatal at construction (silently drawing nothing is the worst failure mode there is).
 //
 // GLenum VALUES are the real WebGL constants (FLOAT 0x1406, UNSIGNED_BYTE 0x1401, TRIANGLES
 // 0x0004, ARRAY_BUFFER 0x8892, STATIC_DRAW 0x88E4, DYNAMIC_DRAW 0x88E8, COMPILE_STATUS 0x8B81,
@@ -15,8 +17,11 @@ export interface RecordingCall {
   args: unknown[]
 }
 
-export function createRecordingGl(opts: { webgl2?: boolean } = {}) {
+export function createRecordingGl(opts: { webgl2?: boolean; angleInstancedArrays?: boolean } = {}) {
   const webgl2 = opts.webgl2 !== false
+  // The third profile: WebGL1 with NO ANGLE_instanced_arrays — the Tauri/WKWebView worst case a
+  // GlProgram must refuse to construct on rather than silently draw nothing.
+  const angle = opts.angleInstancedArrays !== false
   const calls: RecordingCall[] = []
   let attribCounter = 0
   const record = (name: string) => (...args: unknown[]) => {
@@ -85,7 +90,7 @@ export function createRecordingGl(opts: { webgl2?: boolean } = {}) {
     uniform1f: record('uniform1f'),
     uniformMatrix3fv: record('uniformMatrix3fv'),
 
-    getExtension: webgl2 ? () => null : () => extension,
+    getExtension: webgl2 || !angle ? () => null : () => extension,
   }
 
   return {

@@ -139,7 +139,7 @@ export class InteractionDispatcher extends TypedEmitter<DispatcherEvents> {
     }
   }
 
-  // --- handlers (aria-live) ----------------------------------------------------------------
+  // --- handlers -------------------------------------------------------------------------------
 
   // Hover machine — port of sigma.ts handleMove (:419-447). The node>edge>stage precedence and
   // the leave-then-enter-on-direct-node-hop semantics are the fork's, unchanged.

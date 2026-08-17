@@ -99,6 +99,11 @@ export interface StyleResolver {
   resolve(input: StyleResolverInput): ResolvedNodeDisplay
   /** Resolve into `out` and return it (the pipeline's zero-alloc contract). */
   resolveInto(input: StyleResolverInput, out: ResolvedNodeDisplay): ResolvedNodeDisplay
+  /** JUST the effective drawn size for a node id — the SIZE half of `resolve`, without the
+   *  label/colour work or the object churn. The CPU picking path (SigmaGraphView's pickSizeOf)
+   *  consumes this so there is exactly ONE size authority: the plan (Part 3) names a second
+   *  copy of this rule the drift hazard that makes a node pick at a size it is not drawn at. */
+  sizeOf(id: string): number
 }
 
 /** The resolver factory. `deps` members are read LIVE at every resolve (the caller's refs back
@@ -138,6 +143,9 @@ export function createStyleResolver(deps: StyleResolverDeps): StyleResolver {
     },
     resolveInto(input, out) {
       return resolve(input, out)
+    },
+    sizeOf(id) {
+      return effectiveNodeSize(id, deps.lookupNode(id), deps.sizeOf, deps.getNodeSize)
     },
   }
 }

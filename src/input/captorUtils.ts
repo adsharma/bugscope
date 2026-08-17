@@ -11,6 +11,8 @@
 // The only NOTICED type change: the fork's `dom: HTMLElement` parameters become `ContainerLike`
 // (a DOM element satisfies it structurally); everything else is line-for-line.
 
+import { WHEEL_DELTA_DETAIL_FACTOR, WHEEL_DELTA_Y_FACTOR } from '../render/settings.ts'
+
 // ---------------------------------------------------------------------------------------------
 // Shared coordinate & event-payload types (replacing the fork's types.ts slice the captors use)
 // ---------------------------------------------------------------------------------------------
@@ -209,10 +211,13 @@ export function getTouchCoords(e: TouchEvent, previousTouches: Touch[], dom: Con
  * Extract the wheel delta from a mouse event or touch object.
  * :fp captor.ts:124-131 — the exact extraction the Part 2 parity table pins:
  *   deltaY * -3/360, else detail / -9
+ * The two factors come from the settings seam (WHEEL_DELTA_Y_FACTOR / WHEEL_DELTA_DETAIL_FACTOR,
+ * settings.ts:128-133) rather than being written inline: settings.ts is where a feel change is
+ * made, and a constant nothing reads is not a seam.
  */
 export function getWheelDelta(e: WheelEvent): number {
   // TODO: check those ratios again to ensure a clean Chrome/Firefox compat
-  if (typeof e.deltaY !== 'undefined') return (e.deltaY * -3) / 360
-  if (typeof e.detail !== 'undefined') return e.detail / -9
+  if (typeof e.deltaY !== 'undefined') return e.deltaY * WHEEL_DELTA_Y_FACTOR
+  if (typeof e.detail !== 'undefined') return e.detail * WHEEL_DELTA_DETAIL_FACTOR
   throw new Error('Captor: could not extract delta from event.')
 }

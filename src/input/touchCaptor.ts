@@ -8,7 +8,11 @@
 //                                            with the { cameraState } override (touch.ts:268-270)
 //   - renderer.getSetting('stagePadding')-> the pinch's smallestDimension (touch.ts:242)
 //   - this.getDimensions() (captor-local) -> reads container.offsetWidth/offsetHeight; here the
-//                                            port's getDimensions() is authoritative instead
+//                                            port's getDimensions() is authoritative instead.
+//     ACCEPTED DIVERGENCE: the fork reads the element LIVE (touch.ts:88-93) while the port serves
+//     the renderer's CACHED dimensions (refreshed on resize). The two differ only in the window
+//     between a container resize and the renderer's resize handler — a frame at most, mid-pinch —
+//     and one consistent frame across the whole gesture is the property this port exists for.
 //
 // The 2-finger pinch derives its position via the override form (a frozen start-camera frame), so
 // the port's viewportToFramedGraph must accept the optional second argument — see CaptorPort in

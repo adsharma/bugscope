@@ -211,7 +211,11 @@ export class MouseCaptor extends TypedEmitter<MouseCaptorEvents> {
       return this.handleDoubleClick(e)
     }
 
-    this.doubleClickTimeout = setTimeout(() => {
+    // BUG-FOR-BUG with mouse.ts:131: the fork does NOT store this timeout id, which makes the
+    // clearTimeout at mouse.ts:124 dead code (doubleClickTimeout is never anything but null).
+    // Assigning it here would start actually cancelling the reset and change triple-click
+    // sequences — so the bare setTimeout stays. Do not "fix" this.
+    setTimeout(() => {
       this.clicks = 0
       this.doubleClickTimeout = null
     }, this.settings.doubleClickTimeout)
