@@ -185,6 +185,20 @@ export class GraphStore<
     }
   }
 
+  /**
+   * Visits edges in CSR array order with their SOURCE and TARGET NODE ORDER INDICES (invariant
+   * #2 — the CSR position is the paint order). The indices index the same order
+   * `forEachNode`/`nodes()` visit, which is what lets the display pipeline index its per-node
+   * cache while filling the edge programs in draw order.
+   */
+  forEachCsrEdge(
+    callback: (position: number, sourceIndex: number, targetIndex: number, key: string, attributes: E) => void,
+  ): void {
+    for (let i = 0; i < this.edgeOrder.length; i++) {
+      callback(i, this.edgeSources[i], this.edgeTargets[i], this.edgeOrder[i], this.edgeAttributes[i])
+    }
+  }
+
   filterNodes(callback: (node: string, attributes: N) => boolean): string[] {
     const result: string[] = []
     for (let i = 0; i < this.nodeOrder.length; i++) {

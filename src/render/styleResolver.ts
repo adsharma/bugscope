@@ -1,0 +1,143 @@
+// THE ONE STYLING AUTHORITY (docs/sigma-ectomy-plan.md Part 3 + 4, E4 session 1).
+//
+// `createStyleResolver(deps)` extracts the CURRENT `nodeReducer` body (SigmaGraphView.tsx
+// :1494-1546) into a closure factory, so the SAME resolver drives (a) the live sigma nodeReducer
+// through E4 (re-pointed, behavior-identical — asserted by styleResolver.test.ts) and (b) the new
+// display pipeline from E5. There is exactly one place that turns raw node attributes plus the
+// live transition/band/focus channels into display attributes.
+//
+// WHAT THE RESOLVER RETURNS (the plan's list): x, y, size, color, label, hoverLabel, hidden,
+// forceLabel, nodeType, isNewlyExpanded. The original reducer folded in `effectiveNodeSize` (the
+// shared size authority — ALSO the CPU-picking path's), `nodeDisplayColor`, and `isExpanderNode`;
+// all three live here now so nothing can disagree.
+//
+// MODULE RULE: this module imports only pure node-testable modules (lib/drillTransition's
+// TRANSITION_HIDE_BELOW, graph/clusters' isExpanderNode) — deliberately NOT the React-bound
+// ActiveTransition/ActiveBand types. The transition/band channels arrive instead as the resolved
+// `colorOf`/`sizeOf` lookups, so the resolver never touches React nor the browser sigma root.
+//
+// The `resolve` object churn is intentional HERE (the sigma nodeReducer hands sigma a fresh object
+// each refresh — that is the parity contract); the display pipeline uses `resolveInto` to write
+// into a reusable record and stay zero-alloc per frame.
+
+import { isExpanderNode } from '../graph/clusters.ts'
+import { TRANSITION_HIDE_BELOW } from '../lib/drillTransition.ts'
+import type { GraphNode } from '../types/graph.ts'
+import { NODE_DEFAULT_COLOR } from './settings.ts'
+
+/** Expanders are the one node kind whose colour is not the palette's to decide; '#999' is what a
+ *  node the current lookup cannot resolve falls back to (moved verbatim from SigmaGraphView). */
+const EXPANDER_NODE_COLOR = '#f59e0b'
+/** The unknown-node fallback — identical to the fork's defaultNodeColor (settings.ts:118) and to
+ *  the app pin NODE_DEFAULT_COLOR. */
+const UNKNOWN_NODE_COLOR = NODE_DEFAULT_COLOR
+
+/** The colour a node is drawn in when nothing is fading it — nodeDisplayColor, moved verbatim
+ *  from SigmaGraphView.tsx:175-177. */
+function nodeDisplayColor(node: GraphNode, getNodeColor: (node: GraphNode) => string): string {
+  return isExpanderNode(node) ? EXPANDER_NODE_COLOR : getNodeColor(node)
+}
+
+/** The EFFECTIVE DRAWN SIZE — the one authority both the resolver and the CPU picking path resolve
+ *  through, moved verbatim from SigmaGraphView.tsx effectiveNodeSize (:409-418). `sizeOf` already
+ *  folds the transition-then-band channel order; `graphNode` is the caller's already-resolved
+ *  lookup. A value <= TRANSITION_HIDE_BELOW is drawn hidden. */
+export function effectiveNodeSize(
+  id: string,
+  graphNode: GraphNode | undefined,
+  sizeOf: (id: string) => number | undefined,
+  getNodeSize: (node: GraphNode) => number,
+): number {
+  return sizeOf(id) ?? (graphNode ? getNodeSize(graphNode) : 1)
+}
+
+/** The live channels the resolver consults. All are functions/values supplied by the caller
+ *  (SigmaGraphView, or the display pipeline in E5) so the resolver stays free of React state. */
+export interface StyleResolverDeps {
+  /** Resolve a node id to its GraphNode (the UNION graph's during a transition, the plain
+   *  graph's otherwise). */
+  lookupNode: (id: string) => GraphNode | undefined
+  getNodeDisplayName: (node: GraphNode) => string
+  getNodeSize: (node: GraphNode) => number
+  getNodeColor: (node: GraphNode) => string
+  /** Live colour channel override: transition colour else band colour, keyed by node id. */
+  colorOf: (id: string) => string | undefined
+  /** Live size channel override: transition size else band size, keyed by node id. */
+  sizeOf: (id: string) => number | undefined
+  /** A node whose label is FORCED on (the flex competition's choice, or an always-label). */
+  hasForcedLabel: (id: string) => boolean
+  /** Whether the node is one of the just-expanded ids (live). */
+  isNewlyExpanded: (id: string) => boolean
+  /** The focused node id, or null (live). */
+  getFocusedNodeId: () => string | null
+}
+
+/** The resolved display attributes — the reducer's return shape. */
+export interface ResolvedNodeDisplay {
+  x: number
+  y: number
+  size: number
+  color: string
+  label: string
+  hoverLabel: string
+  hidden: boolean
+  forceLabel: boolean
+  nodeType: string
+  isNewlyExpanded: boolean
+}
+
+/** The geometry/type the resolver needs from raw node data. */
+export interface StyleResolverInput {
+  id: string
+  x: number
+  y: number
+  nodeType: string
+}
+
+export interface StyleResolver {
+  /** Resolve to a FRESH object (sigma's nodeReducer contract — allocates). */
+  resolve(input: StyleResolverInput): ResolvedNodeDisplay
+  /** Resolve into `out` and return it (the pipeline's zero-alloc contract). */
+  resolveInto(input: StyleResolverInput, out: ResolvedNodeDisplay): ResolvedNodeDisplay
+}
+
+/** The resolver factory. `deps` members are read LIVE at every resolve (the caller's refs back
+ *  the lookups), so ONE resolver instance tracks every transition/band/focus change. */
+export function createStyleResolver(deps: StyleResolverDeps): StyleResolver {
+  // The shared per-node resolution — the nodeReducer body (SigmaGraphView.tsx:1516-1545).
+  const resolve = (input: StyleResolverInput, out: ResolvedNodeDisplay): ResolvedNodeDisplay => {
+    const { id, x, y, nodeType } = input
+    const graphNode = deps.lookupNode(id)
+    const displayName = graphNode ? deps.getNodeDisplayName(graphNode) : ''
+    // SIZE: the shared resolution (effectiveNodeSize — also the picking path's authority).
+    const size = effectiveNodeSize(id, graphNode, deps.sizeOf, deps.getNodeSize)
+    const hidden = size <= TRANSITION_HIDE_BELOW
+    const labelled = Boolean(graphNode) && !hidden && (
+      (graphNode !== undefined && isExpanderNode(graphNode))
+      || deps.isNewlyExpanded(id)
+      || deps.getFocusedNodeId() === id
+      || deps.hasForcedLabel(id)
+    )
+    out.x = x
+    out.y = y
+    out.nodeType = nodeType
+    out.size = size
+    out.color = deps.colorOf(id)
+      ?? (graphNode ? nodeDisplayColor(graphNode, deps.getNodeColor) : UNKNOWN_NODE_COLOR)
+    out.label = labelled ? displayName : ''
+    out.hoverLabel = displayName
+    out.isNewlyExpanded = deps.isNewlyExpanded(id)
+    out.hidden = hidden
+    out.forceLabel = labelled
+    return out
+  }
+
+  return {
+    resolve(input) {
+      return resolve(input, {} as ResolvedNodeDisplay)
+    },
+    resolveInto(input, out) {
+      return resolve(input, out)
+    },
+  }
+}

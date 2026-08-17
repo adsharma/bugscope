@@ -32,6 +32,38 @@ export const ANTI_ALIASING_FEATHER = 1
 export const ZOOM_TO_SIZE_RATIO: (ratio: number) => number = Math.sqrt
 
 // ---------------------------------------------------------------------------------------------
+// Edge/arrow geometry (Part 3 edge program pins)
+// ---------------------------------------------------------------------------------------------
+
+/** The edge program's clamped length-to-thickness ratio (arrow head length relative to edge
+ *  thickness). Fork: edge-arrow-head/index.ts:34 `lengthToThicknessRatio: 2.5`. */
+export const EDGE_ARROW_LENGTH_TO_THICKNESS_RATIO = 2.5
+
+/** The arrow head's wideness-to-thickness ratio (head half-width relative to edge thickness).
+ *  Fork: edge-arrow-head/index.ts:35 `widenessToThicknessRatio: 2`. */
+export const EDGE_ARROW_WIDENESS_TO_THICKNESS_RATIO = 2
+
+/** Which end of an edge carries the arrow head. Fork: edge-arrow-head/index.ts:33
+ *  `extremity: "target"` (DEFAULT_EDGE_ARROW_HEAD_PROGRAM_OPTIONS). */
+export const EDGE_ARROW_EXTREMITY = 'target' as const
+
+/** The fallback edge thickness when an edge attribute carries no `size`. Fork:
+ *  sigma.ts:97 applyEdgeDefaults `if (!data.size) data.size = 0.5`. */
+export const EDGE_DEFAULT_SIZE = 0.5
+
+/** The fallback edge colour when an edge attribute carries no `color`. Fork: settings.ts:120
+ *  `defaultEdgeColor: "#ccc"`. */
+export const EDGE_DEFAULT_COLOR = '#ccc'
+
+/** The fallback node size when an attribute carries no `size`. Fork: sigma.ts:75 applyNodeDefaults
+ *  `if (!data.size) data.size = 2`. */
+export const NODE_DEFAULT_SIZE = 2
+
+/** The fallback node colour (also the resolver's unknown-node fallback). Fork: settings.ts:118
+ *  `defaultNodeColor: "#999"`. */
+export const NODE_DEFAULT_COLOR = '#999'
+
+// ---------------------------------------------------------------------------------------------
 // Camera clamps (Part 2 table row "Camera clamps")
 // ---------------------------------------------------------------------------------------------
 
@@ -41,6 +73,12 @@ export const MIN_CAMERA_RATIO = 0.03
 
 /** The maximum camera ratio (max zoom-out). App pin (was inline: maxCameraRatio). */
 export const MAX_CAMERA_RATIO = 12
+
+/** The default min camera ratio for an owned `Camera` (the app pins 0.03). */
+export const CAMERA_DEFAULT_MIN_RATIO = MIN_CAMERA_RATIO
+
+/** The default max camera ratio for an owned `Camera` (the app pins 12). */
+export const CAMERA_DEFAULT_MAX_RATIO = MAX_CAMERA_RATIO
 
 // ---------------------------------------------------------------------------------------------
 // Label fonts and sizes (Part 3 pins)

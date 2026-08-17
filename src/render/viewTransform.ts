@@ -255,6 +255,42 @@ export function viewportToFramedGraph(coordinates: Point, frame: ViewFrame, matr
 }
 
 // ---------------------------------------------------------------------------------------------
+// World-space matrix — the display pipeline's u_matrix
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * THE pipeline matrix: world coordinates -> clip, with the bbox NORMALISATION folded in.
+ *
+ * The fork hands the GL programs a FRAMED-space matrix (`matrixFromCamera`) and normalises every
+ * node/edge position into the [0,1]² frame in `process()` (sigma.ts:749-757) before writing the
+ * instance buffers — which is exactly why a bbox change forces a full buffer refill. The plan
+ * (docs/sigma-ectomy-plan.md Part 3 displayPipeline) folds that normalisation INTO the matrix so
+ * the buffers hold RAW WORLD positions and never need a refill on a bbox ease.
+ *
+ * The composition is `M_world = M_framed · N` where N maps world -> framed:
+ *
+ *   N = [ 1/span  0      (0.5 - cx/span) ]
+ *       [  0     1/span  (0.5 - cy/span) ]
+ *       [  0       0            1        ]
+ *
+ * PIXEL PARITY (derived in session notes; the tests in displayPipeline.test.ts pin the numbers):
+ * for an ANGLE-0 camera the normalisation is a uniform 1/span scale, and `matrixFromCamera`'s
+ * `smallestDimension·correctionRatio` is span-independent. So the world-space pair (u_matrix =
+ * M_world, u_correctionRatio = getMatrixImpact(M_world)) renders pixel-IDENTICAL to the fork's
+ * framed pair (M_framed, getMatrixImpact(M_framed)) while writing every a_size/a_radius verbatim
+ * (no span factor anywhere in the buffers). A bbox ease changes the matrix and correctionRatio
+ * (cheap uniform updates) — never the buffers.
+ */
+export function worldMatrixFromFrame(frame: ViewFrame): Float32Array {
+  const m = matrixFromCamera(frame.camera, frame.dimensions, graphDimensionsOf(frame.bbox), frame.padding)
+  const { span, cx, cy } = normalizationOf(frame.bbox)
+  // N as a column-major 3×3 (translate live in indices 6/7).
+  const n = Float32Array.of(1 / span, 0, 0, 0, 1 / span, 0, 0.5 - cx / span, 0.5 - cy / span, 1)
+  // multiply(a, b) computes a = b·a; start a = N so the result is M_framed · N.
+  return multiply(n, m)
+}
+
+// ---------------------------------------------------------------------------------------------
 // Graph ↔ viewport — port of sigma.ts graphToViewport / viewportToGraph, composing
 // normalisation + framed conversions.
 // ---------------------------------------------------------------------------------------------

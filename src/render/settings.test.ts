@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest'
 import {
   ANTI_ALIASING_FEATHER,
+  CAMERA_DEFAULT_MAX_RATIO,
+  CAMERA_DEFAULT_MIN_RATIO,
   CAMERA_ANIMATE_DURATION_MS,
   CAMERA_ANIMATE_EASING,
   DOUBLE_CLICK_TIMEOUT_MS,
@@ -9,6 +11,11 @@ import {
   DOUBLE_CLICK_ZOOM_EASING,
   DRAGGED_EVENTS_TOLERANCE,
   DRAG_TIMEOUT_MS,
+  EDGE_ARROW_EXTREMITY,
+  EDGE_ARROW_LENGTH_TO_THICKNESS_RATIO,
+  EDGE_ARROW_WIDENESS_TO_THICKNESS_RATIO,
+  EDGE_DEFAULT_COLOR,
+  EDGE_DEFAULT_SIZE,
   EDGE_LABEL_FONT,
   EDGE_LABEL_SIZE,
   EDGE_LABEL_WEIGHT,
@@ -23,6 +30,8 @@ import {
   MAX_CAMERA_RATIO,
   MIN_CAMERA_RATIO,
   MIN_EDGE_THICKNESS,
+  NODE_DEFAULT_COLOR,
+  NODE_DEFAULT_SIZE,
   SIGMA_SETTINGS,
   STAGE_PADDING,
   TAP_MOVE_TOLERANCE,
@@ -53,6 +62,19 @@ describe('the Part 3 pins', () => {
   it('pins the camera clamps to 0.03 / 12', () => {
     expect(MIN_CAMERA_RATIO).toBe(0.03)
     expect(MAX_CAMERA_RATIO).toBe(12)
+    // the owned Camera defaults its min/max to those same pins
+    expect(CAMERA_DEFAULT_MIN_RATIO).toBe(MIN_CAMERA_RATIO)
+    expect(CAMERA_DEFAULT_MAX_RATIO).toBe(MAX_CAMERA_RATIO)
+  })
+
+  it('pins the edge/arrow geometry (E4 edge programs, edge-arrow-head/index.ts + sigma.ts)', () => {
+    expect(EDGE_ARROW_LENGTH_TO_THICKNESS_RATIO).toBe(2.5)  // edge-arrow-head/index.ts:34
+    expect(EDGE_ARROW_WIDENESS_TO_THICKNESS_RATIO).toBe(2)  // edge-arrow-head/index.ts:35
+    expect(EDGE_ARROW_EXTREMITY).toBe('target')             // edge-arrow-head/index.ts:33
+    expect(EDGE_DEFAULT_SIZE).toBe(0.5)                     // sigma.ts:97 applyEdgeDefaults
+    expect(EDGE_DEFAULT_COLOR).toBe('#ccc')                 // settings.ts:120 defaultEdgeColor
+    expect(NODE_DEFAULT_SIZE).toBe(2)                       // sigma.ts:75 applyNodeDefaults
+    expect(NODE_DEFAULT_COLOR).toBe('#999')                 // settings.ts:118 defaultNodeColor
   })
 
   it('pins the label fonts and sizes (fork defaults plus the app\'s edge-label overrides)', () => {

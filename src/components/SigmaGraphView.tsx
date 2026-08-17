@@ -68,6 +68,7 @@ import { KeyedTweenLayer } from '../lib/sage/field/lod/keyedTween.ts'
 import type { TweenTarget } from '../lib/sage/field/lod/keyedTween.ts'
 import type { ForceParams } from '../lib/sage/force/core/types.ts'
 import { viewportAffine } from '../render/viewTransform.ts'
+import { createStyleResolver } from '../render/styleResolver.ts'
 import { FIT_DURATION_MS, SIGMA_SETTINGS, STAGE_PADDING } from '../render/settings.ts'
 import { MouseCaptor } from '../input/mouseCaptor.ts'
 import type { CaptorPort } from '../input/mouseCaptor.ts'
@@ -85,28 +86,7 @@ interface SigmaNodeAttributes extends Record<string, unknown> {
   nodeType: string
 }
 
-// What the nodeReducer hands back to sigma on every refresh.
-interface SigmaNodeDisplayAttributes extends SigmaNodeAttributes {
-  size: number
-  color: string
-  label: string
-  hoverLabel: string
-  isNewlyExpanded: boolean
-  // A node too small to be worth drawing. NOT the same as size 0: sigma's applyNodeDefaults
-  // rewrites a falsy size to 2 (sigma.ts:75), so "size 0" reaches the GPU as a 2px dot — which is
-  // exactly what every dead ghost used to leave behind for the rest of a transition. The node
-  // program skips a hidden item outright, and the edge program skips any edge with a hidden
-  // endpoint, which is what takes a dead ghost's edges with it.
-  hidden: boolean
-  // Sigma runs its OWN label competition on top of ours: process() buckets every node into a
-  // labelGrid and renderLabels() draws only what `getLabelsToDisplay(cameraRatio, labelDensity)`
-  // returns, plus whatever carries forceLabel (sigma.ts:1013-1014). Leaving that on would mean two
-  // budgets fighting — flex would pick five labels and sigma's grid would silently drop two of
-  // them, and which two would change with the camera. Marking exactly the labels flex admitted as
-  // forced bypasses the grid, so the budget on screen is the budget flex computed.
-  forceLabel: boolean
-}
-
+// The dynamic half of Sigma's edge attributes (mutated in place by transition/band frames).
 interface SigmaEdgeAttributes extends Record<string, unknown> {
   size: number
   color: string
@@ -166,9 +146,9 @@ const SIGMA_HOVER_TEXT_COLOR = '#111827'
 const SIGMA_HOVER_BACKGROUND_COLOR = 'rgba(255, 255, 255, 0.98)'
 const SIGMA_EDGE_LABEL_TEXT_COLOR = '#111827'
 // Expanders are the one node kind whose colour is not the palette's to decide, and '#999' is what a
-// node the current lookup cannot resolve falls back to.
+// node the current lookup cannot resolve falls back to. (Moved into src/render/styleResolver.ts
+// with the resolver; UNKNOWN_NODE_COLOR is the styleResolver's own pin.)
 const EXPANDER_NODE_COLOR = '#f59e0b'
-const UNKNOWN_NODE_COLOR = '#999'
 
 // The colour a node is drawn in when nothing is fading it. Shared by the reducer and by the
 // transition's colour channel, which needs the same answer for a node in the OUTGOING picture.
@@ -1500,6 +1480,27 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       console.debug('[SigmaGraphView] new Sigma()', { constructions: sigmaConstructionCount })
     }
 
+    // E4 session 1: the ONE styling authority, built once per mount. Its deps read the live refs
+    // (transition/band/focus channels) at every resolve, so the nodeReducer below and the future
+    // display pipeline agree exactly.
+    const styleResolver = createStyleResolver({
+      lookupNode: (id) => {
+        const transition = transitionRef.current
+        return transition ? transition.nodesById.get(id) : latestPropsRef.current.nodesById.get(id)
+      },
+      getNodeDisplayName: (node) => latestPropsRef.current.getNodeDisplayName(node),
+      getNodeSize: (node) => latestPropsRef.current.getNodeSize(node),
+      getNodeColor: (node) => latestPropsRef.current.getNodeColor(node),
+      // COLOUR ownership order (transition first, then band, then the plateau lookup): a newborn
+      // arrives in its parent's colour, a ghost leaves in its successor's; each band child fades
+      // parent -> own as p rises. Only nodes whose colour is actually in flight are in either map.
+      colorOf: (id) => transitionRef.current?.colorById.get(id) ?? bandRef.current?.channels.colorById.get(id),
+      sizeOf: (id) => transitionRef.current?.sizeById.get(id) ?? bandRef.current?.channels.sizeById.get(id),
+      hasForcedLabel: (id) => labelIdsRef.current.has(id),
+      isNewlyExpanded: (id) => latestPropsRef.current.newlyExpandedNodeIds.has(id),
+      getFocusedNodeId: () => latestPropsRef.current.focusedNodeId ?? null,
+    })
+
     const renderer = new Sigma(latestPropsRef.current.graph, container, {
       // E1: every static setting feeds from src/render/settings.ts (SIGMA_SETTINGS — the
       // feel-change seam). Only the two label colours and the three React-closing callbacks
@@ -1507,45 +1508,13 @@ export function SigmaGraphView({ graphData, labelBudget, focusedNodeId, newlyExp
       ...SIGMA_SETTINGS,
       labelColor: { color: SIGMA_LABEL_TEXT_COLOR },
       edgeLabelColor: { color: SIGMA_EDGE_LABEL_TEXT_COLOR },
-      nodeReducer: (node, data) => {
-        const latest = latestPropsRef.current
-        const transition = transitionRef.current
-        const band = bandRef.current
-        // During a transition the union graph is on the renderer, so the lookup has to be the
-        // union's (it is a superset of the incoming graph's).
-        const graphNode = transition ? transition.nodesById.get(node) : latest.nodesById.get(node)
-        const displayName = graphNode ? latest.getNodeDisplayName(graphNode) : ''
-        // SIZE: the shared resolution (effectiveNodeSize above — also the CPU picking path's
-        // authority). The hidden threshold is what takes a stratum at presence ~0 off the
-        // GPU entirely — sigma would otherwise draw size 0 as a 2px dot.
-        const size = effectiveNodeSize(node, graphNode, transition, band, latest.getNodeSize)
-        const hidden = size <= TRANSITION_HIDE_BELOW
-        const labelled = Boolean(graphNode) && !hidden && (
-          (graphNode !== undefined && isExpanderNode(graphNode))
-          || latest.newlyExpandedNodeIds.has(node)
-          || latest.focusedNodeId === node
-          || labelIdsRef.current.has(node)
-        )
-        const display: SigmaNodeDisplayAttributes = {
-          x: data.x,
-          y: data.y,
-          nodeType: data.nodeType,
-          size,
-          // COLOUR takes the same ownership order. Transition: a newborn arrives in its parent's
-          // colour, a ghost leaves in its successor's. Band: each child fades parent -> own as p
-          // rises. Only nodes whose colour is actually in flight are in either map; everything
-          // else takes the ordinary lookup.
-          color: transition?.colorById.get(node)
-            ?? band?.channels.colorById.get(node)
-            ?? (graphNode ? nodeDisplayColor(graphNode, latest.getNodeColor) : UNKNOWN_NODE_COLOR),
-          label: labelled ? displayName : '',
-          hoverLabel: displayName,
-          isNewlyExpanded: latest.newlyExpandedNodeIds.has(node),
-          hidden,
-          forceLabel: labelled,
-        }
-        return display
-      },
+      // THE ONE STYLING AUTHORITY (E4 session 1): the nodeReducer body was extracted into
+      // src/render/styleResolver.ts so the SAME resolver drives sigma's heavy through E4 and the
+      // new display pipeline afterwards (see styleResolver.test.ts asserting identity). The deps
+      // read the live refs at every refresh, so the reducer keeps the exact same behaviour it
+      // had inline here (:1512-1546).
+      nodeReducer: (node, data) =>
+        styleResolver.resolve({ id: node, x: data.x, y: data.y, nodeType: data.nodeType }),
       defaultDrawEdgeLabel: (context, edgeData, sourceData, targetData) => {
         const latest = latestPropsRef.current
         drawSigmaEdgeLabel(
