@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react'
-import { IcebugSigmaGraph, Sigma } from '../vendor/sigma-runtime.js'
+import { Sigma } from '../vendor/sigma-runtime.js'
 import type { AnimateOptions, CameraState, Extent, MouseCoords } from '../vendor/sigma-runtime.js'
 import type { GraphNode, NormalizedGraphData, NormalizedGraphLink } from '../types/graph.ts'
 import { isExpanderNode, parseClusterNodeId } from '../graph/clusters.ts'
 import { graphCsrArrays } from '../graph/csr.ts'
+import { GraphStore } from '../graph/graphStore.ts'
 import { drawSigmaEdgeLabel, drawSigmaLabel, drawSigmaNode } from '../graph/draw.ts'
 import { resolveBirths, resolveDeaths } from '../graph/genealogy.ts'
 import type { BirthAnchor, Genealogy } from '../graph/genealogy.ts'
@@ -235,16 +236,16 @@ function sigmaEdgeLabelBackgroundColor(darkMode: boolean) {
 let sigmaConstructionCount = 0
 
 interface SigmaGraphBundle {
-  graph: IcebugSigmaGraph<SigmaNodeAttributes, SigmaEdgeAttributes>
+  graph: GraphStore<SigmaNodeAttributes, SigmaEdgeAttributes>
   nodesById: Map<string, GraphNode>
   attrsById: Map<string, SigmaNodeAttributes>
-  /** The edge attribute objects, in LINK order. IcebugSigmaGraph keeps these very objects (it
+  /** The edge attribute objects, in LINK order. GraphStore keeps these very objects (it
    *  indexes them back through the CSR's edgeIds), which is what lets a transition frame fade an
    *  edge by mutating one. */
   edgeAttrs: SigmaEdgeAttributes[]
 }
 
-// One IcebugSigmaGraph plus the two lookups the render path needs. Shared by the per-graphData
+// One GraphStore plus the two lookups the render path needs. Shared by the per-graphData
 // memo and by the transition's union graph, which is the whole reason it is a function: the union
 // MUST reuse the incoming graph's attribute objects (`reuseAttrs`) so that both graphs move
 // together and the swap at the end of the transition is a no-op visually.
@@ -254,7 +255,7 @@ function buildSigmaGraphBundle(
   reuseAttrs?: Map<string, SigmaNodeAttributes>,
 ): SigmaGraphBundle {
   const nodesById = new Map<string, GraphNode>()
-  // The live mutation targets. IcebugSigmaGraph keeps these very objects
+  // The live mutation targets. GraphStore keeps these very objects
   // (`nodeAttributes = nodes.map(n => n.attributes)`), so mutating one here is what the
   // next refresh reads.
   const attrsById = new Map<string, SigmaNodeAttributes>()
@@ -287,7 +288,7 @@ function buildSigmaGraphBundle(
   })
   const csr = graphCsrArrays(data)
 
-  const graph = new IcebugSigmaGraph<SigmaNodeAttributes, SigmaEdgeAttributes>({
+  const graph = new GraphStore<SigmaNodeAttributes, SigmaEdgeAttributes>({
     directed: true,
     nodes,
     csr: {
@@ -306,7 +307,7 @@ function buildSigmaGraphBundle(
 // about the picture it is replacing. Held in a ref rather than derived, because the transition has
 // to read the outgoing surface DURING the commit that already produced the incoming one.
 interface RenderedBundle {
-  graph: IcebugSigmaGraph<SigmaNodeAttributes, SigmaEdgeAttributes>
+  graph: GraphStore<SigmaNodeAttributes, SigmaEdgeAttributes>
   nodesById: Map<string, GraphNode>
   attrsById: Map<string, SigmaNodeAttributes>
   getNodeSize: (node: GraphNode) => number
@@ -316,7 +317,7 @@ interface RenderedBundle {
 
 // A drill in flight. `graph` is on the renderer; `finalGraph` is what replaces it at the end.
 interface ActiveTransition {
-  graph: IcebugSigmaGraph<SigmaNodeAttributes, SigmaEdgeAttributes>
+  graph: GraphStore<SigmaNodeAttributes, SigmaEdgeAttributes>
   nodesById: Map<string, GraphNode>
   attrsById: Map<string, SigmaNodeAttributes>
   /** Per-node display size for this frame — the reducer prefers it over getNodeSize. */
@@ -344,7 +345,7 @@ interface ActiveTransition {
    *  is a fact about THESE two node sets and must not be re-derived from a later picture. */
   opts: ReconcileOpts
   frames: number
-  finalGraph: IcebugSigmaGraph<SigmaNodeAttributes, SigmaEdgeAttributes>
+  finalGraph: GraphStore<SigmaNodeAttributes, SigmaEdgeAttributes>
   finalIds: string[]
   finalAttrsById: Map<string, SigmaNodeAttributes>
 }
