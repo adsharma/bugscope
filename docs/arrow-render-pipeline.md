@@ -29,25 +29,36 @@ once, in the JSON payload, only for rendered nodes.
 
 ## Roadmap
 
-### Increment 2 — summary-first loading (the billion-edge entry point)
+### Increment 2 — summary-first loading (LANDED)
 
 Never run `MATCH (a)-[r]->(b) RETURN a,r,b LIMIT N` against a billion-edge DB.
-Instead, precompute offline (write back into the .lbdb or a sidecar file):
+`get_graph` now builds a **PageRank summary** when a sidecar database exists:
 
-- `pagerank(node_id u64, score f32)` — already consumed by increment 1.
-- Cluster membership at 2–3 granularities (Leiden levels), as `(node_id,
-  cluster_id)` tables.
+- Sidecar discovery: `<dir>/page_rank.lbdb`, then `<dir>/<stem>/page_rank.lbdb`
+  (`find_pagerank_db`). Missing/unreadable sidecar → existing scan fallback.
+- Top-K by rank (`ORDER BY rank ASC LIMIT k` — served from column statistics,
+  sub-second on 91.6M rows). K = `SUMMARY_TOP_K` (1000).
+- Node names/qids and the induced edge set are fetched with TWO batched
+  IN-list queries; targets outside the top-K are dropped in Rust.
+- Cluster levels are computed over the summary (with `icebug-analytics`) →
+  the high-level "top clusters" view falls out of the existing pipeline.
+- The built graph is cached in `AppState.graph_cache` per session;
+  `get_graph_link_indices` reuses it, so JSON node order always matches the
+  Arrow binary payload.
+- Measured on wikidata (766M edges, 91.6M nodes): **~13s for K=1000**, of
+  which ~7s is reading the STRING name column. Hard-won perf facts:
+  - `RETURN a, r, b` (Value::Node materialization) ≈ 400ms/query — never do
+    this in bulk; scalar projections are 20×–400× cheaper.
+  - Per-node prepared PK lookups: 20ms/query for scalars, 380ms/query when a
+    STRING property is projected. Batched IN-list reads beat both by orders of
+    magnitude.
+- Verified end-to-end by the ignored test `summary_graph_builds_from_wikidata`
+  (needs the local fixtures; see the test doc-comment for invocation).
+- liblbug was bumped to 0.19.1 (crate + prebuilt) because wikidata.lbdb is
+  storage format v43; 0.18.1 reads only v42.
 
-New command `get_graph_summary(id, k)`:
-1. Top-K by PageRank (K ≈ 2–10k) via `SELECT ... ORDER BY score DESC LIMIT k`
-   — index-backed, O(K log N).
-2. Top clusters by size/aggregate PageRank; cluster "supernodes" with
-   `hiddenCount` reuse the existing expander machinery.
-3. Edges restricted to the visible set, streamed as additional Arrow batches
-   (`source_idx`/`target_idx` computed against the same sorted node order).
-
-The current `seed_graph_from_full` degree-ranking becomes the fallback path
-only when no pagerank table exists.
+Future: cache the built summary next to the DB so second opens are instant;
+raise K once names stream lazily.
 
 ### Increment 3 — chunked streaming
 

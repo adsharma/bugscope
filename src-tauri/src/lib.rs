@@ -181,6 +181,10 @@ impl LlmClusterNamingConfig {
 const SEED_NODE_COUNT: usize = 8;
 const EXPAND_BATCH_SIZE: usize = 8;
 const EDGE_SCAN_LIMIT: usize = 10_000;
+/// Summary view size when a precomputed PageRank sidecar is present.
+const SUMMARY_TOP_K: usize = 1_000;
+const SUMMARY_NODE_LABEL: &str = "wikidata_node";
+const SUMMARY_LINK_LABEL: &str = "related";
 const NODE_SEARCH_SCAN_LIMIT: usize = 10_000;
 const SEARCH_RESULT_LIMIT: usize = 30;
 const SEARCH_NEIGHBOR_LIMIT: usize = 24;
@@ -210,6 +214,9 @@ struct AppState {
     custom_databases: Mutex<Vec<DatabaseInfo>>,
     initial_database_path: Option<String>,
     data_dir: PathBuf,
+    /// Per-database graph built once per session and shared by `get_graph` and
+    /// `get_graph_link_indices` so both payloads agree on node order.
+    graph_cache: Mutex<HashMap<usize, Arc<GraphData>>>,
 }
 
 fn scan_for_databases(dir: &Path, base_dir: &Path) -> Vec<DatabaseInfo> {
@@ -703,60 +710,6 @@ fn link_indices_to_arrow_ipc(nodes: &[GraphNode], links: &[GraphLink]) -> Result
             .map_err(|e| format!("Failed to finish link-index stream: {e}"))?;
     }
     Ok(output.into_inner())
-}
-
-/// Read precomputed PageRank scores from a `pagerank` node table, if present.
-///
-/// Expected shape (any of these key spellings): an id-ish property
-/// (id/node/nodeId/name/key) plus a score-ish property
-/// (score/pagerank/page_rank/rank/value). Missing table or unexpected shape →
-/// None; the graph renders unranked rather than failing.
-fn read_pagerank_scores(conn: &Connection) -> Option<HashMap<String, f32>> {
-    const ID_KEYS: [&str; 6] = ["id", "node", "nodeid", "name", "key", "label"];
-    const SCORE_KEYS: [&str; 6] = ["score", "pagerank", "page_rank", "rank", "value", "weight"];
-    let mut result = match conn.query("MATCH (p:pagerank) RETURN p") {
-        Ok(result) => result,
-        Err(_) => return None,
-    };
-    let mut scores = HashMap::new();
-    for row in &mut result {
-        let Some(Value::Node(node)) = row.first() else {
-            continue;
-        };
-        let props = node.get_properties();
-        let id = ID_KEYS.iter().find_map(|key| {
-            props
-                .iter()
-                .find(|(prop_key, _)| prop_key.to_lowercase() == *key)
-                .map(|(_, value)| non_empty_value_to_string(value))
-        });
-        let Some(id) = id.flatten() else { continue };
-        let score = SCORE_KEYS.iter().find_map(|key| {
-            props
-                .iter()
-                .find(|(prop_key, _)| prop_key.to_lowercase() == *key)
-                .map(|(_, value)| value_to_score(value))
-        });
-        if let Some(score) = score {
-            scores.insert(id, score as f32);
-        }
-    }
-    if scores.is_empty() {
-        None
-    } else {
-        Some(scores)
-    }
-}
-
-fn attach_page_ranks(nodes: &mut [GraphNode], scores: &HashMap<String, f32>) -> usize {
-    let mut attached = 0;
-    for node in nodes.iter_mut() {
-        if let Some(score) = scores.get(&node.id) {
-            node.page_rank = Some(*score);
-            attached += 1;
-        }
-    }
-    attached
 }
 
 #[cfg(feature = "icebug-analytics")]
@@ -1953,44 +1906,237 @@ fn get_directories(
     })
 }
 
+/// Locate a precomputed PageRank sidecar database for `db_path`.
+///
+/// Searched next to the graph DB, then in a subdirectory named after it
+/// (`wikidata.lbdb` → `wikidata/page_rank.lbdb`).
+fn find_pagerank_db(db_path: &Path) -> Option<PathBuf> {
+    let dir = db_path.parent()?;
+    let stem = db_path.file_stem()?.to_string_lossy().into_owned();
+    for candidate in [
+        dir.join("page_rank.lbdb"),
+        dir.join(&stem).join("page_rank.lbdb"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Top-K rows of the sidecar pagerank table. Rank 1 is the most important
+/// node; the ORDER BY ... LIMIT is served from column statistics, so this is
+/// fast even at 90M+ rows.
+fn read_top_pagerank(conn: &Connection, k: usize) -> Result<Vec<(u64, u64)>, String> {
+    let mut result = conn
+        .query(&format!(
+            "MATCH (p:page_rank) RETURN p.node_id, p.rank ORDER BY p.rank ASC LIMIT {k}"
+        ))
+        .map_err(|e| format!("PageRank query failed: {e}"))?;
+    let mut rows = Vec::new();
+    for row in &mut result {
+        if let (Some(Value::Int64(node_id)), Some(Value::Int64(rank))) =
+            (row.first(), row.get(1))
+        {
+            rows.push((*node_id as u64, *rank as u64));
+        }
+    }
+    Ok(rows)
+}
+
+/// Build the summary GraphData: top-K PageRank nodes plus the edges induced on
+/// that set. One prepared primary-key lookup per node fetches the node row and
+/// its out-edges together; targets outside the top-K set are dropped in Rust.
+/// Cluster levels are computed over the summary, giving the high-level
+/// "top clusters" view without ever touching the full edge list.
+fn build_summary_graph(
+    main_conn: &Connection,
+    pr_conn: &Connection,
+    k: usize,
+    llm_config: Option<&LlmClusterNamingConfig>,
+) -> Result<GraphData, String> {
+    let started = std::time::Instant::now();
+    let top = read_top_pagerank(pr_conn, k)?;
+    if top.is_empty() {
+        return Err("PageRank sidecar has no rows".to_string());
+    }
+    let selected: HashSet<u64> = top.iter().map(|(node_id, _)| *node_id).collect();
+    let id_list = top
+        .iter()
+        .map(|(node_id, _)| node_id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    // Batched lookups. Per-node prepared statements cost ~20ms each on this
+    // database (and STRING property reads ~380ms each!), while IN-list scans
+    // over the same ids take seconds total.
+    let mut info: HashMap<u64, (Option<i64>, String)> = HashMap::with_capacity(top.len());
+    let mut main_table_id = None;
+    {
+        let mut result = main_conn
+            .query(&format!(
+                "MATCH (a:wikidata_node) WHERE a.csr_index IN [{id_list}] \
+                 RETURN id(a), a.qid, a.name"
+            ))
+            .map_err(|e| format!("Summary node fetch failed: {e}"))?;
+        for row in &mut result {
+            let Some(Value::InternalID(internal_id)) = row.first() else {
+                continue;
+            };
+            main_table_id = Some(internal_id.table_id);
+            let qid = match row.get(1) {
+                Some(Value::Int64(value)) => Some(*value),
+                _ => None,
+            };
+            let name = match row.get(2) {
+                Some(Value::String(name)) => name.clone(),
+                _ => String::new(),
+            };
+            info.insert(internal_id.offset, (qid, name));
+        }
+    }
+    let Some(main_table_id) = main_table_id else {
+        return Err("Graph database has no wikidata_node rows".to_string());
+    };
+
+    let mut links = Vec::new();
+    let mut seen_links = HashSet::new();
+    {
+        let mut result = main_conn
+            .query(&format!(
+                "MATCH (a:wikidata_node)-[r]->(b) WHERE a.csr_index IN [{id_list}] \
+                 RETURN a.csr_index, offset(id(b))"
+            ))
+            .map_err(|e| format!("Summary edge fetch failed: {e}"))?;
+        for row in &mut result {
+            if let (Some(Value::Int64(source)), Some(Value::Int64(target))) =
+                (row.first(), row.get(1))
+            {
+                let (source, target) = (*source as u64, *target as u64);
+                if !selected.contains(&target) || source == target {
+                    continue;
+                }
+                merge_link(
+                    &mut links,
+                    &mut seen_links,
+                    GraphLink {
+                        source: format!("{main_table_id}:{source}"),
+                        target: format!("{main_table_id}:{target}"),
+                        label: SUMMARY_LINK_LABEL.to_string(),
+                    },
+                );
+            }
+        }
+    }
+
+    let mut nodes = Vec::with_capacity(top.len());
+    for (node_id, rank) in &top {
+        let (qid, name) = info.get(node_id).cloned().unwrap_or((None, String::new()));
+        nodes.push(GraphNode {
+            id: format!("{main_table_id}:{node_id}"),
+            name: if name.is_empty() {
+                format!("Node {node_id}")
+            } else {
+                name
+            },
+            label: SUMMARY_NODE_LABEL.to_string(),
+            properties: HashMap::from([(
+                "qid".to_string(),
+                qid.map(|value| value.to_string()).unwrap_or_default(),
+            )]),
+            table_id: Some(main_table_id),
+            rowid: Some(*node_id),
+            community: None,
+            page_rank: Some(*rank as f32),
+            expansion_kind: None,
+            expand_node_id: None,
+            offset: None,
+            hidden_count: None,
+            color_key: None,
+        });
+    }
+    eprintln!(
+        "Summary graph [get_graph_summary]: {} node(s), {} edge(s) in {:?}",
+        nodes.len(),
+        links.len(),
+        started.elapsed()
+    );
+    Ok(graph_data(nodes, links, llm_config, "get_graph_summary"))
+}
+
+/// Build (or fetch from cache) the session graph for a database: PageRank
+/// summary when a sidecar exists, full-scan seed otherwise.
+fn load_graph(
+    state: &State<AppState>,
+    id: usize,
+    llm_config: Option<&LlmClusterNamingConfig>,
+) -> Result<Arc<GraphData>, String> {
+    {
+        let cache = state.graph_cache.lock().unwrap();
+        if let Some(graph) = cache.get(&id) {
+            return Ok(graph.clone());
+        }
+    }
+    let databases = get_all_databases(state);
+    let db_info = databases.get(id).ok_or("Database not found")?;
+    let db_path = PathBuf::from(&db_info.path);
+    let built = match find_pagerank_db(&db_path) {
+        Some(pr_path) => {
+            let attempted = (|| -> Result<GraphData, String> {
+                let main_db = Database::new(&db_info.path, SystemConfig::default())
+                    .map_err(|e| format!("Failed to open database: {e}"))?;
+                let main_conn =
+                    Connection::new(&main_db).map_err(|e| format!("Failed to create connection: {e}"))?;
+                let pr_db = Database::new(pr_path.to_string_lossy().as_ref(), SystemConfig::default())
+                    .map_err(|e| format!("Failed to open PageRank sidecar: {e}"))?;
+                let pr_conn = Connection::new(&pr_db)
+                    .map_err(|e| format!("Failed to open PageRank connection: {e}"))?;
+                build_summary_graph(&main_conn, &pr_conn, SUMMARY_TOP_K, llm_config)
+            })();
+            match attempted {
+                Ok(graph) => graph,
+                Err(error) => {
+                    eprintln!("Summary load failed ({error}); falling back to scan");
+                    let main_db = Database::new(&db_info.path, SystemConfig::default())
+                        .map_err(|e| format!("Failed to open database: {e}"))?;
+                    let main_conn = Connection::new(&main_db)
+                        .map_err(|e| format!("Failed to create connection: {e}"))?;
+                    collect_edge_graph(&main_conn, EDGE_SCAN_LIMIT)
+                        .map(|full_graph| seed_graph_from_full(full_graph, llm_config))?
+                }
+            }
+        }
+        None => {
+            let main_db = Database::new(&db_info.path, SystemConfig::default())
+                .map_err(|e| format!("Failed to open database: {e}"))?;
+            let main_conn =
+                Connection::new(&main_db).map_err(|e| format!("Failed to create connection: {e}"))?;
+            collect_edge_graph(&main_conn, EDGE_SCAN_LIMIT)
+                .map(|full_graph| seed_graph_from_full(full_graph, llm_config))?
+        }
+    };
+    let graph = Arc::new(built);
+    state.graph_cache.lock().unwrap().insert(id, graph.clone());
+    Ok(graph)
+}
+
 #[tauri::command]
 fn get_graph(
     state: State<AppState>,
     id: usize,
     llm_config: Option<LlmClusterNamingConfig>,
 ) -> Result<GraphData, String> {
-    let databases = get_all_databases(&state);
-    let db_info = databases.get(id).ok_or("Database not found")?;
-
-    let db = Database::new(&db_info.path, SystemConfig::default())
-        .map_err(|e| format!("Failed to open database: {}", e))?;
-    let conn = Connection::new(&db).map_err(|e| format!("Failed to create connection: {}", e))?;
-
-    collect_edge_graph(&conn, EDGE_SCAN_LIMIT)
-        .map(|mut full_graph| {
-            if let Some(scores) = read_pagerank_scores(&conn) {
-                let attached = attach_page_ranks(&mut full_graph.nodes, &scores);
-                eprintln!("PageRank [{id}]: attached scores to {attached} node(s)");
-            }
-            seed_graph_from_full(full_graph, llm_config.as_ref())
-        })
+    Ok((*load_graph(&state, id, llm_config.as_ref())?).clone())
 }
 
 /// Raw-binary companion to `get_graph`: the link endpoint columns as one Arrow
 /// IPC stream (u32 indices into the JSON payload's `nodes` array). Returned via
 /// `tauri::ipc::Response` so the bytes cross IPC as-is instead of being
-/// serialized as a JSON number array. Node order is deterministic (sorted by
-/// id) in both payloads.
+/// serialized as a JSON number array. Uses the same cached graph as
+/// `get_graph`, so node order always matches.
 #[tauri::command]
 fn get_graph_link_indices(state: State<AppState>, id: usize) -> Result<Response, String> {
-    let databases = get_all_databases(&state);
-    let db_info = databases.get(id).ok_or("Database not found")?;
-
-    let db = Database::new(&db_info.path, SystemConfig::default())
-        .map_err(|e| format!("Failed to open database: {}", e))?;
-    let conn = Connection::new(&db).map_err(|e| format!("Failed to create connection: {}", e))?;
-
-    let graph = collect_edge_graph(&conn, EDGE_SCAN_LIMIT)?;
+    let graph = load_graph(&state, id, None)?;
     let bytes = link_indices_to_arrow_ipc(&graph.nodes, &graph.links)?;
     Ok(Response::new(bytes))
 }
@@ -2273,6 +2419,7 @@ pub fn run() {
                 custom_databases: Mutex::new(initial_database.into_iter().collect()),
                 initial_database_path,
                 data_dir,
+                graph_cache: Mutex::new(HashMap::new()),
             });
             Ok(())
         })
@@ -2357,6 +2504,59 @@ mod tests {
         sort_nodes_by_id(&mut nodes);
         let ids: Vec<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
         assert_eq!(ids, ["a", "b", "c"]);
+    }
+
+    /// End-to-end summary build against the local wikidata fixtures:
+    /// `wikidata/wikidata.lbdb` + `wikidata/page_rank.lbdb`. Ignored by default
+    /// (22GB fixture); run with:
+    ///   LD_LIBRARY_PATH=liblbug cargo test --no-default-features \
+    ///     -- --ignored summary_graph_builds_from_wikidata
+    #[test]
+    #[ignore]
+    fn summary_graph_builds_from_wikidata() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let main_db = Database::new(
+            root.join("../wikidata/wikidata.lbdb").to_str().unwrap(),
+            SystemConfig::default(),
+        )
+        .expect("open main");
+        let main_conn = Connection::new(&main_db).expect("main conn");
+        let pr_db = Database::new(
+            root.join("../wikidata/page_rank.lbdb").to_str().unwrap(),
+            SystemConfig::default(),
+        )
+        .expect("open sidecar");
+        let pr_conn = Connection::new(&pr_db).expect("pr conn");
+
+        // Sibling sidecar found next to the DB; bare path without one → None.
+        assert_eq!(
+            find_pagerank_db(Path::new("../wikidata/wikidata.lbdb")),
+            Some(PathBuf::from("../wikidata/page_rank.lbdb"))
+        );
+        assert_eq!(find_pagerank_db(Path::new("../ai_investments.lbdb")), None);
+
+        let graph = build_summary_graph(&main_conn, &pr_conn, SUMMARY_TOP_K, None)
+            .expect("summary build");
+        assert_eq!(graph.nodes.len(), SUMMARY_TOP_K);
+        assert!(!graph.links.is_empty(), "induced edges missing");
+        assert!(graph.nodes.iter().all(|node| node.page_rank.is_some()));
+        // graph_data sorts nodes by id; verify and check link resolvability.
+        let ids: Vec<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted);
+        let index_of: HashMap<&str, u32> = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id.as_str(), i as u32))
+            .collect();
+        for link in &graph.links {
+            assert!(index_of.contains_key(link.source.as_str()));
+            assert!(index_of.contains_key(link.target.as_str()));
+        }
+        let bytes = link_indices_to_arrow_ipc(&graph.nodes, &graph.links).expect("ipc");
+        assert!(!bytes.is_empty());
     }
 
     #[test]
