@@ -13,6 +13,7 @@ export interface GraphNode {
   tableId?: number
   rowid?: number
   community?: number
+  pageRank?: number
   expansionKind?: 'node' | 'cluster'
   expandNodeId?: string
   offset?: number

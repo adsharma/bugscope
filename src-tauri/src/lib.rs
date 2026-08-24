@@ -1,4 +1,4 @@
-use arrow_array::{builder::UInt64Builder, RecordBatch, UInt64Array};
+use arrow_array::{builder::UInt64Builder, RecordBatch, UInt32Array, UInt64Array};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 #[cfg(feature = "icebug-analytics")]
@@ -6,6 +6,7 @@ use icebug::{GraphR, Leiden};
 use lbug::{Connection, Database, SystemConfig, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tauri::ipc::Response;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
@@ -38,6 +39,8 @@ struct GraphNode {
     rowid: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     community: Option<u64>,
+    #[serde(rename = "pageRank", skip_serializing_if = "Option::is_none")]
+    page_rank: Option<f32>,
     #[serde(rename = "expansionKind", skip_serializing_if = "Option::is_none")]
     expansion_kind: Option<String>,
     #[serde(rename = "expandNodeId", skip_serializing_if = "Option::is_none")]
@@ -423,6 +426,7 @@ fn graph_node_from_value(val: &Value) -> Option<GraphNode> {
         table_id: Some(node_val.get_node_id().table_id),
         rowid: Some(node_val.get_node_id().offset),
         community: None,
+        page_rank: None,
         expansion_kind: None,
         expand_node_id: None,
         offset: None,
@@ -530,6 +534,7 @@ fn make_expander_node(parent_id: &str, hidden_count: usize, offset: usize) -> Gr
         table_id: None,
         rowid: None,
         community: None,
+        page_rank: None,
         expansion_kind: Some("node".to_string()),
         expand_node_id: Some(parent_id.to_string()),
         offset: Some(offset),
@@ -640,6 +645,118 @@ fn csr_to_arrow_ipc(csr: &GraphCsr) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("Failed to finish Arrow CSR stream: {e}"))?;
     }
     Ok(output.into_inner())
+}
+
+/// Deterministic node order: both the JSON payload (get_graph) and the binary
+/// payload (get_graph_link_indices) are built from independent DB reads, so the
+/// index space shared by the two channels must be a pure function of the graph.
+fn sort_nodes_by_id(nodes: &mut [GraphNode]) {
+    nodes.sort_by(|a, b| a.id.cmp(&b.id));
+}
+
+/// Serialize link endpoints as u32 node indices into one Arrow IPC stream.
+///
+/// Indices refer to positions in the `nodes` array of the JSON GraphData payload
+/// (which `sort_nodes_by_id` keeps deterministic). This is the bulk column pair
+/// for large graphs — two u32s per edge, zero strings, crossing IPC as raw
+/// bytes instead of a JSON number array.
+fn link_indices_to_arrow_ipc(nodes: &[GraphNode], links: &[GraphLink]) -> Result<Vec<u8>, String> {
+    let mut index_of: HashMap<&str, u32> = HashMap::with_capacity(nodes.len());
+    for (index, node) in nodes.iter().enumerate() {
+        index_of.insert(node.id.as_str(), index as u32);
+    }
+    let mut source_idx = Vec::with_capacity(links.len());
+    let mut target_idx = Vec::with_capacity(links.len());
+    for link in links {
+        let source = *index_of.get(link.source.as_str()).ok_or_else(|| {
+            format!(
+                "Link source {} missing from node index map", link.source
+            )
+        })?;
+        let target = *index_of.get(link.target.as_str()).ok_or_else(|| {
+            format!("Link target {} missing from node index map", link.target)
+        })?;
+        source_idx.push(source);
+        target_idx.push(target);
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("source_idx", DataType::UInt32, false),
+        Field::new("target_idx", DataType::UInt32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(UInt32Array::from(source_idx)),
+            Arc::new(UInt32Array::from(target_idx)),
+        ],
+    )
+    .map_err(|e| format!("Failed to build link-index batch: {e}"))?;
+    let mut output = Cursor::new(Vec::new());
+    {
+        let mut writer = StreamWriter::try_new(&mut output, &schema)
+            .map_err(|e| format!("Failed to create link-index writer: {e}"))?;
+        writer
+            .write(&batch)
+            .map_err(|e| format!("Failed to write link-index batch: {e}"))?;
+        writer
+            .finish()
+            .map_err(|e| format!("Failed to finish link-index stream: {e}"))?;
+    }
+    Ok(output.into_inner())
+}
+
+/// Read precomputed PageRank scores from a `pagerank` node table, if present.
+///
+/// Expected shape (any of these key spellings): an id-ish property
+/// (id/node/nodeId/name/key) plus a score-ish property
+/// (score/pagerank/page_rank/rank/value). Missing table or unexpected shape →
+/// None; the graph renders unranked rather than failing.
+fn read_pagerank_scores(conn: &Connection) -> Option<HashMap<String, f32>> {
+    const ID_KEYS: [&str; 6] = ["id", "node", "nodeid", "name", "key", "label"];
+    const SCORE_KEYS: [&str; 6] = ["score", "pagerank", "page_rank", "rank", "value", "weight"];
+    let mut result = match conn.query("MATCH (p:pagerank) RETURN p") {
+        Ok(result) => result,
+        Err(_) => return None,
+    };
+    let mut scores = HashMap::new();
+    for row in &mut result {
+        let Some(Value::Node(node)) = row.first() else {
+            continue;
+        };
+        let props = node.get_properties();
+        let id = ID_KEYS.iter().find_map(|key| {
+            props
+                .iter()
+                .find(|(prop_key, _)| prop_key.to_lowercase() == *key)
+                .map(|(_, value)| non_empty_value_to_string(value))
+        });
+        let Some(id) = id.flatten() else { continue };
+        let score = SCORE_KEYS.iter().find_map(|key| {
+            props
+                .iter()
+                .find(|(prop_key, _)| prop_key.to_lowercase() == *key)
+                .map(|(_, value)| value_to_score(value))
+        });
+        if let Some(score) = score {
+            scores.insert(id, score as f32);
+        }
+    }
+    if scores.is_empty() {
+        None
+    } else {
+        Some(scores)
+    }
+}
+
+fn attach_page_ranks(nodes: &mut [GraphNode], scores: &HashMap<String, f32>) -> usize {
+    let mut attached = 0;
+    for node in nodes.iter_mut() {
+        if let Some(score) = scores.get(&node.id) {
+            node.page_rank = Some(*score);
+            attached += 1;
+        }
+    }
+    attached
 }
 
 #[cfg(feature = "icebug-analytics")]
@@ -1086,6 +1203,7 @@ fn compute_cluster_levels(
                 table_id: None,
                 rowid: None,
                 community: Some(index as u64),
+                page_rank: None,
                 expansion_kind: None,
                 expand_node_id: None,
                 offset: None,
@@ -1213,6 +1331,8 @@ fn graph_data(
             LLM_CLUSTER_NAME_LIMIT,
         );
     }
+    let mut nodes = nodes;
+    sort_nodes_by_id(&mut nodes);
     let csr = build_csr(&nodes, &links);
     let csr_arrow_ipc = csr_to_arrow_ipc(&csr)
         .map_err(|err| {
@@ -1248,6 +1368,8 @@ fn graph_data_without_clusters(
         nodes.len(),
         links.len(),
     );
+    let mut nodes = nodes;
+    sort_nodes_by_id(&mut nodes);
     let csr = build_csr(&nodes, &links);
     let csr_arrow_ipc = csr_to_arrow_ipc(&csr)
         .map_err(|err| {
@@ -1314,6 +1436,7 @@ fn collect_edge_graph(conn: &Connection, limit: usize) -> Result<GraphData, Stri
                     table_id: Some(node_val.get_node_id().table_id),
                     rowid: Some(node_val.get_node_id().offset),
                     community: None,
+                    page_rank: None,
                     expansion_kind: None,
                     expand_node_id: None,
                     offset: None,
@@ -1435,6 +1558,7 @@ fn collect_schema_graph(conn: &Connection) -> Result<GraphData, String> {
             table_id: None,
             rowid: None,
             community: None,
+            page_rank: None,
             expansion_kind: None,
             expand_node_id: None,
             offset: None,
@@ -1843,7 +1967,32 @@ fn get_graph(
     let conn = Connection::new(&db).map_err(|e| format!("Failed to create connection: {}", e))?;
 
     collect_edge_graph(&conn, EDGE_SCAN_LIMIT)
-        .map(|full_graph| seed_graph_from_full(full_graph, llm_config.as_ref()))
+        .map(|mut full_graph| {
+            if let Some(scores) = read_pagerank_scores(&conn) {
+                let attached = attach_page_ranks(&mut full_graph.nodes, &scores);
+                eprintln!("PageRank [{id}]: attached scores to {attached} node(s)");
+            }
+            seed_graph_from_full(full_graph, llm_config.as_ref())
+        })
+}
+
+/// Raw-binary companion to `get_graph`: the link endpoint columns as one Arrow
+/// IPC stream (u32 indices into the JSON payload's `nodes` array). Returned via
+/// `tauri::ipc::Response` so the bytes cross IPC as-is instead of being
+/// serialized as a JSON number array. Node order is deterministic (sorted by
+/// id) in both payloads.
+#[tauri::command]
+fn get_graph_link_indices(state: State<AppState>, id: usize) -> Result<Response, String> {
+    let databases = get_all_databases(&state);
+    let db_info = databases.get(id).ok_or("Database not found")?;
+
+    let db = Database::new(&db_info.path, SystemConfig::default())
+        .map_err(|e| format!("Failed to open database: {}", e))?;
+    let conn = Connection::new(&db).map_err(|e| format!("Failed to create connection: {}", e))?;
+
+    let graph = collect_edge_graph(&conn, EDGE_SCAN_LIMIT)?;
+    let bytes = link_indices_to_arrow_ipc(&graph.nodes, &graph.links)?;
+    Ok(Response::new(bytes))
 }
 
 #[tauri::command]
@@ -2061,6 +2210,7 @@ fn execute_query(
                             table_id: Some(node_val.get_node_id().table_id),
                             rowid: Some(node_val.get_node_id().offset),
                             community: None,
+                            page_rank: None,
                             expansion_kind: None,
                             expand_node_id: None,
                             offset: None,
@@ -2133,6 +2283,7 @@ pub fn run() {
             add_database,
             get_directories,
             get_graph,
+            get_graph_link_indices,
             get_schema_graph,
             search_nodes,
             get_node_neighborhood,
@@ -2146,6 +2297,67 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_node(id: &str) -> GraphNode {
+        GraphNode {
+            id: id.to_string(),
+            name: id.to_string(),
+            label: "Test".to_string(),
+            properties: HashMap::new(),
+            table_id: None,
+            rowid: None,
+            community: None,
+            page_rank: None,
+            expansion_kind: None,
+            expand_node_id: None,
+            offset: None,
+            hidden_count: None,
+            color_key: None,
+        }
+    }
+
+    #[test]
+    fn link_indices_ipc_roundtrips_to_typed_arrays() {
+        let nodes = vec![test_node("a"), test_node("b"), test_node("c")];
+        let links = vec![
+            GraphLink {
+                source: "c".to_string(),
+                target: "a".to_string(),
+                label: "REL".to_string(),
+            },
+            GraphLink {
+                source: "b".to_string(),
+                target: "b".to_string(),
+                label: "SELF".to_string(),
+            },
+        ];
+        let bytes = link_indices_to_arrow_ipc(&nodes, &links).expect("serialize");
+        let cursor = Cursor::new(bytes);
+        let reader = arrow_ipc::reader::StreamReader::try_new(cursor, None).expect("reader");
+        let batches: Vec<RecordBatch> = reader.map(|batch| batch.expect("batch")).collect();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 2);
+        let source = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        let target = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        assert_eq!((source.value(0), target.value(0)), (2, 0));
+        assert_eq!((source.value(1), target.value(1)), (1, 1));
+    }
+
+    #[test]
+    fn sort_nodes_by_id_gives_deterministic_index_space() {
+        let mut nodes = vec![test_node("c"), test_node("a"), test_node("b")];
+        sort_nodes_by_id(&mut nodes);
+        let ids: Vec<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+    }
 
     #[test]
     fn node_display_name_prefers_non_id_string_over_integer_id() {
