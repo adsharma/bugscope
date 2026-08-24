@@ -32,4 +32,7 @@ rustflags = [
 rustflags = [
   "-C", "link-arg=-Wl,-rpath,$ORIGIN/../../liblbug",
   "-C", "link-arg=-Wl,-rpath,$ORIGIN/../../icebug/lib",
+  # RPATH (not RUNPATH) so transitive deps like libarrow.so.2500 (needed by
+  # libnetworkit.so) also resolve from these dirs.
+  "-C", "link-arg=-Wl,--disable-new-dtags",
 ]
