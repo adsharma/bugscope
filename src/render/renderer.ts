@@ -169,8 +169,10 @@ export interface GraphRendererOptions {
 }
 
 /** DOM order IS z order — first appended is furthest back (:fp sigma.ts:207-213, preserving the
- *  fork's semantics with the `hovers` + `hoverNodes` layers collapsed into `overlay`, plan 1b). */
-export const LAYER_ORDER = ['edges', 'edgeLabels', 'nodes', 'overlay', 'mouse'] as const
+ *  fork's semantics with the `hovers` + `hoverNodes` layers collapsed into `overlay`, plan 1b).
+ *  `voronoi` is the community-cell underlay (docs/render-voronoi.md): furthest back of all,
+ *  under the GL edges, so cells tint the background rather than covering discs. */
+export const LAYER_ORDER = ['voronoi', 'edges', 'edgeLabels', 'nodes', 'overlay', 'mouse'] as const
 export type LayerId = (typeof LAYER_ORDER)[number]
 
 // ---------------------------------------------------------------------------------------------
@@ -251,7 +253,7 @@ export class GraphRenderer extends TypedEmitter<RendererEvents> {
   private readonly padding: number
 
   private readonly layers = new Map<LayerId, LayerElementLike>()
-  private readonly canvasContexts = new Map<'edgeLabels' | 'overlay', CanvasRenderingContext2D>()
+  private readonly canvasContexts = new Map<'voronoi' | 'edgeLabels' | 'overlay', CanvasRenderingContext2D>()
   private readonly glContexts = new Map<'edges' | 'nodes', RendererGl>()
 
   private readonly discs: NodeDiscsProgram
@@ -259,6 +261,7 @@ export class GraphRenderer extends TypedEmitter<RendererEvents> {
   private readonly head: ArrowHeadProgram
   private readonly pipeline = new DisplayPipeline()
   private readonly camera: Camera
+  private voronoiPainter: ((ctx: CanvasRenderingContext2D, width: number, height: number) => void) | null = null
 
   private width = 0
   private height = 0
@@ -312,6 +315,7 @@ export class GraphRenderer extends TypedEmitter<RendererEvents> {
     }
 
     this.glContexts.set('edges', this.createGl(this.layers.get('edges')!))
+    this.canvasContexts.set('voronoi', this.create2d(this.layers.get('voronoi')!))
     this.canvasContexts.set('edgeLabels', this.create2d(this.layers.get('edgeLabels')!))
     this.glContexts.set('nodes', this.createGl(this.layers.get('nodes')!))
     this.canvasContexts.set('overlay', this.create2d(this.layers.get('overlay')!))
@@ -501,6 +505,18 @@ export class GraphRenderer extends TypedEmitter<RendererEvents> {
   }
 
   /**
+   * The Voronoi underlay painter (docs/render-voronoi.md). The renderer owns
+   * the layer and its lifecycle; the APP owns the content — GraphView installs
+   * a closure that projects the current display attrs and picks community
+   * colours, because that state lives outside the façade (same reasoning as
+   * the PickCache callbacks above). Null disables the layer; the canvas is
+   * cleared either way every paint.
+   */
+  setVoronoiPainter(painter: ((ctx: CanvasRenderingContext2D, width: number, height: number) => void) | null): void {
+    this.voronoiPainter = painter
+  }
+
+  /**
    * THE ONE NODE PASS + THE ONE EDGE PASS of a frame (displayPipeline.fillFrame), split out of
    * `render()` so the app's frame can run it BEFORE it pins this frame's bbox and decide whether to
    * run it at all.
@@ -548,15 +564,25 @@ export class GraphRenderer extends TypedEmitter<RendererEvents> {
     const frame = this.getViewFrame()
     const overlayCtx = this.canvasContexts.get('overlay')!
     const edgeLabelCtx = this.canvasContexts.get('edgeLabels')!
+    const voronoiCtx = this.canvasContexts.get('voronoi')!
 
     if (!frame || this.graph.order === 0) {
-      // The two canvases own their clears inside the passes, so an early return has to do it here.
+      // The canvases own their clears inside the passes, so an early return has to do it here.
       overlayCtx.clearRect(0, 0, this.width, this.height)
       edgeLabelCtx.clearRect(0, 0, this.width, this.height)
+      voronoiCtx.clearRect(0, 0, this.width, this.height)
       return
     }
 
     if (!this.assembled) this.assembleFrame(null, null)
+
+    // VORONOI UNDERLAY: cleared + repainted every frame while a painter is set. The painter sees
+    // the frame's already-projected geometry through the app's closure; the layer sits under both
+    // GL canvases in DOM order, so draw order here is irrelevant to z.
+    voronoiCtx.clearRect(0, 0, this.width, this.height)
+    if (this.voronoiPainter) {
+      this.voronoiPainter(voronoiCtx, this.width, this.height)
+    }
 
     const params = getRenderParams(frame, this.pixelRatio)
 

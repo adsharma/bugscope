@@ -162,14 +162,15 @@ function makeRenderer(harness: ReturnType<typeof makeHarness>, over: { camera?: 
 // ---------------------------------------------------------------------------------------------
 
 describe('GraphRenderer layers', () => {
-  it('creates and appends exactly five layers in the fork z-order', () => {
+  it('creates and appends exactly six layers in the fork z-order (plus the voronoi underlay)', () => {
     const harness = makeHarness()
     makeRenderer(harness)
 
     expect(harness.layers.map(l => l.id)).toEqual([...LAYER_ORDER])
-    expect(harness.appendOrder).toEqual(['edges', 'edgeLabels', 'nodes', 'overlay', 'mouse'])
-    // Edge labels sit UNDER the node discs; the mouse layer is last and is a div, not a canvas.
-    expect(harness.layers.map(l => l.tag)).toEqual(['canvas', 'canvas', 'canvas', 'canvas', 'div'])
+    // Voronoi is first (furthest back, under the GL edges); the mouse layer is last and is a
+    // div, not a canvas. Edge labels still sit UNDER the node discs.
+    expect(harness.appendOrder).toEqual(['voronoi', 'edges', 'edgeLabels', 'nodes', 'overlay', 'mouse'])
+    expect(harness.layers.map(l => l.tag)).toEqual(['canvas', 'canvas', 'canvas', 'canvas', 'canvas', 'div'])
   })
 
   it('gives the mouse layer the fork\'s touch-action/user-select block (:fp sigma.ts:213)', () => {
@@ -620,9 +621,9 @@ describe('GraphRenderer kill', () => {
     second.renderer.render()
 
     expect(second.labels.map(l => l.label)).toEqual(['a', 'b'])
-    // Ten layers created in total, five of them removed — exactly the first renderer's.
-    expect(harness.layers).toHaveLength(10)
-    expect(harness.layers.filter(l => l.removeCount === 1)).toHaveLength(5)
+    // Twelve layers created in total, six of them removed — exactly the first renderer's.
+    expect(harness.layers).toHaveLength(12)
+    expect(harness.layers.filter(l => l.removeCount === 1)).toHaveLength(6)
     expect(harness.hasResizeObserver).toBe(true)
   })
 })

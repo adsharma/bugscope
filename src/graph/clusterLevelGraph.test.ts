@@ -215,3 +215,69 @@ describe('buildClusterLevelGraph guards and invariants', () => {
     expect(buildClusterLevelGraph(graph, gapped, 1)).toBe(graph)
   })
 })
+
+describe('buildClusterLevelGraph pinned nodes (the Voronoi visualization node layer)', () => {
+  /** The fixture with PageRank ranks stamped on the real nodes: rank order a < b < c < ... */
+  function rankedFixture(): NormalizedGraphData {
+    const graph = clusteredFixture()
+    const ranks = new Map([['1:0', 1], ['1:1', 2], ['1:2', 3], ['1:3', 4], ['1:4', 5], ['1:5', 6]])
+    return {
+      ...graph,
+      nodes: graph.nodes.map(node => {
+        const rank = ranks.get(node.id)
+        return rank === undefined ? node : { ...node, pageRank: rank }
+      }),
+    }
+  }
+
+  it('is inert without the option, and without PageRank data', () => {
+    const plain = clusteredFixture()
+    const ranked = rankedFixture()
+    const levels = levelsOf(ranked)
+
+    expect(buildClusterLevelGraph(plain, levelsOf(plain), 1).nodes.map(node => node.id))
+      .toEqual(['__cluster__:1:0', '__cluster__:1:1'])
+    // Ranked data WITHOUT the option is equally inert.
+    expect(buildClusterLevelGraph(ranked, levels, 1).nodes.map(node => node.id))
+      .toEqual(['__cluster__:1:0', '__cluster__:1:1'])
+  })
+
+  it('pins the top-PageRank real nodes alongside the discs, community-coloured', () => {
+    const graph = rankedFixture()
+    const view = buildClusterLevelGraph(graph, levelsOf(graph), 1, { pinnedNodeCount: 3 })
+
+    // Discs first (unchanged), then the three best-ranked members.
+    expect(view.nodes.map(node => node.id)).toEqual([
+      '__cluster__:1:0',
+      '__cluster__:1:1',
+      '1:0', '1:1', '1:2',
+    ])
+    const pinned = view.nodes.slice(2)
+    expect(pinned.every(node => node.pageRank !== undefined)).toBe(true)
+    // Each pin carries its level-1 community so the palette colour matches its parent disc.
+    expect(pinned.every(node => node.colorKey?.startsWith('cluster:1:'))).toBe(true)
+  })
+
+  it('adds pinned-to-pinned links plus one membership link per pin to its parent disc', () => {
+    const graph = rankedFixture()
+    const view = buildClusterLevelGraph(graph, levelsOf(graph), 1, { pinnedNodeCount: 3 })
+
+    const membershipLinks = view.links.filter(link => link.label === '')
+    expect(membershipLinks.length).toBeGreaterThanOrEqual(3)
+    for (const link of membershipLinks) {
+      expect(link.target.startsWith('__cluster__:1:')).toBe(true)
+    }
+    // Every pin is an endpoint of at least one membership link.
+    const linked = new Set(membershipLinks.flatMap(link => [link.source, link.target]))
+    expect(['1:0', '1:1', '1:2'].every(id => linked.has(id))).toBe(true)
+  })
+
+  it('skips pins whose community has no disc at the requested level', () => {
+    const graph = rankedFixture()
+    // Level 1 of the fixture only knows clusters {0, 1}; a node whose level-1
+    // membership is undefined must not appear as an orphan.
+    const orphans = buildClusterLevelGraph(graph, levelsOf(graph), 1, { pinnedNodeCount: 99 })
+      .nodes.filter(node => !node.id.startsWith('__cluster__'))
+    expect(orphans.every(node => node.community !== undefined)).toBe(true)
+  })
+})

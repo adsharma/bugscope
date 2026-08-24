@@ -91,6 +91,7 @@ import { KeyedTweenLayer } from '../lib/sage/field/lod/keyedTween.ts'
 import type { TweenTarget } from '../lib/sage/field/lod/keyedTween.ts'
 import type { ForceParams } from '../lib/sage/force/core/types.ts'
 import { viewportAffine } from '../render/viewTransform.ts'
+import { paintVoronoi, pickGeneratorIds, type VoronoiEntity } from '../render/voronoi.ts'
 import { createStyleResolver } from '../render/styleResolver.ts'
 import type { StyleResolver } from '../render/styleResolver.ts'
 import { GraphRenderer } from '../render/renderer.ts'
@@ -176,6 +177,8 @@ interface GraphViewProps {
    * byte for byte: the dense params are DELETED from the kernel's params, not zeroed.
    */
   antigravity?: AntigravityView | null
+  /** The Voronoi community underlay (docs/render-voronoi.md). Null painter when off. */
+  voronoiEnabled?: boolean
   /** Every camera move, with whether it is mid-animation (a settling zoom, our own fit). */
   onCameraRatio?: (ratio: number, animating: boolean) => void
   /** The one reactive zoom-scrub knob: per-notch ratio. Applied to the wheel captor via its
@@ -464,7 +467,7 @@ interface FlexSurface {
   basisMul: Float32Array | undefined
 }
 
-export function GraphView({ graphData, labelBudget, labelFlexLevers = LABEL_FLEX_LEVER_DEFAULTS, highlightGeometry = DEFAULT_HIGHLIGHT_GEOMETRY, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, pictureKey, genealogy, birthAnchor, bandSpec, antigravity, onCameraRatio, wheelNotch, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: GraphViewProps) {
+export function GraphView({ graphData, labelBudget, labelFlexLevers = LABEL_FLEX_LEVER_DEFAULTS, highlightGeometry = DEFAULT_HIGHLIGHT_GEOMETRY, focusedNodeId, newlyExpandedNodeIds, darkMode, alwaysShowEdgeLabels, layoutParams, pictureKey, genealogy, birthAnchor, bandSpec, antigravity, voronoiEnabled = false, onCameraRatio, wheelNotch, getNodeDisplayName, getNodeColor, getNodeSize, getEdgeColor, onNodeClick }: GraphViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const rendererRef = useRef<GraphRenderer | null>(null)
   // The hover state machine (src/input/interactionDispatcher.ts) asked for a highlights repaint.
@@ -1667,6 +1670,49 @@ export function GraphView({ graphData, labelBudget, labelFlexLevers = LABEL_FLEX
   // edit destabilizes the callback.
   const wakeLoopRef = useRef(wakeLoop)
   useEffect(() => { wakeLoopRef.current = wakeLoop }, [wakeLoop])
+
+  // VORONOI UNDERLAY (docs/render-voronoi.md). Generators are a pure function of the source
+  // graph's community + PageRank data; the painter closure reads everything LIVE through refs
+  // (the same discipline as runLabelPass above), so per-frame cost is one projection pass + one
+  // screen-space Delaunay. Installation is idempotent and attempted twice: once on toggle changes
+  // (this effect may run before the renderer exists — rendererRef is still null then) and once at
+  // the end of the construction effect, which always runs after this one.
+  const voronoiGenerators = useMemo(() => pickGeneratorIds([...nodesById.values()]), [nodesById])
+  const voronoiGeneratorsRef = useRef(voronoiGenerators)
+  const installVoronoiPainter = useCallback(() => {
+    const renderer = rendererRef.current
+    if (!renderer) return
+    if (!voronoiEnabled) {
+      renderer.setVoronoiPainter(null)
+      return
+    }
+    renderer.setVoronoiPainter((ctx, width, height) => {
+      const box = customBBoxRef.current
+      if (!box) return
+      const affine = viewportAffine({
+        bbox: box,
+        camera: renderer.getCamera().getState(),
+        dimensions: { width, height },
+        padding: STAGE_PADDING,
+      })
+      if (!affine) return
+      const props = latestPropsRef.current
+      const entities: VoronoiEntity[] = []
+      for (const [id, node] of props.nodesById) {
+        const attrs = props.attrsById.get(id)
+        if (!attrs) continue
+        entities.push({
+          x: affine.k * attrs.x + affine.tx,
+          y: affine.k * (attrs.y * affine.ySign) + affine.ty,
+          color: nodeDisplayColor(node, props.getNodeColor),
+          generator: voronoiGeneratorsRef.current.has(id),
+        })
+      }
+      paintVoronoi(ctx, entities, { width, height })
+    })
+  }, [voronoiEnabled])
+  useEffect(() => { voronoiGeneratorsRef.current = voronoiGenerators }, [voronoiGenerators])
+  useEffect(() => { installVoronoiPainter() }, [installVoronoiPainter])
   const finishBBoxEaseRef = useRef(finishBBoxEase)
   useEffect(() => { finishBBoxEaseRef.current = finishBBoxEase }, [finishBBoxEase])
 
@@ -2258,6 +2304,9 @@ export function GraphView({ graphData, labelBudget, labelFlexLevers = LABEL_FLEX
       },
     })
     rendererRef.current = renderer
+    // The painter-install effect above runs BEFORE this one on mount, so it saw a null renderer;
+    // install now that the renderer exists (idempotent, reads the toggle through the callback).
+    installVoronoiPainter()
 
     // PICKING — CPU math over data we already own, where the fork read one pixel back from a GPU
     // framebuffer. Its getNodeAtPosition (sigma.ts:380) / getEdgeAtPoint (:702) ran getPixelColor
@@ -2803,6 +2852,9 @@ export function GraphView({ graphData, labelBudget, labelFlexLevers = LABEL_FLEX
     }
     // rafKey is a useId value — stable for the component's whole life, listed only to satisfy
     // exhaustive-deps. The effect still runs exactly once per mount.
+    // installVoronoiPainter is deliberately not listed: this effect is once-per-mount and the
+    // mount-time install happens inside it; toggle changes re-install through their own effect.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rafKey])
 
   // THE REACTIVE ZOOM NOTCH — the reactive-pattern spike. The wheel captor was built once (above);

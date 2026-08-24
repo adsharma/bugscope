@@ -1,4 +1,8 @@
 import { useState, useMemo, useCallback, useRef } from 'react'
+
+/** How many top-PageRank real nodes stay visible at every ladder altitude. */
+const PINNED_PAGERANK_NODES = 250
+
 import { FilePickerModal } from './components/FilePickerModal.tsx'
 import { HeaderBar } from './components/HeaderBar.tsx'
 import { QueryBox } from './components/QueryBox.tsx'
@@ -157,6 +161,9 @@ function App() {
   // suspension, and nothing in zoomLadder/bandFrame/useZoomGranularity/drillTransition knows the mode
   // exists.
   const [antigravityOn, setAntigravityOn] = useState(false)
+  // VORONOI COMMUNITY UNDERLAY (docs/render-voronoi.md) — the Nature Sci Rep 2024
+  // visualization: community-tinted Voronoi cells under the graph, generator nodes ringed.
+  const [voronoiOn, setVoronoiOn] = useState(false)
   // WHO HAS COMMITTED, and how many times that set has moved.
   //
   // The two travel together because they are one event: a batch of hosts reached q = 1, which spawns a
@@ -326,8 +333,13 @@ function App() {
       }
       // A plateau shows one WHOLE level (every cluster at it, cross-parent edges included),
       // which is what makes zooming out of a drill impossible to confuse with zooming a level.
+      // The top-PageRank real nodes ride along at every altitude, colour-coded by their
+      // community (the Nature Sci Rep 2024 Voronoi visualization's node layer); inert without
+      // PageRank data, so unranked databases keep the pure-disc picture.
       if (zoomView.level !== null) {
-        return buildClusterLevelGraph(normalizedGraphData, clusterLevels, zoomView.level)
+        return buildClusterLevelGraph(normalizedGraphData, clusterLevels, zoomView.level, {
+          pinnedNodeCount: PINNED_PAGERANK_NODES,
+        })
       }
     }
     return buildClusterDrillGraph(normalizedGraphData, clusterLevels, visibleClusterPath)
@@ -575,6 +587,8 @@ function App() {
           wheelNotch={wheelNotch}
           onWheelNotchChange={setWheelNotch}
           antigravity={antigravity}
+          voronoiEnabled={voronoiOn}
+          onToggleVoronoi={() => setVoronoiOn(value => !value)}
           onToggleAntigravity={() => {
             // THE DECISION IS MADE ON THE GATED VALUE, not on `antigravityOn`, because the gated value
             // is what the user can see: the header renders it, and the two disagree whenever the mode
@@ -639,6 +653,7 @@ function App() {
               birthAnchor={graphViewMode === 'schema' ? null : expansionAnchor}
               bandSpec={bandSpec}
               antigravity={graphViewMode === 'schema' ? null : antigravityView}
+              voronoiEnabled={graphViewMode === 'data' && voronoiOn}
               onCameraRatio={onCameraRatio}
               wheelNotch={wheelNotch}
               getNodeDisplayName={getDisplayName}

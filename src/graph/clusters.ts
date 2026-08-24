@@ -12,8 +12,10 @@ import type {
   GraphClusterLevel,
   GraphNode,
   NormalizedGraphData,
+  NormalizedGraphLink,
 } from '../types/graph.ts'
 import { buildGraphCsr } from './csr.ts'
+import { getEndpointId } from './normalize.ts'
 
 export const EXPANDER_PREFIX = '__expand__:'
 
@@ -256,10 +258,88 @@ export function buildClusterDrillGraph(
 }
 
 /**
+ * Options for the ladder view's PINNED-NODE feature (the Nature Sci Rep 2024
+ * Voronoi visualization, docs/render-voronoi.md): the top-PageRank real nodes
+ * stay on screen at every altitude, colour-coded by their community, instead
+ * of hiding inside cluster discs until the leaf rung. Opt-in and inert without
+ * `pageRank` data, so every existing caller and fixture is unchanged by
+ * default.
+ */
+export interface ClusterLevelOptions {
+  /** How many top-PageRank nodes to pin. 0 / undefined disables the feature. */
+  pinnedNodeCount?: number
+}
+
+/**
+ * The pinned-node half of a level view: the real nodes with the best PageRank
+ * rank values, stamped with their community at `level` so they take the same
+ * palette colour as their parent disc, plus (a) the original links between
+ * pinned nodes and (b) one membership link per pinned node to its parent disc,
+ * which is what keeps them placed in the force layout instead of drifting
+ * free. Nodes without PageRank data or without a community at this level are
+ * skipped silently.
+ */
+function buildPinnedNodes(
+  graphData: NormalizedGraphData,
+  clusterLevels: GraphClusterLevel[],
+  level: number,
+  levelView: NormalizedGraphData,
+  options: ClusterLevelOptions,
+): { nodes: GraphNode[]; links: NormalizedGraphLink[] } {
+  const count = options.pinnedNodeCount ?? 0
+  if (count <= 0 || level < 0) return { nodes: [], links: [] }
+  const currentLevel = getClusterLevel(clusterLevels, level)
+  if (!currentLevel) return { nodes: [], links: [] }
+
+  const ranked = graphData.nodes
+    .map((node, index) => ({ node, index }))
+    .filter(({ node }) => !isExpanderNode(node) && node.pageRank !== undefined)
+    .sort((a, b) => (a.node.pageRank ?? 0) - (b.node.pageRank ?? 0))
+    .slice(0, count)
+  if (ranked.length === 0) return { nodes: [], links: [] }
+
+  const visibleIds = new Set(levelView.nodes.map(node => node.id))
+  const nodes: GraphNode[] = []
+  for (const { node, index } of ranked) {
+    const community = currentLevel.membership[index]
+    // A member of no visible community at this level has no colour and no
+    // parent disc to hang from; skip rather than render an orphan.
+    if (community === undefined || !visibleIds.has(getClusterNodeId(level, community))) continue
+    nodes.push({
+      ...node,
+      community,
+      colorKey: `cluster:${level}:${community}`,
+    })
+  }
+  const keptIds = new Set(nodes.map(node => node.id))
+
+  const links: NormalizedGraphLink[] = []
+  graphData.links.forEach(link => {
+    const source = getEndpointId(link.source)
+    const target = getEndpointId(link.target)
+    if (keptIds.has(source) && keptIds.has(target) && source !== target) {
+      links.push({ source, target, label: link.label })
+    }
+  })
+  // Membership ties: one link per pinned node to its parent disc.
+  for (const node of nodes) {
+    if (node.community === undefined) continue
+    const parent = getClusterNodeId(level, node.community)
+    links.push({ source: node.id, target: parent, label: '' })
+  }
+  return { nodes, links }
+}
+
+/**
  * The ladder view: ONE whole level, with no drill filter at all — every cluster at `level`, and
  * every inter-cluster edge aggregated per ordered pair, INCLUDING pairs whose parents differ
  * (which no drill view can ever show, because a drill only ever displays one parent's children).
  * `level < 0` is the leaf view: the real nodes, stamped with their level-0 cluster.
+ *
+ * With `options.pinnedNodeCount > 0`, the top-PageRank real nodes ride along at every altitude,
+ * colour-coded by their community (see buildPinnedNodes). Bands do NOT carry pins — they are
+ * transitional crossfades built from the raw two-level union, where a duplicate id would break
+ * the union contract.
  *
  * At the coarsest level this returns exactly what `buildClusterDrillGraph(graphData, levels, [])`
  * returns — the root drill IS the coarsest whole level. That equivalence is what lets the zoom
@@ -269,8 +349,20 @@ export function buildClusterLevelGraph(
   graphData: NormalizedGraphData,
   clusterLevels: GraphClusterLevel[],
   level: number,
+  options: ClusterLevelOptions = {},
 ): NormalizedGraphData {
-  return buildClusterViewGraph(graphData, clusterLevels, EMPTY_CLUSTER_PATH, level)
+  const levelView = buildClusterViewGraph(graphData, clusterLevels, EMPTY_CLUSTER_PATH, level)
+  const pins = buildPinnedNodes(graphData, clusterLevels, level, levelView, options)
+  if (pins.nodes.length === 0) return levelView
+  const nodes = [...levelView.nodes, ...pins.nodes]
+  const links = [...levelView.links, ...pins.links]
+  return {
+    nodes,
+    links,
+    csr: buildGraphCsr({ nodes, links }),
+    clusterLevels: graphData.clusterLevels,
+    clusterDebug: graphData.clusterDebug,
+  }
 }
 
 /**

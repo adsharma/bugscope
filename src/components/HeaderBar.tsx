@@ -36,6 +36,9 @@ interface HeaderBarProps {
    */
   antigravity: boolean
   onToggleAntigravity: () => void
+  /** The Voronoi community underlay (docs/render-voronoi.md). */
+  voronoiEnabled: boolean
+  onToggleVoronoi: () => void
   onShowClusters: () => void
   onBreadcrumbClick: (index: number) => void
   onToggleClusterView: () => void
@@ -63,6 +66,8 @@ export function HeaderBar({
   onWheelNotchChange,
   antigravity,
   onToggleAntigravity,
+  voronoiEnabled,
+  onToggleVoronoi,
   onShowClusters,
   onBreadcrumbClick,
   onToggleClusterView,
@@ -125,6 +130,13 @@ export function HeaderBar({
             </button>
           </div>
         )}
+        <button
+          className={voronoiEnabled ? 'antigravity-toggle active' : 'antigravity-toggle'}
+          onClick={onToggleVoronoi}
+          title="Voronoi communities (Molnár et al., Sci Rep 2024): community-tinted Voronoi cells under the graph, with each community's highest-PageRank member ringed as its generator node."
+        >
+          Voronoi
+        </button>
         <button
           className={antigravity ? 'antigravity-toggle active' : 'antigravity-toggle'}
           onClick={onToggleAntigravity}
