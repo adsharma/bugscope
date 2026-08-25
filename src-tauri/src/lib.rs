@@ -188,8 +188,12 @@ const SUMMARY_LINK_LABEL: &str = "related";
 const NODE_SEARCH_SCAN_LIMIT: usize = 10_000;
 const SEARCH_RESULT_LIMIT: usize = 30;
 const SEARCH_NEIGHBOR_LIMIT: usize = 24;
+/// Sanity guard only, NOT a target: the hierarchy loop runs until natural
+/// convergence (a level stops refining or fewer than two clusters remain),
+/// which for real graphs stops far below this. It exists so a pathological
+/// input can never spin the aggregation loop forever.
 #[cfg(feature = "icebug-analytics")]
-const CLUSTER_LEVEL_LIMIT: usize = 3;
+const MAX_CLUSTER_LEVELS: usize = 32;
 const LLM_CLUSTER_SAMPLE_SIZE: usize = 15;
 const LLM_CLUSTER_NAME_LIMIT: usize = 24;
 const EXPANDER_PREFIX: &str = "__expand__:";
@@ -1042,12 +1046,20 @@ fn cluster_debug(
     }
 }
 
+/// How the base (level-0) partition was obtained, for the debug message.
+#[cfg(feature = "icebug-analytics")]
+enum ClusterBaseSource {
+    Leiden,
+    Sidecar,
+}
+
 #[cfg(feature = "icebug-analytics")]
 fn compute_cluster_levels(
     nodes: &[GraphNode],
     links: &[GraphLink],
     llm_config: Option<&LlmClusterNamingConfig>,
     llm_name_budget: &mut usize,
+    sidecar_communities: Option<&HashMap<u64, u64>>,
 ) -> (Option<Vec<GraphClusterLevel>>, GraphClusterDebug) {
     let node_count = nodes.len();
     if node_count < 2 {
@@ -1106,25 +1118,56 @@ fn compute_cluster_levels(
         );
     }
 
-    let level_zero_raw = match leiden_membership(node_count, &csr) {
-        Ok(membership) => membership,
-        Err(err) => {
-            return (
-                None,
-                cluster_debug(
-                    true,
-                    "error",
-                    format!("Leiden failed: {err}"),
-                    node_count,
-                    links.len(),
-                    undirected_edge_count,
-                    0,
-                    0,
-                ),
-            );
+    // Base partition. When a precomputed communities sidecar covers every
+    // visible node (matched through each node's rowid == csr_index), use it as
+    // level 0 directly and never build the in-memory Leiden graph at all — on
+    // a billion-edge graph that is the difference between a sidecar read and
+    // a multi-gigabyte clustering run. Any node without a sidecar row falls
+    // back to computing the partition with Leiden as before. Expander nodes
+    // have no csr_index of their own; they inherit their parent's community so
+    // they land in the same disc as the node they hang off.
+    let sidecar_membership_of = |node: &GraphNode| -> Option<u64> {
+        let sidecar = sidecar_communities?;
+        if node.id.starts_with(EXPANDER_PREFIX) {
+            let parent_index = node
+                .expand_node_id
+                .as_ref()?
+                .rsplit_once(':')?
+                .1
+                .parse::<u64>()
+                .ok();
+            return parent_index.and_then(|index| sidecar.get(&index).copied());
+        }
+        // Only DB-backed nodes carry a csr_index in their rowid.
+        node.table_id?;
+        sidecar.get(&node.rowid?).copied()
+    };
+    let sidecar_base: Option<Vec<u64>> = nodes.iter().map(sidecar_membership_of).collect();
+    let (level_zero, base_source) = match sidecar_base {
+        Some(membership) => (membership, ClusterBaseSource::Sidecar),
+        None => {
+            let level_zero_raw = match leiden_membership(node_count, &csr) {
+                Ok(membership) => membership,
+                Err(err) => {
+                    return (
+                        None,
+                        cluster_debug(
+                            true,
+                            "error",
+                            format!("Leiden failed: {err}"),
+                            node_count,
+                            links.len(),
+                            undirected_edge_count,
+                            0,
+                            0,
+                        ),
+                    );
+                }
+            };
+            let (level_zero, _) = remap_membership(&level_zero_raw);
+            (level_zero, ClusterBaseSource::Leiden)
         }
     };
-    let (level_zero, _) = remap_membership(&level_zero_raw);
     let mut levels = Vec::new();
     levels.push(GraphClusterLevel {
         level: 0,
@@ -1137,7 +1180,10 @@ fn compute_cluster_levels(
     let mut current_links = links.to_vec();
     let mut current_node_index = node_index;
 
-    for level in 1..CLUSTER_LEVEL_LIMIT {
+    // No fixed level count: aggregate until the partition stops refining
+    // (the loop's own break conditions), bounded only by MAX_CLUSTER_LEVELS
+    // as an infinite-loop guard.
+    for level in 1..MAX_CLUSTER_LEVELS {
         let (cluster_count, aggregate_links) =
             aggregate_cluster_edges(&graph_membership, &current_links, &current_node_index);
         if cluster_count < 2
@@ -1214,8 +1260,12 @@ fn compute_cluster_levels(
         .first()
         .map(|level| level.clusters.len())
         .unwrap_or_default();
+    let source_phrase = match base_source {
+        ClusterBaseSource::Leiden => "Leiden",
+        ClusterBaseSource::Sidecar => "precomputed communities sidecar (Leiden skipped)",
+    };
     let message = format!(
-        "Leiden produced {level_count} level(s), with {cluster_count} cluster(s) at level 0 from {node_count} visible node(s), {edge_count} directed edge(s), {undirected_edge_count} undirected edge(s).",
+        "{source_phrase} produced {level_count} level(s), with {cluster_count} cluster(s) at level 0 from {node_count} visible node(s), {edge_count} directed edge(s), {undirected_edge_count} undirected edge(s).",
         edge_count = links.len(),
     );
 
@@ -1240,6 +1290,7 @@ fn compute_cluster_levels(
     links: &[GraphLink],
     _llm_config: Option<&LlmClusterNamingConfig>,
     _llm_name_budget: &mut usize,
+    _sidecar_communities: Option<&HashMap<u64, u64>>,
 ) -> (Option<Vec<GraphClusterLevel>>, GraphClusterDebug) {
     (
         None,
@@ -1261,6 +1312,21 @@ fn graph_data(
     links: Vec<GraphLink>,
     llm_config: Option<&LlmClusterNamingConfig>,
     context: &str,
+) -> GraphData {
+    graph_data_with_sidecar_communities(nodes, links, llm_config, context, None)
+}
+
+/// Same as [`graph_data`], but with an optional precomputed community
+/// membership map (csr_index → community id, read from a communities.lbdb
+/// sidecar). When every node carries a rowid found in the map, clustering
+/// starts from that partition instead of running Leiden over the visible
+/// graph; higher levels are still discovered automatically on top of it.
+fn graph_data_with_sidecar_communities(
+    nodes: Vec<GraphNode>,
+    links: Vec<GraphLink>,
+    llm_config: Option<&LlmClusterNamingConfig>,
+    context: &str,
+    sidecar_communities: Option<&HashMap<u64, u64>>,
 ) -> GraphData {
     eprintln!(
         "Graph data [{context}]: building response for {} node(s), {} edge(s); visible LLM cluster naming {}.",
@@ -1295,7 +1361,7 @@ fn graph_data(
         .ok();
     let mut llm_name_budget = LLM_CLUSTER_NAME_LIMIT;
     let (cluster_levels, cluster_debug) =
-        compute_cluster_levels(&nodes, &links, None, &mut llm_name_budget);
+        compute_cluster_levels(&nodes, &links, None, &mut llm_name_budget, sidecar_communities);
     eprintln!("Cluster debug [{context}]: {}", cluster_debug.message);
     GraphData {
         nodes,
@@ -1924,6 +1990,52 @@ fn find_pagerank_db(db_path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Locate a precomputed communities sidecar database for `db_path`, using the
+/// same layout rules as [`find_pagerank_db`]: next to the graph DB, then in a
+/// subdirectory named after it (`wikidata.lbdb` → `wikidata/communities.lbdb`).
+fn find_communities_db(db_path: &Path) -> Option<PathBuf> {
+    let dir = db_path.parent()?;
+    let stem = db_path.file_stem()?.to_string_lossy().into_owned();
+    for candidate in [
+        dir.join("communities.lbdb"),
+        dir.join(&stem).join("communities.lbdb"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// csr_index → community id rows from the communities sidecar's `communities`
+/// table (`id INT64`, `community INT64`), read only for the requested
+/// csr_index values in chunked IN-lists — never a full scan of the sidecar, so
+/// memory stays proportional to the visible graph, not the 90M-row corpus.
+fn read_communities(conn: &Connection, ids: &[u64]) -> Result<HashMap<u64, u64>, String> {
+    const CHUNK: usize = 500;
+    let mut result = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(CHUNK) {
+        let id_list = chunk
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut query = conn
+            .query(&format!(
+                "MATCH (c:communities) WHERE c.id IN [{id_list}] RETURN c.id, c.community"
+            ))
+            .map_err(|e| format!("Communities query failed: {e}"))?;
+        for row in &mut query {
+            if let (Some(Value::Int64(id)), Some(Value::Int64(community))) =
+                (row.first(), row.get(1))
+            {
+                result.insert(*id as u64, *community as u64);
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Top-K rows of the sidecar pagerank table. Rank 1 is the most important
 /// node; the ORDER BY ... LIMIT is served from column statistics, so this is
 /// fast even at 90M+ rows.
@@ -1944,33 +2056,24 @@ fn read_top_pagerank(conn: &Connection, k: usize) -> Result<Vec<(u64, u64)>, Str
     Ok(rows)
 }
 
-/// Build the summary GraphData: top-K PageRank nodes plus the edges induced on
-/// that set. One prepared primary-key lookup per node fetches the node row and
-/// its out-edges together; targets outside the top-K set are dropped in Rust.
-/// Cluster levels are computed over the summary, giving the high-level
-/// "top clusters" view without ever touching the full edge list.
-fn build_summary_graph(
+/// Fetch summary-view nodes (qid/name/rank) for an explicit csr_index list
+/// plus all edges whose source is in that list and whose target also is.
+/// Shared by the initial top-K build ([`build_summary_graph`]) and by
+/// summary-space expansion (`expand_node`), which passes visible ∪ new ids so
+/// the response can replace the client's whole picture in one payload.
+fn summary_nodes_and_edges(
     main_conn: &Connection,
-    pr_conn: &Connection,
-    k: usize,
-    llm_config: Option<&LlmClusterNamingConfig>,
-) -> Result<GraphData, String> {
+    pr_conn: Option<&Connection>,
+    ids: &[u64],
+) -> Result<(Vec<GraphNode>, Vec<GraphLink>), String> {
     let started = std::time::Instant::now();
-    let top = read_top_pagerank(pr_conn, k)?;
-    if top.is_empty() {
-        return Err("PageRank sidecar has no rows".to_string());
-    }
-    let selected: HashSet<u64> = top.iter().map(|(node_id, _)| *node_id).collect();
-    let id_list = top
-        .iter()
-        .map(|(node_id, _)| node_id.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
+    let id_list = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+    let selected: HashSet<u64> = ids.iter().copied().collect();
 
     // Batched lookups. Per-node prepared statements cost ~20ms each on this
     // database (and STRING property reads ~380ms each!), while IN-list scans
     // over the same ids take seconds total.
-    let mut info: HashMap<u64, (Option<i64>, String)> = HashMap::with_capacity(top.len());
+    let mut info: HashMap<u64, (Option<i64>, String)> = HashMap::with_capacity(ids.len());
     let mut main_table_id = None;
     {
         let mut result = main_conn
@@ -1998,6 +2101,27 @@ fn build_summary_graph(
     let Some(main_table_id) = main_table_id else {
         return Err("Graph database has no wikidata_node rows".to_string());
     };
+
+    // PageRank ranks for exactly these ids (rank 1 = most important). Nodes
+    // absent from the sidecar simply have no rank.
+    let mut ranks: HashMap<u64, u64> = HashMap::with_capacity(ids.len());
+    if let Some(pr_conn) = pr_conn {
+        for chunk in ids.chunks(500) {
+            let chunk_list = chunk.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+            let mut result = pr_conn
+                .query(&format!(
+                    "MATCH (p:page_rank) WHERE p.node_id IN [{chunk_list}] RETURN p.node_id, p.rank"
+                ))
+                .map_err(|e| format!("PageRank rank fetch failed: {e}"))?;
+            for row in &mut result {
+                if let (Some(Value::Int64(node_id)), Some(Value::Int64(rank))) =
+                    (row.first(), row.get(1))
+                {
+                    ranks.insert(*node_id as u64, *rank as u64);
+                }
+            }
+        }
+    }
 
     let mut links = Vec::new();
     let mut seen_links = HashSet::new();
@@ -2029,8 +2153,8 @@ fn build_summary_graph(
         }
     }
 
-    let mut nodes = Vec::with_capacity(top.len());
-    for (node_id, rank) in &top {
+    let mut nodes = Vec::with_capacity(ids.len());
+    for node_id in ids {
         let (qid, name) = info.get(node_id).cloned().unwrap_or((None, String::new()));
         nodes.push(GraphNode {
             id: format!("{main_table_id}:{node_id}"),
@@ -2047,7 +2171,7 @@ fn build_summary_graph(
             table_id: Some(main_table_id),
             rowid: Some(*node_id),
             community: None,
-            page_rank: Some(*rank as f32),
+            page_rank: ranks.get(node_id).map(|rank| *rank as f32),
             expansion_kind: None,
             expand_node_id: None,
             offset: None,
@@ -2056,12 +2180,66 @@ fn build_summary_graph(
         });
     }
     eprintln!(
+        "Summary graph [summary_nodes_and_edges]: {} node(s), {} edge(s) in {:?}",
+        nodes.len(),
+        links.len(),
+        started.elapsed()
+    );
+    Ok((nodes, links))
+}
+
+/// Build the initial summary GraphData: top-K PageRank nodes plus the edges
+/// induced on that set. Cluster levels come from the communities.lbdb sidecar
+/// when present (no Leiden at load time); otherwise Leiden runs over the
+/// summary, giving the high-level "top clusters" view without ever touching
+/// the full edge list.
+fn build_summary_graph(
+    main_conn: &Connection,
+    pr_conn: &Connection,
+    com_conn: Option<&Connection>,
+    k: usize,
+    llm_config: Option<&LlmClusterNamingConfig>,
+) -> Result<GraphData, String> {
+    let started = std::time::Instant::now();
+    let top = read_top_pagerank(pr_conn, k)?;
+    let top_ids: Vec<u64> = top.iter().map(|(id, _)| *id).collect();
+    if top.is_empty() {
+        return Err("PageRank sidecar has no rows".to_string());
+    }
+
+    let com_map = match com_conn {
+        Some(conn) => match read_communities(conn, &top_ids) {
+            Ok(map) => Some(map),
+            Err(error) => {
+                eprintln!("Communities sidecar read failed ({error}); clustering with Leiden");
+                None
+            }
+        },
+        None => None,
+    };
+    let (mut nodes, links) = summary_nodes_and_edges(main_conn, Some(pr_conn), &top_ids)?;
+    // Stamp each node with its community for direct rendering even before any
+    // cluster level exists.
+    if let Some(com_map) = com_map.as_ref() {
+        for node in &mut nodes {
+            if let Some(rowid) = node.rowid {
+                node.community = com_map.get(&rowid).copied();
+            }
+        }
+    }
+    eprintln!(
         "Summary graph [get_graph_summary]: {} node(s), {} edge(s) in {:?}",
         nodes.len(),
         links.len(),
         started.elapsed()
     );
-    Ok(graph_data(nodes, links, llm_config, "get_graph_summary"))
+    Ok(graph_data_with_sidecar_communities(
+        nodes,
+        links,
+        llm_config,
+        "get_graph_summary",
+        com_map.as_ref(),
+    ))
 }
 
 /// Build (or fetch from cache) the session graph for a database: PageRank
@@ -2082,6 +2260,7 @@ fn load_graph(
     let db_path = PathBuf::from(&db_info.path);
     let built = match find_pagerank_db(&db_path) {
         Some(pr_path) => {
+            let com_path = find_communities_db(&db_path);
             let attempted = (|| -> Result<GraphData, String> {
                 let main_db = Database::new(&db_info.path, SystemConfig::default())
                     .map_err(|e| format!("Failed to open database: {e}"))?;
@@ -2091,7 +2270,33 @@ fn load_graph(
                     .map_err(|e| format!("Failed to open PageRank sidecar: {e}"))?;
                 let pr_conn = Connection::new(&pr_db)
                     .map_err(|e| format!("Failed to open PageRank connection: {e}"))?;
-                build_summary_graph(&main_conn, &pr_conn, SUMMARY_TOP_K, llm_config)
+                // Optional third sidecar: precomputed Leiden communities, so
+                // loading never has to cluster anything itself. The Database
+                // is declared before (and outlives) its borrowed Connection.
+                let com_db = match com_path {
+                    Some(ref com_path) => Some(
+                        Database::new(com_path.to_string_lossy().as_ref(), SystemConfig::default())
+                            .map_err(|e| format!("Failed to open communities sidecar: {e}"))?,
+                    ),
+                    None => None,
+                };
+                let com_conn = match com_db.as_ref() {
+                    Some(com_db) => Some(
+                        Connection::new(com_db)
+                            .map_err(|e| format!("Failed to open communities connection: {e}"))?,
+                    ),
+                    None => None,
+                };
+                if com_path.is_some() {
+                    eprintln!("Communities sidecar found; clustering will skip Leiden");
+                }
+                build_summary_graph(
+                    &main_conn,
+                    &pr_conn,
+                    com_conn.as_ref(),
+                    SUMMARY_TOP_K,
+                    llm_config,
+                )
             })();
             match attempted {
                 Ok(graph) => graph,
@@ -2285,6 +2490,174 @@ fn get_node_neighborhood(
     ))
 }
 
+/// Parse a summary-view node id (`"{table_id}:{csr_index}"`) into its
+/// csr_index. Returns None for expander/cluster ids or anything else that is
+/// not in summary id space.
+fn parse_summary_node_id(node_id: &str) -> Option<u64> {
+    let (_, index) = node_id.rsplit_once(':')?;
+    if node_id.starts_with(EXPANDER_PREFIX) || node_id.starts_with("__cluster__:") {
+        return None;
+    }
+    index.parse::<u64>().ok()
+}
+
+/// Cap on how many neighbor csr_indexes one expansion may collect from the
+/// full graph before paging. Purely a memory guard for hub nodes; real
+/// batches are EXPAND_BATCH_SIZE.
+const SUMMARY_EXPAND_NEIGHBOR_CAP: usize = 100_000;
+
+/// Expansion in summary (PageRank sidecar) space: neighbors come straight
+/// from the database by csr_index — both directions — so navigation can leave
+/// the induced top-K subgraph and keep walking into the lower-PageRank bulk
+/// of the graph. The response is the FULL replacement picture (all visible
+/// nodes plus the new batch, all edges among them), same contract as the
+/// legacy path; communities and PageRank ride along from their sidecars.
+fn expand_node_from_summary(
+    db_path: &str,
+    node_id: &str,
+    visible_node_ids: &[String],
+    offset: usize,
+    llm_config: Option<&LlmClusterNamingConfig>,
+) -> Result<GraphData, String> {
+    let started = std::time::Instant::now();
+    let focus = parse_summary_node_id(node_id)
+        .ok_or_else(|| format!("Not a summary-space node id: {node_id}"))?;
+
+    let main_db = Database::new(db_path, SystemConfig::default())
+        .map_err(|e| format!("Failed to open database: {e}"))?;
+    let main_conn =
+        Connection::new(&main_db).map_err(|e| format!("Failed to create connection: {e}"))?;
+
+    // Neighbors of the focus node in BOTH directions, from the full graph.
+    let mut neighbor_set: HashSet<u64> = HashSet::new();
+    for query in [
+        format!(
+            "MATCH (a:wikidata_node)-[r]->(b) WHERE a.csr_index = {focus} \
+             RETURN offset(id(b)) LIMIT {SUMMARY_EXPAND_NEIGHBOR_CAP}"
+        ),
+        format!(
+            "MATCH (a)-[r]->(b:wikidata_node) WHERE b.csr_index = {focus} \
+             RETURN offset(id(a)) LIMIT {SUMMARY_EXPAND_NEIGHBOR_CAP}"
+        ),
+    ] {
+        let mut result = main_conn
+            .query(&query)
+            .map_err(|e| format!("Expansion neighbor fetch failed: {e}"))?;
+        for row in &mut result {
+            if let Some(Value::Int64(neighbor)) = row.first() {
+                let neighbor = *neighbor as u64;
+                if neighbor != focus {
+                    neighbor_set.insert(neighbor);
+                }
+            }
+        }
+    }
+
+    let visible: HashSet<u64> = visible_node_ids.iter().filter_map(|id| parse_summary_node_id(id)).collect();
+    let mut candidates: Vec<u64> = neighbor_set
+        .iter()
+        .copied()
+        .filter(|id| !visible.contains(id))
+        .collect();
+    candidates.sort_unstable();
+
+    let selected: Vec<u64> = candidates
+        .iter()
+        .skip(offset)
+        .take(EXPAND_BATCH_SIZE)
+        .copied()
+        .collect();
+    if selected.is_empty() {
+        return Err(format!("No more neighbors of {node_id} left to reveal"));
+    }
+    let next_offset = offset + selected.len();
+    let remaining = candidates.len().saturating_sub(next_offset);
+
+    // Rebuild the WHOLE picture: everything visible plus the new batch.
+    let mut all_ids: Vec<u64> = visible.clone().into_iter().collect::<HashSet<u64>>().into_iter().collect();
+    all_ids.extend(selected.iter().copied());
+    all_ids.sort_unstable();
+
+    // Sidecars: PageRank ranks for display, precomputed communities so no
+    // Leiden runs over the enlarged picture either. Each Database is declared
+    // before (and outlives) its borrowed Connection.
+    let pr_db = match find_pagerank_db(Path::new(db_path)) {
+        Some(pr_path) => Some(
+            Database::new(pr_path.to_string_lossy().as_ref(), SystemConfig::default())
+                .map_err(|e| format!("Failed to open PageRank sidecar: {e}"))?,
+        ),
+        None => None,
+    };
+    let pr_conn = match pr_db.as_ref() {
+        Some(pr_db) => Some(
+            Connection::new(pr_db)
+                .map_err(|e| format!("Failed to open PageRank connection: {e}"))?,
+        ),
+        None => None,
+    };
+    let com_db = match find_communities_db(Path::new(db_path)) {
+        Some(ref com_path) => Some(
+            Database::new(com_path.to_string_lossy().as_ref(), SystemConfig::default())
+                .map_err(|e| format!("Failed to open communities sidecar: {e}"))?,
+        ),
+        None => None,
+    };
+    let com_conn = match com_db.as_ref() {
+        Some(com_db) => Some(
+            Connection::new(com_db)
+                .map_err(|e| format!("Failed to open communities connection: {e}"))?,
+        ),
+        None => None,
+    };
+
+    // Dummy connection is never needed: ids always contains at least the
+    // focus node's visible set.
+    let (mut nodes, mut links) = summary_nodes_and_edges(&main_conn, pr_conn.as_ref(), &all_ids)?;
+
+    let com_map = match com_conn.as_ref() {
+        Some(conn) => match read_communities(conn, &all_ids) {
+            Ok(map) => Some(map),
+            Err(error) => {
+                eprintln!("Communities sidecar read failed ({error}); clustering with Leiden");
+                None
+            }
+        },
+        None => None,
+    };
+    if let Some(com_map) = com_map.as_ref() {
+        for node in &mut nodes {
+            if let Some(rowid) = node.rowid {
+                node.community = com_map.get(&rowid).copied();
+            }
+        }
+    }
+
+    // The expander hangs off the focus node and pages through what remains.
+    if remaining > 0 {
+        let expander = make_expander_node(node_id, remaining, next_offset);
+        links.push(GraphLink {
+            source: node_id.to_string(),
+            target: expander.id.clone(),
+            label: "more".to_string(),
+        });
+        nodes.push(expander);
+    }
+
+    eprintln!(
+        "Summary expansion [expand_node]: {} candidate(s), revealed {} in {:?}",
+        candidates.len(),
+        selected.len(),
+        started.elapsed()
+    );
+    Ok(graph_data_with_sidecar_communities(
+        nodes,
+        links,
+        llm_config,
+        "expand_node_from_summary",
+        com_map.as_ref(),
+    ))
+}
+
 #[tauri::command]
 fn expand_node(
     state: State<AppState>,
@@ -2296,6 +2669,19 @@ fn expand_node(
 ) -> Result<GraphData, String> {
     let databases = get_all_databases(&state);
     let db_info = databases.get(id).ok_or("Database not found")?;
+
+    // Summary space: when this session loaded as a PageRank summary, expand
+    // against the REAL graph by csr_index so navigation can reach beyond the
+    // top-K induced subgraph. Otherwise use the truncated-scan legacy path.
+    if find_pagerank_db(Path::new(&db_info.path)).is_some() {
+        return expand_node_from_summary(
+            &db_info.path,
+            &node_id,
+            &visible_node_ids,
+            offset.unwrap_or(0),
+            llm_config.as_ref(),
+        );
+    }
 
     let db = Database::new(&db_info.path, SystemConfig::default())
         .map_err(|e| format!("Failed to open database: {}", e))?;
@@ -2506,6 +2892,17 @@ mod tests {
         assert_eq!(ids, ["a", "b", "c"]);
     }
 
+    #[test]
+    fn parse_summary_node_id_accepts_only_table_index_ids() {
+        assert_eq!(parse_summary_node_id("3:917504"), Some(917504));
+        assert_eq!(parse_summary_node_id("12:0"), Some(0));
+        // Expander / cluster / garbage ids are not summary-space.
+        assert_eq!(parse_summary_node_id("__expand__:node:3:917504:8"), None);
+        assert_eq!(parse_summary_node_id("__cluster__:0:5"), None);
+        assert_eq!(parse_summary_node_id("3:notanumber"), None);
+        assert_eq!(parse_summary_node_id("nocolon"), None);
+    }
+
     /// End-to-end summary build against the local wikidata fixtures:
     /// `wikidata/wikidata.lbdb` + `wikidata/page_rank.lbdb`. Ignored by default
     /// (22GB fixture); run with:
@@ -2528,18 +2925,42 @@ mod tests {
         .expect("open sidecar");
         let pr_conn = Connection::new(&pr_db).expect("pr conn");
 
-        // Sibling sidecar found next to the DB; bare path without one → None.
+        // Sibling sidecars found next to the DB; bare path without one → None.
         assert_eq!(
             find_pagerank_db(Path::new("../wikidata/wikidata.lbdb")),
             Some(PathBuf::from("../wikidata/page_rank.lbdb"))
         );
         assert_eq!(find_pagerank_db(Path::new("../ai_investments.lbdb")), None);
+        assert_eq!(
+            find_communities_db(Path::new("../wikidata/wikidata.lbdb")),
+            Some(PathBuf::from("../wikidata/communities.lbdb"))
+        );
+        assert_eq!(find_communities_db(Path::new("../ai_investments.lbdb")), None);
 
-        let graph = build_summary_graph(&main_conn, &pr_conn, SUMMARY_TOP_K, None)
+        // Communities sidecar: every top-K node has a precomputed community.
+        let top = read_top_pagerank(&pr_conn, SUMMARY_TOP_K).expect("top pagerank");
+        let top_ids: Vec<u64> = top.iter().map(|(id, _)| *id).collect();
+        let com_db = Database::new(
+            root.join("../wikidata/communities.lbdb").to_str().unwrap(),
+            SystemConfig::default(),
+        )
+        .expect("open communities sidecar");
+        let com_conn = Connection::new(&com_db).expect("com conn");
+        let com_map = read_communities(&com_conn, &top_ids).expect("read communities");
+        assert_eq!(com_map.len(), SUMMARY_TOP_K, "sidecar must cover every top node");
+
+        let graph = build_summary_graph(&main_conn, &pr_conn, Some(&com_conn), SUMMARY_TOP_K, None)
             .expect("summary build");
         assert_eq!(graph.nodes.len(), SUMMARY_TOP_K);
         assert!(!graph.links.is_empty(), "induced edges missing");
         assert!(graph.nodes.iter().all(|node| node.page_rank.is_some()));
+        assert!(graph.nodes.iter().all(|node| node.community.is_some()));
+        // Sidecar communities present ⇒ level 0 came from the sidecar, not Leiden.
+        let debug_message = graph.cluster_debug.message;
+        assert!(
+            debug_message.contains("precomputed communities sidecar"),
+            "unexpected debug message: {debug_message}"
+        );
         // graph_data sorts nodes by id; verify and check link resolvability.
         let ids: Vec<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
         let mut sorted = ids.clone();
@@ -2557,6 +2978,158 @@ mod tests {
         }
         let bytes = link_indices_to_arrow_ipc(&graph.nodes, &graph.links).expect("ipc");
         assert!(!bytes.is_empty());
+    }
+
+    /// Read the table id off the first row (`id(a)`) of a result set.
+    fn row_table_id(result: &mut lbug::QueryResult<'_>) -> Option<u64> {
+        for row in result {
+            if let Some(Value::InternalID(internal_id)) = row.first() {
+                return Some(internal_id.table_id);
+            }
+        }
+        None
+    }
+
+    /// End-to-end summary-space expansion against the local wikidata
+    /// fixtures: expanding a top-K node must reveal neighbors from OUTSIDE
+    /// the induced top-K subgraph (the full graph is reachable). Ignored by
+    /// default; run with:
+    ///   LD_LIBRARY_PATH=liblbug cargo test --release -- \
+    ///     --ignored summary_expansion_reaches_beyond_top_k
+    #[test]
+    #[ignore]
+    fn summary_expansion_reaches_beyond_top_k() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let db_path = root.join("../wikidata/wikidata.lbdb");
+        let main_db = Database::new(db_path.to_str().unwrap(), SystemConfig::default())
+            .expect("open main");
+        let main_conn = Connection::new(&main_db).expect("main conn");
+        let pr_db = Database::new(
+            root.join("../wikidata/page_rank.lbdb").to_str().unwrap(),
+            SystemConfig::default(),
+        )
+        .expect("open sidecar");
+        let pr_conn = Connection::new(&pr_db).expect("pr conn");
+        let com_db = Database::new(
+            root.join("../wikidata/communities.lbdb").to_str().unwrap(),
+            SystemConfig::default(),
+        )
+        .expect("open communities sidecar");
+        let com_conn = Connection::new(&com_db).expect("com conn");
+
+        // Pick the highest-rank node that has at least EXPAND_BATCH_SIZE + 1
+        // neighbors outside the top-K set, so there is something to reveal.
+        let top = read_top_pagerank(&pr_conn, SUMMARY_TOP_K).expect("top pagerank");
+        let selected: HashSet<u64> = top.iter().map(|(id, _)| *id).collect();
+        let mut focus = None;
+        for (node_id, _) in &top {
+            let mut outside = 0usize;
+            for query in [
+                format!("MATCH (a:wikidata_node)-[r]->(b) WHERE a.csr_index = {node_id} RETURN offset(id(b)) LIMIT 64"),
+                format!("MATCH (a)-[r]->(b:wikidata_node) WHERE b.csr_index = {node_id} RETURN offset(id(a)) LIMIT 64"),
+            ] {
+                let mut result = main_conn.query(&query).expect("neighbor scan");
+                for row in &mut result {
+                    if let Some(Value::Int64(neighbor)) = row.first() {
+                        if !selected.contains(&(*neighbor as u64)) {
+                            outside += 1;
+                        }
+                    }
+                }
+            }
+            if outside > EXPAND_BATCH_SIZE {
+                focus = Some(*node_id);
+                break;
+            }
+        }
+        let focus = focus.expect("no hub node with outside neighbors in top-K");
+        // Derive the summary id prefix ("{table_id}:{csr_index}") from the DB
+        // instead of assuming a table id.
+        let table_id = {
+            let mut result = main_conn
+                .query(&format!(
+                    "MATCH (a:wikidata_node) WHERE a.csr_index = {focus} RETURN id(a)"
+                ))
+                .expect("table id lookup");
+            match row_table_id(&mut result) {
+                Some(table_id) => table_id,
+                None => panic!("focus row vanished"),
+            }
+        };
+        let focus_id = format!("{table_id}:{focus}");
+        // Visible set: a handful of OTHER top-K nodes plus the focus itself.
+        let visible_ids: Vec<String> = top
+            .iter()
+            .skip(6)
+            .take(4)
+            .map(|(id, _)| format!("{table_id}:{id}"))
+            .chain([focus_id.clone()])
+            .collect();
+        let visible_distinct: HashSet<u64> = visible_ids
+            .iter()
+            .filter_map(|id| parse_summary_node_id(id))
+            .collect();
+
+        let graph = expand_node_from_summary(
+            db_path.to_str().unwrap(),
+            &focus_id,
+            &visible_ids,
+            0,
+            None,
+        )
+        .expect("summary expansion");
+
+        // The picture is visible ∪ batch: every distinct visible id plus the
+        // new batch of real nodes, plus exactly one expander paging the rest.
+        let node_ids: HashSet<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(
+            graph.nodes.len(),
+            visible_distinct.len() + EXPAND_BATCH_SIZE + 1
+        );
+        assert!(node_ids.contains(focus_id.as_str()), "focus missing");
+        // New nodes come from OUTSIDE the visible picture; at least some must
+        // also be outside the whole top-K selection — otherwise navigation
+        // could never leave the induced subgraph.
+        let new_nodes: Vec<&GraphNode> = graph
+            .nodes
+            .iter()
+            .filter(|n| {
+                !visible_ids.contains(&n.id)
+                    && !n.id.starts_with(EXPANDER_PREFIX)
+            })
+            .collect();
+        assert_eq!(new_nodes.len(), EXPAND_BATCH_SIZE, "batch size mismatch");
+        let outside_top_k = new_nodes
+            .iter()
+            .filter(|n| !selected.contains(&parse_summary_node_id(&n.id).unwrap_or(u64::MAX)))
+            .count();
+        assert!(
+            outside_top_k > 0,
+            "expansion never left the top-K induced subgraph"
+        );
+        // Every link endpoint resolves; every new node carries rank + community.
+        for link in &graph.links {
+            assert!(node_ids.contains(link.source.as_str()));
+            assert!(node_ids.contains(link.target.as_str()));
+        }
+        let expanded_ids: Vec<u64> = graph
+            .nodes
+            .iter()
+            .filter(|n| !visible_ids.contains(&n.id) && !n.id.starts_with(EXPANDER_PREFIX))
+            .filter_map(|n| parse_summary_node_id(&n.id))
+            .collect();
+        let com_map = read_communities(&com_conn, &expanded_ids).expect("com lookup");
+        for node in graph.nodes.iter().filter(|n| expanded_ids.contains(&parse_summary_node_id(&n.id).unwrap_or(u64::MAX))) {
+            assert!(node.page_rank.is_some(), "new node without rank: {}", node.id);
+            assert_eq!(
+                node.community,
+                com_map.get(&parse_summary_node_id(&node.id).unwrap()).copied(),
+                "community mismatch for {}",
+                node.id
+            );
+        }
+        // Clustering ran over the enlarged picture using the sidecar.
+        assert!(graph.cluster_debug.message.contains("precomputed communities sidecar"));
     }
 
     #[test]
