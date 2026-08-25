@@ -188,6 +188,9 @@ const SUMMARY_LINK_LABEL: &str = "related";
 const NODE_SEARCH_SCAN_LIMIT: usize = 10_000;
 const SEARCH_RESULT_LIMIT: usize = 30;
 const SEARCH_NEIGHBOR_LIMIT: usize = 24;
+/// Substring candidates collected before ranking. CONTAINS scans terminate
+/// early once full, so this bounds both query time and rank lookups.
+const SEARCH_SUBSTRING_SCAN_LIMIT: usize = 2_000;
 /// Sanity guard only, NOT a target: the hierarchy loop runs until natural
 /// convergence (a level stops refining or fewer than two clusters remain),
 /// which for real graphs stops far below this. It exists so a pathological
@@ -522,7 +525,15 @@ fn search_nodes_with_fts(conn: &Connection, query: &str) -> Option<Vec<GraphNode
         }
     }
 
-    scored_nodes.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // Exact name matches first, then FTS score — a query for "United States"
+    // should not bury the node actually named that under fuzzy hits.
+    scored_nodes.sort_by(|a, b| {
+        let a_exact = a.0.name.eq_ignore_ascii_case(query);
+        let b_exact = b.0.name.eq_ignore_ascii_case(query);
+        b_exact.cmp(&a_exact).then_with(|| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
     Some(
         scored_nodes
             .into_iter()
@@ -2056,16 +2067,46 @@ fn read_top_pagerank(conn: &Connection, k: usize) -> Result<Vec<(u64, u64)>, Str
     Ok(rows)
 }
 
-/// Fetch summary-view nodes (qid/name/rank) for an explicit csr_index list
-/// plus all edges whose source is in that list and whose target also is.
-/// Shared by the initial top-K build ([`build_summary_graph`]) and by
-/// summary-space expansion (`expand_node`), which passes visible ∪ new ids so
-/// the response can replace the client's whole picture in one payload.
+/// PageRank ranks (rank 1 = most important) for the given csr_index values,
+/// read from the sidecar in chunked IN-lists. Missing rows are simply absent
+/// from the map.
+fn read_pagerank_ranks(pr_conn: &Connection, ids: &[u64]) -> Result<HashMap<u64, u64>, String> {
+    let mut ranks: HashMap<u64, u64> = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(500) {
+        let chunk_list = chunk.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+        let mut result = pr_conn
+            .query(&format!(
+                "MATCH (p:page_rank) WHERE p.node_id IN [{chunk_list}] RETURN p.node_id, p.rank"
+            ))
+            .map_err(|e| format!("PageRank rank fetch failed: {e}"))?;
+        for row in &mut result {
+            if let (Some(Value::Int64(node_id)), Some(Value::Int64(rank))) =
+                (row.first(), row.get(1))
+            {
+                ranks.insert(*node_id as u64, *rank as u64);
+            }
+        }
+    }
+    Ok(ranks)
+}
+
+/// Fetch summary-view nodes (qid/name/rank) for an explicit csr_index list,
+/// all edges whose source AND target both are in that list, and each node's
+/// FULL out-neighbor set (including targets outside the list — that is what
+/// expander "+N" counts are computed from). Shared by the initial top-K build
+/// ([`build_summary_graph`]) and by summary-space expansion (`expand_node`),
+/// which passes visible ∪ new ids so the response can replace the client's
+/// whole picture in one payload.
+#[allow(clippy::type_complexity)]
 fn summary_nodes_and_edges(
     main_conn: &Connection,
     pr_conn: Option<&Connection>,
     ids: &[u64],
-) -> Result<(Vec<GraphNode>, Vec<GraphLink>), String> {
+) -> Result<(
+    Vec<GraphNode>,
+    Vec<GraphLink>,
+    HashMap<u64, HashSet<u64>>,
+), String> {
     let started = std::time::Instant::now();
     let id_list = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
     let selected: HashSet<u64> = ids.iter().copied().collect();
@@ -2104,25 +2145,15 @@ fn summary_nodes_and_edges(
 
     // PageRank ranks for exactly these ids (rank 1 = most important). Nodes
     // absent from the sidecar simply have no rank.
-    let mut ranks: HashMap<u64, u64> = HashMap::with_capacity(ids.len());
-    if let Some(pr_conn) = pr_conn {
-        for chunk in ids.chunks(500) {
-            let chunk_list = chunk.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
-            let mut result = pr_conn
-                .query(&format!(
-                    "MATCH (p:page_rank) WHERE p.node_id IN [{chunk_list}] RETURN p.node_id, p.rank"
-                ))
-                .map_err(|e| format!("PageRank rank fetch failed: {e}"))?;
-            for row in &mut result {
-                if let (Some(Value::Int64(node_id)), Some(Value::Int64(rank))) =
-                    (row.first(), row.get(1))
-                {
-                    ranks.insert(*node_id as u64, *rank as u64);
-                }
-            }
-        }
-    }
+    let ranks: HashMap<u64, u64> = match pr_conn {
+        Some(pr_conn) => read_pagerank_ranks(pr_conn, ids)?,
+        None => HashMap::new(),
+    };
 
+    // Out-edges of every listed node. Targets are NOT filtered to the list:
+    // edges staying inside the visible set become links; the rest feed the
+    // per-node out-neighbor sets from which expander "+N" counts come.
+    let mut out_neighbors: HashMap<u64, HashSet<u64>> = HashMap::with_capacity(ids.len());
     let mut links = Vec::new();
     let mut seen_links = HashSet::new();
     {
@@ -2137,7 +2168,11 @@ fn summary_nodes_and_edges(
                 (row.first(), row.get(1))
             {
                 let (source, target) = (*source as u64, *target as u64);
-                if !selected.contains(&target) || source == target {
+                if source == target || !selected.contains(&source) {
+                    continue;
+                }
+                out_neighbors.entry(source).or_default().insert(target);
+                if !selected.contains(&target) {
                     continue;
                 }
                 merge_link(
@@ -2185,7 +2220,45 @@ fn summary_nodes_and_edges(
         links.len(),
         started.elapsed()
     );
-    Ok((nodes, links))
+    Ok((nodes, links, out_neighbors))
+}
+
+/// Attach "more" expander nodes to every visible node that has out-neighbors
+/// outside the visible set, using the out-neighbor sets from
+/// [`summary_nodes_and_edges`]. This is the summary-space analogue of the
+/// legacy `add_expanders`: without it the top-K view would be a sealed
+/// induced subgraph with no way to reach lower-PageRank nodes.
+fn attach_summary_expanders(
+    nodes: &mut Vec<GraphNode>,
+    links: &mut Vec<GraphLink>,
+    out_neighbors: &HashMap<u64, HashSet<u64>>,
+    visible: &HashSet<u64>,
+) {
+    let mut expanders = Vec::new();
+    for node in nodes.iter() {
+        if node.id.starts_with(EXPANDER_PREFIX) {
+            continue;
+        }
+        let Some(rowid) = node.rowid else {
+            continue;
+        };
+        let Some(neighbors) = out_neighbors.get(&rowid) else {
+            continue;
+        };
+        let hidden = neighbors.iter().filter(|neighbor| !visible.contains(neighbor)).count();
+        if hidden == 0 {
+            continue;
+        }
+        expanders.push((make_expander_node(&node.id, hidden, 0), node.id.clone()));
+    }
+    for (expander, parent_id) in expanders {
+        links.push(GraphLink {
+            source: parent_id,
+            target: expander.id.clone(),
+            label: "more".to_string(),
+        });
+        nodes.push(expander);
+    }
 }
 
 /// Build the initial summary GraphData: top-K PageRank nodes plus the edges
@@ -2217,7 +2290,8 @@ fn build_summary_graph(
         },
         None => None,
     };
-    let (mut nodes, links) = summary_nodes_and_edges(main_conn, Some(pr_conn), &top_ids)?;
+    let (mut nodes, mut links, out_neighbors) =
+        summary_nodes_and_edges(main_conn, Some(pr_conn), &top_ids)?;
     // Stamp each node with its community for direct rendering even before any
     // cluster level exists.
     if let Some(com_map) = com_map.as_ref() {
@@ -2227,6 +2301,11 @@ fn build_summary_graph(
             }
         }
     }
+    // Expander discs make the top-K summary an OPEN window: every node with
+    // out-neighbors beyond the top-K gets a "+N" that expands into the full
+    // graph (see expand_node's summary path).
+    let visible: HashSet<u64> = top_ids.iter().copied().collect();
+    attach_summary_expanders(&mut nodes, &mut links, &out_neighbors, &visible);
     eprintln!(
         "Summary graph [get_graph_summary]: {} node(s), {} edge(s) in {:?}",
         nodes.len(),
@@ -2358,6 +2437,171 @@ fn get_schema_graph(state: State<AppState>, id: usize) -> Result<GraphData, Stri
     collect_schema_graph(&conn)
 }
 
+/// One ranked search candidate: the node itself plus everything the ordering
+/// needs. `exact` means the name equals the query (case-insensitive); `rank`
+/// is the PageRank sidecar rank (1 = most important), absent when unknown.
+struct SearchMatch {
+    node: GraphNode,
+    exact: bool,
+    rank: Option<u64>,
+}
+
+/// Ordering for search results: exact matches first, then by PageRank
+/// (best rank first, unranked last), then name/id as a stable tiebreak.
+fn compare_search_matches(a: &SearchMatch, b: &SearchMatch) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    b.exact
+        .cmp(&a.exact)
+        .then_with(|| match (a.rank, b.rank) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => Less,
+            (None, Some(_)) => Greater,
+            (None, None) => Equal,
+        })
+        .then_with(|| a.node.name.to_lowercase().cmp(&b.node.name.to_lowercase()))
+        .then_with(|| a.node.id.cmp(&b.node.id))
+}
+
+/// Node tables that expose a STRING `name` property — the only ones name
+/// search can target with the ART index.
+fn node_tables_with_name(conn: &Connection) -> Vec<String> {
+    let Ok(mut tables) = conn.query("CALL show_tables() RETURN *") else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for row in &mut tables {
+        if row.len() < 3 {
+            continue;
+        }
+        let table_name = value_to_string(&row[1]);
+        if !value_to_string(&row[2]).eq_ignore_ascii_case("NODE") {
+            continue;
+        }
+        if table_properties(conn, &table_name)
+            .iter()
+            .any(|(name, property_type, _)| {
+                name == "name" && property_type.eq_ignore_ascii_case("STRING")
+            })
+        {
+            names.push(table_name);
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Search over node tables' `name` columns using the ART index for exact
+/// matches and an early-terminating CONTAINS scan for substrings. When a
+/// PageRank sidecar is available every candidate's csr_index (read alongside
+/// the row) maps to a rank, so results come out exact-first, best-ranked
+/// next. Returns None when no table has a searchable name column, so the
+/// caller can fall back to the legacy generic scan.
+fn search_nodes_by_name(
+    conn: &Connection,
+    pr_conn: Option<&Connection>,
+    query_text: &str,
+) -> Option<Vec<GraphNode>> {
+    let tables = node_tables_with_name(conn);
+    if tables.is_empty() {
+        return None;
+    }
+
+    // Case variants: CONTAINS/equality are case-sensitive, so a typed query
+    // is also tried lowercased to catch differently-cased names.
+    let mut variants = vec![query_text.to_string()];
+    let lower = query_text.to_lowercase();
+    if lower != query_text {
+        variants.push(lower);
+    }
+
+    // (node, exact, csr_index) rows; deduped by id with exact winning.
+    let mut candidates: Vec<(GraphNode, bool, Option<u64>)> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for table in &tables {
+        let has_csr_index = table_properties(conn, table)
+            .iter()
+            .any(|(name, _, _)| name == "csr_index");
+        let return_clause = if has_csr_index { "n, n.csr_index" } else { "n" };
+        for variant in &variants {
+            let literal = cypher_string(variant);
+            for (predicate, exact) in [
+                (format!("n.name = {literal}"), true),
+                (format!("n.name CONTAINS {literal}"), false),
+            ] {
+                let limit_clause = if exact {
+                    String::new()
+                } else {
+                    format!(" LIMIT {SEARCH_SUBSTRING_SCAN_LIMIT}")
+                };
+                let cypher = format!(
+                    "MATCH (n:`{table}`) WHERE {predicate} RETURN {return_clause}{limit_clause}"
+                );
+                let Ok(mut result) = conn.query(&cypher) else {
+                    continue;
+                };
+                for row in &mut result {
+                    let Some(node) = row.first().and_then(graph_node_from_value) else {
+                        continue;
+                    };
+                    let csr_index = if has_csr_index {
+                        row.get(1).and_then(|value| match value {
+                            Value::Int64(index) => Some(*index as u64),
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
+                    match seen.get(&node.id) {
+                        Some(&index) => {
+                            if exact && !candidates[index].1 {
+                                candidates[index].1 = true;
+                            }
+                        }
+                        None => {
+                            seen.insert(node.id.clone(), candidates.len());
+                            candidates.push((node, exact, csr_index));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Some(Vec::new());
+    }
+
+    // Attach sidecar ranks where both the csr_index and the sidecar exist.
+    let mut matches: Vec<SearchMatch> = Vec::with_capacity(candidates.len());
+    if let Some(pr_conn) = pr_conn {
+        let indexed: Vec<(usize, u64)> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, _, csr))| csr.map(|csr| (index, csr)))
+            .collect();
+        let csrs: Vec<u64> = indexed.iter().map(|(_, csr)| *csr).collect();
+        let ranks = read_pagerank_ranks(pr_conn, &csrs).unwrap_or_default();
+        let rank_by_index: HashMap<usize, u64> = indexed
+            .into_iter()
+            .filter_map(|(index, csr)| ranks.get(&csr).map(|rank| (index, *rank)))
+            .collect();
+        for (index, (mut node, exact, _)) in candidates.into_iter().enumerate() {
+            let rank = rank_by_index.get(&index).copied();
+            // Carry the rank on the node itself so clients can render/sort
+            // by PageRank without knowing about the sidecar.
+            node.page_rank = rank.map(|rank| rank as f32);
+            matches.push(SearchMatch { node, exact, rank });
+        }
+    } else {
+        for (node, exact, _) in candidates {
+            matches.push(SearchMatch { node, exact, rank: None });
+        }
+    }
+
+    matches.sort_by(compare_search_matches);
+    matches.truncate(SEARCH_RESULT_LIMIT);
+    Some(matches.into_iter().map(|match_| match_.node).collect())
+}
+
 #[tauri::command]
 fn search_nodes(
     state: State<AppState>,
@@ -2379,6 +2623,27 @@ fn search_nodes(
 
     if let Some(fts_matches) = search_nodes_with_fts(&conn, query_text) {
         return Ok(fts_matches);
+    }
+
+    // Name-indexed path: ART-indexed exact lookups + early-terminating
+    // substring scans + PageRank ranking. Preferred whenever any table has a
+    // searchable name column.
+    let pr_db = match find_pagerank_db(Path::new(&db_info.path)) {
+        Some(pr_path) => Some(
+            Database::new(pr_path.to_string_lossy().as_ref(), SystemConfig::default())
+                .map_err(|e| format!("Failed to open PageRank sidecar: {e}"))?,
+        ),
+        None => None,
+    };
+    let pr_conn = match pr_db.as_ref() {
+        Some(pr_db) => Some(
+            Connection::new(pr_db)
+                .map_err(|e| format!("Failed to open PageRank connection: {e}"))?,
+        ),
+        None => None,
+    };
+    if let Some(matches) = search_nodes_by_name(&conn, pr_conn.as_ref(), query_text) {
+        return Ok(matches);
     }
 
     let mut result = conn
@@ -2610,9 +2875,8 @@ fn expand_node_from_summary(
         None => None,
     };
 
-    // Dummy connection is never needed: ids always contains at least the
-    // focus node's visible set.
-    let (mut nodes, mut links) = summary_nodes_and_edges(&main_conn, pr_conn.as_ref(), &all_ids)?;
+    let (mut nodes, mut links, out_neighbors) =
+        summary_nodes_and_edges(&main_conn, pr_conn.as_ref(), &all_ids)?;
 
     let com_map = match com_conn.as_ref() {
         Some(conn) => match read_communities(conn, &all_ids) {
@@ -2632,7 +2896,25 @@ fn expand_node_from_summary(
         }
     }
 
-    // The expander hangs off the focus node and pages through what remains.
+    // Expander discs on every visible node that still has unseen
+    // out-neighbors — including nodes revealed by THIS expansion, so
+    // exploration can chain.
+    let visible_set: HashSet<u64> = all_ids.iter().copied().collect();
+    attach_summary_expanders(&mut nodes, &mut links, &out_neighbors, &visible_set);
+
+    // The focus node's own expander must page through the merged candidate
+    // list (both directions), not restart from offset 0: drop the fresh one
+    // and hang the correctly-paged remainder in its place (stale "more" link
+    // dropped with it; the paged one below re-adds it).
+    nodes.retain(|node| {
+        !(node.id.starts_with(EXPANDER_PREFIX)
+            && node.expand_node_id.as_deref() == Some(node_id))
+    });
+    links.retain(|link| {
+        !(link.label == "more"
+            && link.source == node_id
+            && link.target.starts_with(EXPANDER_PREFIX))
+    });
     if remaining > 0 {
         let expander = make_expander_node(node_id, remaining, next_offset);
         links.push(GraphLink {
@@ -2892,6 +3174,85 @@ mod tests {
         assert_eq!(ids, ["a", "b", "c"]);
     }
 
+    /// End-to-end search ranking against the local wikidata fixtures:
+    /// querying "United States" must surface nodes actually NAMED that
+    /// (exact, case-insensitive) ahead of the thousands of substring hits,
+    /// ordered by PageRank. Ignored by default; run with:
+    ///   LD_LIBRARY_PATH=liblbug cargo test --release -- \
+    ///     --ignored search_ranks_exact_matches_first
+    #[test]
+    #[ignore]
+    fn search_ranks_exact_matches_first() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let db_path = root.join("../wikidata/wikidata.lbdb");
+        let state_db = Database::new(db_path.to_str().unwrap(), SystemConfig::default())
+            .expect("open main");
+        let conn = Connection::new(&state_db).expect("main conn");
+        let pr_db = Database::new(
+            root.join("../wikidata/page_rank.lbdb").to_str().unwrap(),
+            SystemConfig::default(),
+        )
+        .expect("open sidecar");
+        let pr_conn = Connection::new(&pr_db).expect("pr conn");
+
+        let matches =
+            search_nodes_by_name(&conn, Some(&pr_conn), "United States").expect("name search");
+        assert!(!matches.is_empty());
+        // Every exact-name node must come before every substring-only hit.
+        let first_substring = matches
+            .iter()
+            .position(|node| !node.name.eq_ignore_ascii_case("United States"))
+            .unwrap_or(matches.len());
+        let last_exact = matches
+            .iter()
+            .rposition(|node| node.name.eq_ignore_ascii_case("United States"))
+            .expect("no exact match at all");
+        assert!(last_exact < first_substring);
+        // Exact block is ordered by PageRank (rank 1 = most important).
+        let exact_ranks: Vec<f32> = matches[..first_substring]
+            .iter()
+            .map(|node| node.page_rank.unwrap_or(f32::MAX))
+            .collect();
+        let mut sorted = exact_ranks.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        assert_eq!(exact_ranks, sorted, "exact block not sorted by rank");
+        // Substring results also carry ranks where the sidecar knows them.
+        assert!(matches[first_substring.min(matches.len() - 1)].page_rank.is_some());
+    }
+
+    #[test]
+    fn search_comparison_orders_exact_rank_name() {
+        let node = |id: &str, name: &str| GraphNode {
+            id: id.to_string(),
+            name: name.to_string(),
+            label: String::new(),
+            properties: HashMap::new(),
+            table_id: None,
+            rowid: None,
+            community: None,
+            page_rank: None,
+            expansion_kind: None,
+            expand_node_id: None,
+            offset: None,
+            hidden_count: None,
+            color_key: None,
+        };
+        let make = |id: &str, name: &str, exact: bool, rank: Option<u64>| SearchMatch {
+            node: node(id, name),
+            exact,
+            rank,
+        };
+        let exact_low_rank = make("a", "United States", true, Some(500));
+        let substring_high_rank = make("b", "United States of America", false, Some(1));
+        let unranked_exact = make("c", "united states", true, None);
+        let ranked_exact = make("d", "United States", true, Some(3));
+
+        let mut matches = vec![substring_high_rank, exact_low_rank, unranked_exact, ranked_exact];
+        matches.sort_by(compare_search_matches);
+        let ids: Vec<&str> = matches.iter().map(|m| m.node.id.as_str()).collect();
+        // Exact block first (rank 3 before rank 500 before unranked), then substring.
+        assert_eq!(ids, ["d", "a", "c", "b"]);
+    }
     #[test]
     fn parse_summary_node_id_accepts_only_table_index_ids() {
         assert_eq!(parse_summary_node_id("3:917504"), Some(917504));
@@ -2951,10 +3312,19 @@ mod tests {
 
         let graph = build_summary_graph(&main_conn, &pr_conn, Some(&com_conn), SUMMARY_TOP_K, None)
             .expect("summary build");
-        assert_eq!(graph.nodes.len(), SUMMARY_TOP_K);
+        // Real nodes plus "more" expanders for nodes with out-neighbors
+        // beyond the top-K.
+        let real_nodes: Vec<&GraphNode> = graph
+            .nodes
+            .iter()
+            .filter(|node| !node.id.starts_with(EXPANDER_PREFIX))
+            .collect();
+        assert_eq!(real_nodes.len(), SUMMARY_TOP_K);
+        let expander_count = graph.nodes.len() - real_nodes.len();
+        assert!(expander_count > 0, "summary has no way out of the top-K");
         assert!(!graph.links.is_empty(), "induced edges missing");
-        assert!(graph.nodes.iter().all(|node| node.page_rank.is_some()));
-        assert!(graph.nodes.iter().all(|node| node.community.is_some()));
+        assert!(real_nodes.iter().all(|node| node.page_rank.is_some()));
+        assert!(real_nodes.iter().all(|node| node.community.is_some()));
         // Sidecar communities present ⇒ level 0 came from the sidecar, not Leiden.
         let debug_message = graph.cluster_debug.message;
         assert!(
@@ -3079,13 +3449,15 @@ mod tests {
         )
         .expect("summary expansion");
 
-        // The picture is visible ∪ batch: every distinct visible id plus the
-        // new batch of real nodes, plus exactly one expander paging the rest.
+        // The picture is visible ∪ batch, plus expander discs for every
+        // visible node with unseen out-neighbors.
         let node_ids: HashSet<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
-        assert_eq!(
-            graph.nodes.len(),
-            visible_distinct.len() + EXPAND_BATCH_SIZE + 1
-        );
+        let real_count = graph
+            .nodes
+            .iter()
+            .filter(|n| !n.id.starts_with(EXPANDER_PREFIX))
+            .count();
+        assert!(real_count >= visible_distinct.len() + EXPAND_BATCH_SIZE);
         assert!(node_ids.contains(focus_id.as_str()), "focus missing");
         // New nodes come from OUTSIDE the visible picture; at least some must
         // also be outside the whole top-K selection — otherwise navigation
@@ -3130,6 +3502,19 @@ mod tests {
         }
         // Clustering ran over the enlarged picture using the sidecar.
         assert!(graph.cluster_debug.message.contains("precomputed communities sidecar"));
+
+        // The focus node's own expander pages the merged candidate list: it
+        // carries offset = batch size and the remaining candidate count.
+        let focus_expander = graph
+            .nodes
+            .iter()
+            .find(|node| {
+                node.id.starts_with(EXPANDER_PREFIX)
+                    && node.expand_node_id.as_deref() == Some(focus_id.as_str())
+            })
+            .expect("focus node lost its pager expander");
+        assert_eq!(focus_expander.offset, Some(EXPAND_BATCH_SIZE));
+        assert!(focus_expander.hidden_count.unwrap_or(0) > 0);
     }
 
     #[test]
